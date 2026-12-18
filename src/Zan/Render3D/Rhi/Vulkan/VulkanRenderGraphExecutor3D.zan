@@ -243,10 +243,12 @@ public sealed class VulkanRenderGraphExecutor3D {
         ulong pendingWaitSem = 0UL;
 
         while (segStart < nP) {
-            bool runOnAsync = useAsync && this.graph.GetCompiledPass(segStart).Queue == RgQueueKind3D.AsyncCompute;
+            RgPassNode3D startPass = this.graph.GetCompiledPass(segStart);
+            bool runOnAsync = useAsync && startPass != null && startPass.Queue == RgQueueKind3D.AsyncCompute;
             int segEnd = segStart + 1;
             while (segEnd < nP) {
-                bool nextAsync = useAsync && this.graph.GetCompiledPass(segEnd).Queue == RgQueueKind3D.AsyncCompute;
+                RgPassNode3D endPass = this.graph.GetCompiledPass(segEnd);
+                bool nextAsync = useAsync && endPass != null && endPass.Queue == RgQueueKind3D.AsyncCompute;
                 if (nextAsync != runOnAsync) { break; }
                 segEnd = segEnd + 1;
             }
@@ -289,6 +291,7 @@ public sealed class VulkanRenderGraphExecutor3D {
     private void RecordPassRange(nint cmd, int startIdx, int endIdx) {
         for (int idx = startIdx; idx < endIdx; idx = idx + 1) {
             RgPassNode3D pass = this.graph.GetCompiledPass(idx);
+            if (pass == null) { continue; }
             this.EmitMergedBarriersForPass(cmd, pass);
             if (pass.ExecuteCallback != null) {
                 pass.ExecuteCallback(cmd);
