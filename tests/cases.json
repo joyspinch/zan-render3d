@@ -1,0 +1,27 @@
+{
+  "render3d_d3d12_readback": {
+    "arc": true,
+    "out": "tests/conformance/render3d_d3d12_readback.out",
+    "src": "tests/conformance/render3d_d3d12_readback.zan"
+  },
+  "render3d_perf_bench": {
+    "arc": true,
+    "out": "tests/conformance/render3d_perf_bench.out",
+    "src": "tests/conformance/render3d_perf_bench.zan"
+  },
+  "render3d_quality_softraster": {
+    "arc": true,
+    "out": "tests/conformance/render3d_quality_softraster.out",
+    "src": "tests/conformance/render3d_quality_softraster.zan"
+  },
+  "render3d_softraster_parallel": {
+    "arc": true,
+    "out": "tests/conformance/render3d_softraster_parallel.out",
+    "src": "tests/conformance/render3d_softraster_parallel.zan"
+  },
+  "render3d_universal_rhi": {
+    "arc": true,
+    "out": "tests/conformance/render3d_universal_rhi.out",
+    "src": "tests/conformance/render3d_universal_rhi.zan"
+  }
+}
