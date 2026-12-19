@@ -1443,7 +1443,7 @@ public static class GltfLoader3D {
         if (p == (nint)0) { return ""; }
         for (int i = 0; i < len; i = i + 1) { NativeMemory.Write<byte>(p + (nint)i, data[off + i]); }
         NativeMemory.Write<byte>(p + (nint)len, (byte)0);
-        string s = Marshal.PtrToStringUtf8(p);
+        string s = Marshal.PtrToStringUtf8(p) ?? "";
         NativeMemory.Free(p);
         return s;
     }

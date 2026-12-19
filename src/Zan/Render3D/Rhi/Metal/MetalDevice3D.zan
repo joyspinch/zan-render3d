@@ -160,7 +160,7 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D {
         if (nsName != (nint)0) {
             nint utf8 = NativeMemory.Invoke<nint>(fnSend, nsName, selUtf8String);
             if (utf8 != (nint)0) {
-                string s = Marshal.PtrToStringUtf8(utf8);
+                string? s = Marshal.PtrToStringUtf8(utf8);
                 if (s != null && s.Length > 0) { gpuName = s; }
             }
         }

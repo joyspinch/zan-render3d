@@ -143,7 +143,7 @@ internal static class D3D12Com {
             }
         }
         NativeMemory.Write<byte>(tmp + (nint)outLen, (byte)0);
-        string s = outLen > 0 ? Marshal.PtrToStringUtf8(tmp, outLen) : "";
+        string s = outLen > 0 ? (Marshal.PtrToStringUtf8(tmp, outLen) ?? "") : "";
         NativeMemory.Free(tmp);
         return s;
     }

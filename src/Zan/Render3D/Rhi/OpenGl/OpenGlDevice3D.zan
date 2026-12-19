@@ -281,8 +281,8 @@ public sealed class OpenGlDevice3D {
         if (this.FnGetString != (nint)0) {
             nint pV = NativeMemory.Invoke<nint>(this.FnGetString, GlVendor);
             nint pR = NativeMemory.Invoke<nint>(this.FnGetString, GlRenderer);
-            if (pV != (nint)0) { this.caps.VendorName = Marshal.PtrToStringUtf8(pV); }
-            if (pR != (nint)0) { this.caps.RendererName = Marshal.PtrToStringUtf8(pR); }
+            if (pV != (nint)0) { this.caps.VendorName = Marshal.PtrToStringUtf8(pV) ?? ""; }
+            if (pR != (nint)0) { this.caps.RendererName = Marshal.PtrToStringUtf8(pR) ?? ""; }
         }
         if (this.FnGetIntegerv != (nint)0) {
             int maxTex = 4096;

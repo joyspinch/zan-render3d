@@ -716,7 +716,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         uint apiVer = NativeMemory.Read<uint>(props + (nint)0);
         uint vendorId = NativeMemory.Read<uint>(props + (nint)8);
         uint dType = NativeMemory.Read<uint>(props + (nint)16);
-        string devName = Marshal.PtrToStringUtf8(props + (nint)20);
+        string devName = Marshal.PtrToStringUtf8(props + (nint)20) ?? "";
         uint maxTex2D = NativeMemory.Read<uint>(props + (nint)300);
         uint maxColorAtts = NativeMemory.Read<uint>(props + (nint)500);
         uint maxCompShared = NativeMemory.Read<uint>(props + (nint)512);
@@ -828,7 +828,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         bool found = false;
         if (rc == VkSuccess) {
             for (int i = 0; i < (int)cnt; i = i + 1) {
-                string n = Marshal.PtrToStringUtf8(buf + (nint)((long)i * 260L));
+                string? n = Marshal.PtrToStringUtf8(buf + (nint)((long)i * 260L));
                 if (n == extName) { found = true; break; }
             }
         }
