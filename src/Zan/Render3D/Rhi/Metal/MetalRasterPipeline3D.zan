@@ -501,7 +501,7 @@ public sealed class MetalRasterPipeline3D {
             nint fast = this.fastTexObjs[(int)h];
             if (fast != (nint)0) { return fast; }
         }
-        MetalTexEntry te;
+        MetalTexEntry te = null;
         if (this.textures != null && this.textures.TryGetValue(h, out te) && te != null) { return te.TexObj; }
         long wh = this.whiteTexHandle;
         if (wh > 0L && wh < (long)FastTexCap) {

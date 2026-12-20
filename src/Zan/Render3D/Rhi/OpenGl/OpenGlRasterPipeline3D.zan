@@ -264,7 +264,7 @@ public sealed class OpenGlRasterPipeline3D {
     }
 
     public void DestroyMesh(long handle) {
-        OpenGlMeshEntry e;
+        OpenGlMeshEntry e = null;
         if (this.meshes == null || !this.meshes.TryGetValue(handle, out e)) { return; }
         this.meshes.Remove(handle);
         if (this.gl != null && this.gl.IsReady && this.gl.MakeCurrent()) {

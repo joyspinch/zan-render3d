@@ -721,7 +721,7 @@ public sealed class VulkanRasterPipeline3D {
             VkTextureEntry fast = this.fastTex[(int)h];
             if (fast != null) { return fast.DescriptorSet; }
         }
-        VkTextureEntry te;
+        VkTextureEntry te = null;
         if (this.textures != null && this.textures.TryGetValue(h, out te) && te != null) {
             return te.DescriptorSet;
         }

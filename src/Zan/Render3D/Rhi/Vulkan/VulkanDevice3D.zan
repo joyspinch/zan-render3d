@@ -162,7 +162,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         if (bufferHandle > 0L && bufferHandle < (long)FastBufferCap && this.fastBuffers != null) {
             return this.fastBuffers[(int)bufferHandle];
         }
-        VkBufferEntry e;
+        VkBufferEntry e = null;
         return (this.buffers != null && this.buffers.TryGetValue(bufferHandle, out e)) ? e : null;
     }
 

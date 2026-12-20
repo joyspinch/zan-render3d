@@ -290,7 +290,7 @@ public sealed class UniversalRenderer3D {
     private UniversalMeshEntry3D ResolveMesh(long handle) {
         if (handle <= 0L) { return null; }
         if (handle < (long)FastMeshCap && this.fastMeshes != null) { return this.fastMeshes[(int)handle]; }
-        UniversalMeshEntry3D e;
+        UniversalMeshEntry3D e = null;
         return (this.meshes != null && this.meshes.TryGetValue(handle, out e)) ? e : null;
     }
 
@@ -298,7 +298,7 @@ public sealed class UniversalRenderer3D {
     private UniversalCpuTex3D ResolveCpuTex(long handle) {
         if (handle <= 0L) { return null; }
         if (handle < (long)FastCpuTexCap && this.fastCpuTex != null) { return this.fastCpuTex[(int)handle]; }
-        UniversalCpuTex3D ct;
+        UniversalCpuTex3D ct = null;
         return (this.cpuTextures != null && this.cpuTextures.TryGetValue(handle, out ct)) ? ct : null;
     }
 

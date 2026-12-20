@@ -81,7 +81,7 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
             D3D12BufferEntry fast = this.fastBuffers[(int)bufferHandle];
             if (fast != null) { return fast; }
         }
-        D3D12BufferEntry e;
+        D3D12BufferEntry e = null;
         if (this.buffers != null && this.buffers.TryGetValue(bufferHandle, out e)) { return e; }
         return null;
     }

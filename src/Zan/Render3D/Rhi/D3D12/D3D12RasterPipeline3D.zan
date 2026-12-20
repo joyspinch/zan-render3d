@@ -266,7 +266,7 @@ public sealed class D3D12RasterPipeline3D {
             D3D12TexEntry fast = this.fastTex[(int)h];
             if (fast != null) { return fast.GpuDescriptor; }
         }
-        D3D12TexEntry te;
+        D3D12TexEntry te = null;
         if (this.textures != null && this.textures.TryGetValue(h, out te) && te != null) {
             return te.GpuDescriptor;
         }
