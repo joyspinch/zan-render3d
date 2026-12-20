@@ -88,6 +88,10 @@ public sealed class UniversalInstancedShadowRenderer3D {
     private int meshVertCount;
     private int meshIdxCount;
     private int uploadedInstCount;
+    private float[] scratchMdlCol;
+    private float[] scratchMvpCol;
+    private float[] scratchMvpRow;
+    private float[] scratchMdlRow;
 
     public UniversalInstancedShadowRenderer3D() {
         this.activeBackend = GpuBackendKind3D.Software;
@@ -336,16 +340,30 @@ public sealed class UniversalInstancedShadowRenderer3D {
             this.softRaster.ClearLights();
             this.softRaster.Ambient = s.Ambient;
             this.softRaster.AddDirectionalLight(s.LightDirX, s.LightDirY, s.LightDirZ, (s.LightR + s.LightG + s.LightB) / 3.0f, 0.0f);
-            float[] mdlCol = new float[16];
-            float[] mvpRow = new float[16];
-            float[] mdlRow = new float[16];
+            if (this.scratchMdlCol == null) { this.scratchMdlCol = new float[16]; }
+            if (this.scratchMvpCol == null) { this.scratchMvpCol = new float[16]; }
+            if (this.scratchMvpRow == null) { this.scratchMvpRow = new float[16]; }
+            if (this.scratchMdlRow == null) { this.scratchMdlRow = new float[16]; }
+            float[] mdlCol = this.scratchMdlCol;
+            float[] mvpCol = this.scratchMvpCol;
+            float[] mvpRow = this.scratchMvpRow;
+            float[] mdlRow = this.scratchMdlRow;
+            float[] vpCol = s.ViewProjColMajor;
             for (int i = 0; i < this.uploadedInstCount; i = i + 1) {
                 long f = (long)i * 20L;
                 for (int k = 0; k < 16; k = k + 1) { mdlCol[k] = NativeMemory.At<float>(this.cpuInstances, f + (long)k); }
                 float cr = NativeMemory.At<float>(this.cpuInstances, f + 16L);
                 float cg = NativeMemory.At<float>(this.cpuInstances, f + 17L);
                 float cb = NativeMemory.At<float>(this.cpuInstances, f + 18L);
-                float[] mvpCol = UniversalLighting3D.MatMulColMajor(s.ViewProjColMajor, mdlCol);
+                for (int c = 0; c < 4; c = c + 1) {
+                    int c4 = c * 4;
+                    for (int r = 0; r < 4; r = r + 1) {
+                        mvpCol[c4 + r] = vpCol[r] * mdlCol[c4]
+                            + vpCol[4 + r] * mdlCol[c4 + 1]
+                            + vpCol[8 + r] * mdlCol[c4 + 2]
+                            + vpCol[12 + r] * mdlCol[c4 + 3];
+                    }
+                }
                 for (int row = 0; row < 4; row = row + 1) {
                     float ySign = (s.FlipYForVulkanViewProj && row == 1) ? -1.0f : 1.0f;
                     for (int col = 0; col < 4; col = col + 1) {

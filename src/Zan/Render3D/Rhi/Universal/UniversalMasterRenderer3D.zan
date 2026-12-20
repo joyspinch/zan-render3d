@@ -142,6 +142,10 @@ public sealed class UniversalMasterRenderer3D {
     private D3D12FrameRing3D d3dRing;
     private D3D12GpuProfiler3D d3dProfiler;
     private D3D12VolumetricWboit3D d3dVolWboit;
+    private long[] volVbs;
+    private int[] volVcs;
+    private long[] volIbs;
+    private int[] volIcs;
     private D3D12RayTracing3D d3dRayTracing;
     private D3D12SvgfDenoiser3D d3dSvgf;
     private D3D12TransientHeap3D d3dTransientHeap;
@@ -1112,10 +1116,26 @@ public sealed class UniversalMasterRenderer3D {
         this.lastFrameUsedPost = false; this.lastFrameUsedSsrTaa = false; this.lastFrameUsedSsao = false;
         this.lastFrameUsedDeferred = false; this.lastFrameUsedRayTracing = false; this.lastFrameUsedRtSvgf = false;
         this.lastFrameUsedDdgi = false; this.lastFrameUsedVector2D = false; this.lastFrameUsedVolumetric = false;
-        long[] vbs = this.gpuVb != 0L ? new long[] { this.gpuVb } : null;
-        int[] vcs = this.gpuVb != 0L ? new int[] { this.vertCount } : null;
-        long[] ibs = this.gpuIb != 0L ? new long[] { this.gpuIb } : null;
-        int[] ics = this.gpuIb != 0L ? new int[] { this.idxCount } : null;
+        long[] vbs = null;
+        int[] vcs = null;
+        if (this.gpuVb != 0L) {
+            if (this.volVbs == null) { this.volVbs = new long[1]; }
+            if (this.volVcs == null) { this.volVcs = new int[1]; }
+            this.volVbs[0] = this.gpuVb;
+            this.volVcs[0] = this.vertCount;
+            vbs = this.volVbs;
+            vcs = this.volVcs;
+        }
+        long[] ibs = null;
+        int[] ics = null;
+        if (this.gpuIb != 0L) {
+            if (this.volIbs == null) { this.volIbs = new long[1]; }
+            if (this.volIcs == null) { this.volIcs = new int[1]; }
+            this.volIbs[0] = this.gpuIb;
+            this.volIcs[0] = this.idxCount;
+            ibs = this.volIbs;
+            ics = this.volIcs;
+        }
         int layers = (this.gpuVb != 0L && this.gpuIb != 0L && this.idxCount > 0) ? 1 : 0;
         if (!this.d3dVolWboit.RenderScene(vbs, vcs, ibs, ics, layers, cfg, copyToReadback)) { return false; }
         this.lastFrameUsedVolumetric = true;
