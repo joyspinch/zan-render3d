@@ -528,8 +528,11 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         try {
             string path = this.GetPipelineCachePath();
             if (File.Exists(path)) {
-                byte[] data = File.ReadAllBytes(path);
-                if (data != null && data.Length > 0 && data.Length < 67108864) { initial = data; }
+                long sz = File.GetSize64(path);
+                if (sz > 0L && sz < 67108864L) {
+                    byte[] data = File.ReadAllBytes(path);
+                    if (data != null && data.Length > 0 && data.Length < 67108864) { initial = data; }
+                }
             }
         } catch (Exception) {
             initial = null;

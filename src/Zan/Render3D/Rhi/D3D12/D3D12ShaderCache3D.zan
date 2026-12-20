@@ -16,6 +16,7 @@ public static class D3D12ShaderCache3D {
     private const uint CacheMagic = 0x4342585Au; // "ZXBC"
     private const uint CacheVersion = 1u;
     private const int HeaderBytes = 16;
+    private const long MaxCacheFileBytes = 33554432L;
 
     private static bool enabled = true;
     private static string customDir = "";
@@ -173,6 +174,8 @@ public static class D3D12ShaderCache3D {
         try {
             string path = Path.Combine(CacheDirectory, key + ".dxbc");
             if (!File.Exists(path)) { return null; }
+            long sz = File.GetSize64(path);
+            if (sz <= (long)HeaderBytes || sz > MaxCacheFileBytes + (long)HeaderBytes) { return null; }
             byte[] raw = File.ReadAllBytes(path);
             if (raw == null || raw.Length <= HeaderBytes) { return null; }
             uint magic = ReadU32(raw, 0);
