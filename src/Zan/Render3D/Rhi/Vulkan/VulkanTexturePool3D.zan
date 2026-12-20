@@ -354,37 +354,37 @@ public sealed class VulkanTexturePool3D {
     }
 
     public ulong GetVkImage(long handle) {
-        VkPooledTexEntry e;
+        VkPooledTexEntry e = null;
         if (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) { return e.Image; }
         return 0UL;
     }
 
     public ulong GetVkImageView(long handle) {
-        VkPooledTexEntry e;
+        VkPooledTexEntry e = null;
         if (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) { return e.ImageView; }
         return 0UL;
     }
 
     public int GetMipCount(long handle) {
-        VkPooledTexEntry e;
+        VkPooledTexEntry e = null;
         if (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) { return e.MipCount; }
         return 0;
     }
 
     public long GetVramBytes(long handle) {
-        VkPooledTexEntry e;
+        VkPooledTexEntry e = null;
         if (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) { return e.VramBytes; }
         return 0L;
     }
 
     public GpuTextureFormat3D GetFormat(long handle) {
-        VkPooledTexEntry e;
+        VkPooledTexEntry e = null;
         if (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) { return e.Format; }
         return GpuTextureFormat3D.Rgba8Unorm;
     }
 
     public void DestroyTexture(long handle) {
-        VkPooledTexEntry e;
+        VkPooledTexEntry e = null;
         if (this.entries == null || !this.entries.TryGetValue(handle, out e) || e == null) { return; }
         this.entries.Remove(handle);
         if (this.vk != null && this.vk.IsReady) { this.vk.WaitIdle(); }

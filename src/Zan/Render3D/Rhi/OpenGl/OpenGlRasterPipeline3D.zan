@@ -285,7 +285,7 @@ public sealed class OpenGlRasterPipeline3D {
     }
 
     public void DestroyTexture(long handle) {
-        uint t;
+        uint t = 0u;
         if (this.textures == null || !this.textures.TryGetValue(handle, out t)) { return; }
         this.textures.Remove(handle);
         if (this.gl != null && this.gl.IsReady && this.gl.MakeCurrent() && t != 0u) {

@@ -225,19 +225,19 @@ public sealed class D3D12TexturePool3D {
     }
 
     public ulong GetGpuDescriptor(long handle) {
-        D3D12PooledTexEntry e;
+        D3D12PooledTexEntry e = null;
         if (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) { return e.GpuDescriptor; }
         return 0UL;
     }
 
     public int GetMipCount(long handle) {
-        D3D12PooledTexEntry e;
+        D3D12PooledTexEntry e = null;
         if (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) { return e.MipCount; }
         return 0;
     }
 
     public void DestroyTexture(long handle) {
-        D3D12PooledTexEntry e;
+        D3D12PooledTexEntry e = null;
         if (this.entries == null || !this.entries.TryGetValue(handle, out e) || e == null) { return; }
         this.entries.Remove(handle);
         if (this.d3d != null && this.d3d.IsReady) { this.d3d.WaitIdle(); }
