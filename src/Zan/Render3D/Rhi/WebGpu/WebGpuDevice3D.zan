@@ -38,6 +38,10 @@ public sealed class WebGpuDevice3D {
 #elif MACOS
         this.wgpuLib = Interop.Load("libwgpu_native.dylib");
         if (this.wgpuLib == (nint)0) { this.wgpuLib = Interop.Load("libwebgpu_dawn.dylib"); }
+        if (this.wgpuLib == (nint)0) { this.wgpuLib = Interop.Load("/opt/homebrew/lib/libwgpu_native.dylib"); }
+        if (this.wgpuLib == (nint)0) { this.wgpuLib = Interop.Load("/opt/homebrew/lib/libwebgpu_dawn.dylib"); }
+        if (this.wgpuLib == (nint)0) { this.wgpuLib = Interop.Load("/usr/local/lib/libwgpu_native.dylib"); }
+        if (this.wgpuLib == (nint)0) { this.wgpuLib = Interop.Load("/usr/local/lib/libwebgpu_dawn.dylib"); }
 #elif LINUX
         this.wgpuLib = Interop.Load("libwgpu_native.so");
         if (this.wgpuLib == (nint)0) { this.wgpuLib = Interop.Load("libwebgpu_dawn.so"); }
