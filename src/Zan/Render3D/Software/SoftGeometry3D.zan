@@ -89,6 +89,13 @@ internal sealed class SoftGeometry3D {
     float hiR;
     float hiG;
     float hiB;
+    float lineTintR;
+    float lineTintG;
+    float lineTintB;
+    float lineTintA;
+    float lineHiR;
+    float lineHiG;
+    float lineHiB;
     int loadedMvpRev;
     int loadedModelRev;
     int loadedEnvRev;
@@ -167,18 +174,29 @@ internal sealed class SoftGeometry3D {
         this.ZeroToOneDepth = r.ZeroToOneDepth;
         this.CullMode = r.CullMode;
         if (!this.tintReady || this.TintArgb != r.TintArgb) {
-            this.TintArgb = r.TintArgb;
-            this.tintR = (float)((this.TintArgb >> 16) & 255) * 0.0039215686f;
-            this.tintG = (float)((this.TintArgb >> 8) & 255) * 0.0039215686f;
-            this.tintB = (float)(this.TintArgb & 255) * 0.0039215686f;
-            this.tintA = (float)((this.TintArgb >> 24) & 255) * 0.0039215686f;
+            int ta = r.TintArgb;
+            this.TintArgb = ta;
+            int trB = (ta >> 16) & 255; int tgB = (ta >> 8) & 255; int tbB = ta & 255; int taB = (ta >> 24) & 255;
+            this.tintR = (float)trB * 0.0039215686f;
+            this.tintG = (float)tgB * 0.0039215686f;
+            this.tintB = (float)tbB * 0.0039215686f;
+            this.tintA = (float)taB * 0.0039215686f;
+            this.lineTintR = trB / 255.0f;
+            this.lineTintG = tgB / 255.0f;
+            this.lineTintB = tbB / 255.0f;
+            this.lineTintA = taB / 255.0f;
             this.tintReady = true;
         }
         if (!this.hiReady || this.HighlightArgb != r.HighlightArgb) {
-            this.HighlightArgb = r.HighlightArgb;
-            this.hiR = (float)((this.HighlightArgb >> 16) & 255) * 0.0039215686f;
-            this.hiG = (float)((this.HighlightArgb >> 8) & 255) * 0.0039215686f;
-            this.hiB = (float)(this.HighlightArgb & 255) * 0.0039215686f;
+            int ha = r.HighlightArgb;
+            this.HighlightArgb = ha;
+            int hrB = (ha >> 16) & 255; int hgB = (ha >> 8) & 255; int hbB = ha & 255;
+            this.hiR = (float)hrB * 0.0039215686f;
+            this.hiG = (float)hgB * 0.0039215686f;
+            this.hiB = (float)hbB * 0.0039215686f;
+            this.lineHiR = hrB / 255.0f;
+            this.lineHiG = hgB / 255.0f;
+            this.lineHiB = hbB / 255.0f;
             this.hiReady = true;
         }
         this.HighlightAmount = r.HighlightAmount;
@@ -203,36 +221,57 @@ internal sealed class SoftGeometry3D {
         this.loadedEnvRev = 0;
         Span<float> f = new Span<float>(snap, SnapSlots);
         Span<int> n = new Span<int>(snap, SnapSlots);
+        int kind = n[SKind];
+        int pCount = n[SPlaneCount];
+        this.planeCount = pCount;
+        bool needModel = pCount > 0 || kind != KindLines;
         for (int i = 0; i < 16; i = i + 1) {
             this.mvp[i] = f[SMvp + i];
-            this.model[i] = f[SModel + i];
+            if (needModel) { this.model[i] = f[SModel + i]; }
         }
-        this.planeCount = n[SPlaneCount];
-        for (int i = 0; i < this.planeCount * 4; i = i + 1) { this.planes[i] = f[SPlanes + i]; }
-        this.lightCount = n[SLightCount];
-        for (int i = 0; i < 9; i = i + 1) { this.lightDir[i] = f[SLightDir + i]; }
-        for (int i = 0; i < 3; i = i + 1) {
-            this.lightIntensity[i] = f[SLightInt + i];
-            this.lightWrap[i] = f[SLightWrap + i];
+        for (int i = 0; i < pCount * 4; i = i + 1) { this.planes[i] = f[SPlanes + i]; }
+        this.ShadeMode = n[SShadeMode];
+        int lc = n[SLightCount];
+        this.lightCount = lc;
+        if (kind != KindLines && this.ShadeMode != SoftRaster3D.ShadeUnlit && lc > 0) {
+            for (int i = 0; i < lc * 3; i = i + 1) { this.lightDir[i] = f[SLightDir + i]; }
+            for (int i = 0; i < lc; i = i + 1) {
+                this.lightIntensity[i] = f[SLightInt + i];
+                this.lightWrap[i] = f[SLightWrap + i];
+            }
         }
         this.Ambient = f[SAmbient];
         this.ShadeMin = f[SShadeMin];
         this.ShadeMax = f[SShadeMax];
-        this.ShadeMode = n[SShadeMode];
         this.DoubleSidedLighting = n[SDoubleSided] != 0;
         this.ZeroToOneDepth = n[SZeroToOne] != 0;
         this.CullMode = n[SCull];
-        this.TintArgb = n[STint];
-        this.HighlightArgb = n[SHighlight];
-        this.tintR = (float)((this.TintArgb >> 16) & 255) * 0.0039215686f;
-        this.tintG = (float)((this.TintArgb >> 8) & 255) * 0.0039215686f;
-        this.tintB = (float)(this.TintArgb & 255) * 0.0039215686f;
-        this.tintA = (float)((this.TintArgb >> 24) & 255) * 0.0039215686f;
-        this.hiR = (float)((this.HighlightArgb >> 16) & 255) * 0.0039215686f;
-        this.hiG = (float)((this.HighlightArgb >> 8) & 255) * 0.0039215686f;
-        this.hiB = (float)(this.HighlightArgb & 255) * 0.0039215686f;
-        this.tintReady = true;
-        this.hiReady = true;
+        int ta = n[STint];
+        if (!this.tintReady || this.TintArgb != ta) {
+            this.TintArgb = ta;
+            int trB = (ta >> 16) & 255; int tgB = (ta >> 8) & 255; int tbB = ta & 255; int taB = (ta >> 24) & 255;
+            this.tintR = (float)trB * 0.0039215686f;
+            this.tintG = (float)tgB * 0.0039215686f;
+            this.tintB = (float)tbB * 0.0039215686f;
+            this.tintA = (float)taB * 0.0039215686f;
+            this.lineTintR = trB / 255.0f;
+            this.lineTintG = tgB / 255.0f;
+            this.lineTintB = tbB / 255.0f;
+            this.lineTintA = taB / 255.0f;
+            this.tintReady = true;
+        }
+        int ha = n[SHighlight];
+        if (!this.hiReady || this.HighlightArgb != ha) {
+            this.HighlightArgb = ha;
+            int hrB = (ha >> 16) & 255; int hgB = (ha >> 8) & 255; int hbB = ha & 255;
+            this.hiR = (float)hrB * 0.0039215686f;
+            this.hiG = (float)hgB * 0.0039215686f;
+            this.hiB = (float)hbB * 0.0039215686f;
+            this.lineHiR = hrB / 255.0f;
+            this.lineHiG = hgB / 255.0f;
+            this.lineHiB = hbB / 255.0f;
+            this.hiReady = true;
+        }
         this.HighlightAmount = f[SHighlightAmount];
         this.AlphaScale = f[SAlphaScale];
         this.LineDepthBias = f[SLineBias];
@@ -930,6 +969,7 @@ internal sealed class SoftGeometry3D {
     bool Segment(Span<float> v, int stride, int posOff, int colOff, int i0, int i1) {
         float[] a = this.polyA;
         float[] m = this.mvp;
+        int pCount = this.planeCount;
         float[] w = this.model;
         for (int k = 0; k < 2; k = k + 1) {
             int b = (k == 0 ? i0 : i1) * stride;
@@ -947,17 +987,19 @@ internal sealed class SoftGeometry3D {
             } else {
                 a[o + 4] = 1.0f; a[o + 5] = 1.0f; a[o + 6] = 1.0f; a[o + 7] = 1.0f;
             }
-            float wx = w[0] * px + w[1] * py + w[2] * pz + w[3];
-            float wy = w[4] * px + w[5] * py + w[6] * pz + w[7];
-            float wz = w[8] * px + w[9] * py + w[10] * pz + w[11];
-            for (int p = 0; p < this.planeCount; p = p + 1) {
-                int po = p * 4;
-                a[o + 11 + p] = this.planes[po] * wx + this.planes[po + 1] * wy + this.planes[po + 2] * wz + this.planes[po + 3];
+            if (pCount > 0) {
+                float wx = w[0] * px + w[1] * py + w[2] * pz + w[3];
+                float wy = w[4] * px + w[5] * py + w[6] * pz + w[7];
+                float wz = w[8] * px + w[9] * py + w[10] * pz + w[11];
+                for (int p = 0; p < pCount; p = p + 1) {
+                    int po = p * 4;
+                    a[o + 11 + p] = this.planes[po] * wx + this.planes[po + 1] * wy + this.planes[po + 2] * wz + this.planes[po + 3];
+                }
             }
         }
         float t0 = 0.0f;
         float t1 = 1.0f;
-        for (int p = -1; p < this.planeCount; p = p + 1) {
+        for (int p = -1; p < pCount; p = p + 1) {
             float d0 = this.PlaneDist(a, 0, p);
             float d1 = this.PlaneDist(a, SoftRaster3D.Stride, p);
             if (d0 < 0.0f && d1 < 0.0f) { return false; }
@@ -971,6 +1013,8 @@ internal sealed class SoftGeometry3D {
         }
         if (t0 >= t1) { return false; }
         float[] e = this.tri;
+        float fW = (float)this.width;
+        float fH = (float)this.height;
         for (int k = 0; k < 2; k = k + 1) {
             float t = k == 0 ? t0 : t1;
             float cx = a[0] + (a[SoftRaster3D.Stride] - a[0]) * t;
@@ -980,8 +1024,8 @@ internal sealed class SoftGeometry3D {
             if (cw < 1e-12f && cw > -1e-12f) { return false; }
             float iw = 1.0f / cw;
             int o = k * 9;
-            e[o] = (cx * iw * 0.5f + 0.5f) * (float)this.width;
-            e[o + 1] = (0.5f - cy * iw * 0.5f) * (float)this.height;
+            e[o] = (cx * iw * 0.5f + 0.5f) * fW;
+            e[o + 1] = (0.5f - cy * iw * 0.5f) * fH;
             e[o + 2] = cz * iw;
             for (int j = 0; j < 4; j = j + 1) { e[o + 3 + j] = a[4 + j] + (a[SoftRaster3D.Stride + 4 + j] - a[4 + j]) * t; }
         }
@@ -994,6 +1038,11 @@ internal sealed class SoftGeometry3D {
         if (ry0 < this.scY0) { ry0 = this.scY0; }
         if (ry1 > this.scY1) { ry1 = this.scY1; }
         if (ry0 >= ry1 || this.scX0 >= this.scX1) { return true; }
+        float xlo = e[0] < e[9] ? e[0] : e[9];
+        float xhi = e[0] > e[9] ? e[0] : e[9];
+        int rx0 = (int)Math.Floor((double)xlo) - half - 1;
+        int rx1 = (int)Math.Floor((double)xhi) - half + lw + 1;
+        if (rx1 <= this.scX0 || rx0 >= this.scX1) { return true; }
         nint rec = this.NextCmd(ry0, ry1);
         if (rec == 0) { return true; }
         Span<int> hd = new Span<int>(rec, 10);
@@ -1006,13 +1055,13 @@ internal sealed class SoftGeometry3D {
             f[j] = e[j];
             f[7 + j] = e[9 + j];
         }
-        f[14] = ((this.TintArgb >> 16) & 255) / 255.0f;
-        f[15] = ((this.TintArgb >> 8) & 255) / 255.0f;
-        f[16] = (this.TintArgb & 255) / 255.0f;
-        f[17] = ((this.TintArgb >> 24) & 255) / 255.0f;
-        f[18] = ((this.HighlightArgb >> 16) & 255) / 255.0f;
-        f[19] = ((this.HighlightArgb >> 8) & 255) / 255.0f;
-        f[20] = (this.HighlightArgb & 255) / 255.0f;
+        f[14] = this.lineTintR;
+        f[15] = this.lineTintG;
+        f[16] = this.lineTintB;
+        f[17] = this.lineTintA;
+        f[18] = this.lineHiR;
+        f[19] = this.lineHiG;
+        f[20] = this.lineHiB;
         f[21] = this.HighlightAmount;
         f[22] = this.AlphaScale;
         f[23] = this.LineDepthBias;

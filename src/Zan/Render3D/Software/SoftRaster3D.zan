@@ -806,17 +806,17 @@ public sealed class SoftRaster3D {
                        nint idx, int icount) {
         Span<float> f = new Span<float>(dst, SoftGeometry3D.SnapSlots);
         Span<int> n = new Span<int>(dst, SoftGeometry3D.SnapSlots);
+        int pCount = this.planeCount; bool needModel = pCount > 0 || kind != SoftGeometry3D.KindLines;
         for (int i = 0; i < 16; i = i + 1) {
             f[SoftGeometry3D.SMvp + i] = this.mvp[i];
-            f[SoftGeometry3D.SModel + i] = this.model[i];
+            if (needModel) { f[SoftGeometry3D.SModel + i] = this.model[i]; }
         }
-        n[SoftGeometry3D.SPlaneCount] = this.planeCount;
-        for (int i = 0; i < this.planeCount * 4; i = i + 1) { f[SoftGeometry3D.SPlanes + i] = this.planes[i]; }
-        n[SoftGeometry3D.SLightCount] = this.lightCount;
-        for (int i = 0; i < 9; i = i + 1) { f[SoftGeometry3D.SLightDir + i] = this.lightDir[i]; }
-        for (int i = 0; i < 3; i = i + 1) {
-            f[SoftGeometry3D.SLightInt + i] = this.lightIntensity[i];
-            f[SoftGeometry3D.SLightWrap + i] = this.lightWrap[i];
+        n[SoftGeometry3D.SPlaneCount] = pCount;
+        for (int i = 0; i < pCount * 4; i = i + 1) { f[SoftGeometry3D.SPlanes + i] = this.planes[i]; }
+        int lc = this.lightCount; n[SoftGeometry3D.SLightCount] = lc;
+        if (kind != SoftGeometry3D.KindLines && this.ShadeMode != ShadeUnlit && lc > 0) {
+            for (int i = 0; i < lc * 3; i = i + 1) { f[SoftGeometry3D.SLightDir + i] = this.lightDir[i]; }
+            for (int i = 0; i < lc; i = i + 1) { f[SoftGeometry3D.SLightInt + i] = this.lightIntensity[i]; f[SoftGeometry3D.SLightWrap + i] = this.lightWrap[i]; }
         }
         f[SoftGeometry3D.SAmbient] = this.Ambient;
         f[SoftGeometry3D.SShadeMin] = this.ShadeMin;
@@ -2515,80 +2515,84 @@ public sealed class SoftRaster3D {
                          nint bandHiZ, int bandYs, int chunksPerRow) {
         Span<int> hd = new Span<int>(rec, 10);
         Span<float> f = new Span<float>(rec + (nint)32, 28);
-        int flags = hd[1];
-        int eid = hd[2];
-        int scX0 = hd[3];
-        int scX1 = hd[5];
-        int lw = hd[7];
-        int half = (lw - 1) / 2;
-        bool depthTest = (flags & FlagDepthTest) != 0;
-        bool depthWrite = (flags & FlagDepthWrite) != 0;
-        bool blend = (flags & FlagBlend) != 0;
-        bool writeIds = (flags & FlagWriteIds) != 0 && idPtr != 0;
+        int flags = hd[1]; int eid = hd[2]; int scX0 = hd[3]; int scX1 = hd[5]; int lw = hd[7];
+        bool depthTest = (flags & FlagDepthTest) != 0; bool depthWrite = (flags & FlagDepthWrite) != 0;
+        bool blend = (flags & FlagBlend) != 0; bool writeIds = (flags & FlagWriteIds) != 0 && idPtr != 0;
         float tr = f[14]; float tg = f[15]; float tb = f[16]; float ta = f[17];
         float hr = f[18]; float hg = f[19]; float hb = f[20];
-        float hAmount = f[21];
-        float alphaScale = f[22];
-        float bias = f[23];
+        float hAmount = f[21]; float alphaScale = f[22]; float bias = f[23];
         float e0 = f[0]; float e1 = f[1]; float e2 = f[2];
-        float e9 = f[7]; float e10 = f[8]; float e11 = f[9];
-        float dx = e9 - e0;
-        float dy = e10 - e1;
-        float adx = dx < 0.0f ? -dx : dx;
-        float ady = dy < 0.0f ? -dy : dy;
+        float dx = f[7] - e0; float dy = f[8] - e1; float dz = f[9] - e2;
+        float adx = dx < 0.0f ? -dx : dx; float ady = dy < 0.0f ? -dy : dy;
         int steps = (int)Math.Ceiling((double)(adx > ady ? adx : ady));
-        if (steps < 1) { steps = 1; }
-        if (steps > 65536) { steps = 65536; }
-        // 只走可能落进本行带的步（y 单调；两端各放宽 2 步，步内仍逐像素判行）
-        int s0 = 0;
-        int s1 = steps;
+        if (steps < 1) { steps = 1; } else if (steps > 65536) { steps = 65536; }
+        int s0 = 0; int s1 = steps;
         if (ady > 1e-6f) {
-            float ta0 = ((float)(ys - lw - 1) - e1) / dy;
-            float ta1 = ((float)(ye + lw + 1) - e1) / dy;
-            float tlo = ta0 < ta1 ? ta0 : ta1;
-            float thi = ta0 > ta1 ? ta0 : ta1;
+            float ta0 = ((float)(ys - lw - 1) - e1) / dy; float ta1 = ((float)(ye + lw + 1) - e1) / dy;
+            float tlo = ta0 < ta1 ? ta0 : ta1; float thi = ta0 > ta1 ? ta0 : ta1;
             if (thi < 0.0f || tlo > 1.0f) { return 0L; }
-            if (tlo > 0.0f) { s0 = (int)(tlo * (float)steps) - 2; }
-            if (thi < 1.0f) { s1 = (int)(thi * (float)steps) + 2; }
-            if (s0 < 0) { s0 = 0; }
-            if (s1 > steps) { s1 = steps; }
+            if (tlo > 0.0f) { s0 = (int)(tlo * (float)steps) - 2; if (s0 < 0) { s0 = 0; } }
+            if (thi < 1.0f) { s1 = (int)(thi * (float)steps) + 2; if (s1 > steps) { s1 = steps; } }
         }
+        if (adx > 1e-6f) {
+            float tx0 = ((float)(scX0 - lw - 1) - e0) / dx; float tx1 = ((float)(scX1 + lw + 1) - e0) / dx;
+            float xlo = tx0 < tx1 ? tx0 : tx1; float xhi = tx0 > tx1 ? tx0 : tx1;
+            if (xhi < 0.0f || xlo > 1.0f) { return 0L; }
+            if (xlo > 0.0f) { int xs0 = (int)(xlo * (float)steps) - 2; if (xs0 > s0) { s0 = xs0; } }
+            if (xhi < 1.0f) { int xs1 = (int)(xhi * (float)steps) + 2; if (xs1 < s1) { s1 = xs1; } }
+        }
+        if (s0 > s1) { return 0L; }
+        long written = 0L;
+        if (lw == 1 && !writeIds && f[3] == f[10] && f[4] == f[11] && f[5] == f[12] && f[6] == f[13]) {
+            float al = (f[6] + 0.0f) * ta * alphaScale;
+            if (al <= 0.0f) { return 0L; }
+            float r = (f[3] + 0.0f) * tr; float g = (f[4] + 0.0f) * tg; float bl = (f[5] + 0.0f) * tb;
+            if (hAmount > 0.0f) { r = r + (hr - r) * hAmount; g = g + (hg - g) * hAmount; bl = bl + (hb - bl) * hAmount; }
+            bool opaque = (!blend && al >= 0.999f) || al >= 1.0f;
+            uint constPacked = opaque ? PackOpaque(r, g, bl) : 0U;
+            float fys = (float)ys; float fye = (float)ye; float fx0 = (float)scX0; float fx1 = (float)scX1;
+            float invSteps = 1.0f / (float)steps; bool pow2Steps = (steps & (steps - 1)) == 0;
+            for (int s = s0; s <= s1; s = s + 1) {
+                float t = pow2Steps ? ((float)s * invSteps) : ((float)s / (float)steps);
+                float fy = e1 + dy * t; if (fy < fys || fy >= fye) { continue; }
+                float fx = e0 + dx * t; if (fx < fx0 || fx >= fx1) { continue; }
+                float z = e2 + dz * t - bias; if (z > 1.0f) { continue; }
+                int py = (int)fy; int px = (int)fx; long off = (long)(py * W + px);
+                if (depthTest && !(z <= NativeMemory.At<float>(depthPtr, off))) { continue; }
+                NativeMemory.At<uint>(colorPtr, off) = opaque ? constPacked : BlendOver(NativeMemory.At<uint>(colorPtr, off), r, g, bl, al);
+                if (depthWrite) {
+                    NativeMemory.At<float>(depthPtr, off) = z;
+                    if (bandHiZ != 0) { UpdateHiZScalar(bandHiZ + (nint)(((py - bandYs) * chunksPerRow) * 8), px >> HiZShift, z, depthTest); }
+                }
+                written = written + 1L;
+            }
+            return written;
+        }
+        int half = (lw - 1) / 2;
         Span<uint> color = new Span<uint>(colorPtr, n);
         Span<float> depth = new Span<float>(depthPtr, n);
         Span<int> ids = idPtr != 0 ? new Span<int>(idPtr, n) : new Span<int>((nint)0, 0);
-        long written = 0L;
         for (int s = s0; s <= s1; s = s + 1) {
             float t = (float)s / (float)steps;
-            float fx = e0 + dx * t;
-            float fy = e1 + dy * t;
-            float z = e2 + (e11 - e2) * t - bias;
+            float fx = e0 + dx * t; float fy = e1 + dy * t; float z = e2 + dz * t - bias;
             if (z > 1.0f) { continue; }
-            float r = (f[3] + (f[10] - f[3]) * t) * tr;
-            float g = (f[4] + (f[11] - f[4]) * t) * tg;
-            float bl = (f[5] + (f[12] - f[5]) * t) * tb;
-            float al = (f[6] + (f[13] - f[6]) * t) * ta * alphaScale;
-            if (hAmount > 0.0f) {
-                float h = hAmount;
-                r = r + (hr - r) * h; g = g + (hg - g) * h; bl = bl + (hb - bl) * h;
-            }
-            int bx = (int)Math.Floor((double)fx) - half;
-            int by = (int)Math.Floor((double)fy) - half;
+            float r = (f[3] + (f[10] - f[3]) * t) * tr; float g = (f[4] + (f[11] - f[4]) * t) * tg;
+            float bl = (f[5] + (f[12] - f[5]) * t) * tb; float al = (f[6] + (f[13] - f[6]) * t) * ta * alphaScale;
+            if (hAmount > 0.0f) { r = r + (hr - r) * hAmount; g = g + (hg - g) * hAmount; bl = bl + (hb - bl) * hAmount; }
+            int bx = (int)Math.Floor((double)fx) - half; int by = (int)Math.Floor((double)fy) - half;
             for (int oy = 0; oy < lw; oy = oy + 1) {
-                int py = by + oy;
-                if (py < ys || py >= ye) { continue; }
+                int py = by + oy; if (py < ys || py >= ye) { continue; }
                 nint rowHiZ = bandHiZ != 0 ? (bandHiZ + (nint)(((py - bandYs) * chunksPerRow) * 8)) : (nint)0;
                 for (int ox = 0; ox < lw; ox = ox + 1) {
-                    int px = bx + ox;
-                    if (px < scX0 || px >= scX1) { continue; }
+                    int px = bx + ox; if (px < scX0 || px >= scX1) { continue; }
                     int o = py * W + px;
                     if (depthTest && !(z <= depth[o])) { continue; }
                     if (writeIds) {
-                        ids[o] = eid;
-                        depth[o] = z;
+                        ids[o] = eid; depth[o] = z;
                         if (rowHiZ != 0) { UpdateHiZScalar(rowHiZ, px >> HiZShift, z, depthTest); }
                     } else {
                         if (al <= 0.0f) { continue; }
-                        color[o] = (blend || al < 0.999f) ? BlendOver(color[o], r, g, bl, al) : PackOpaque(r, g, bl);
+                        color[o] = (blend && al < 1.0f || al < 0.999f) ? BlendOver(color[o], r, g, bl, al) : PackOpaque(r, g, bl);
                         if (depthWrite) {
                             depth[o] = z;
                             if (rowHiZ != 0) { UpdateHiZScalar(rowHiZ, px >> HiZShift, z, depthTest); }
@@ -2602,7 +2606,6 @@ public sealed class SoftRaster3D {
     }
 
     // ---- 读回 ----
-
     public int ReadPixel(int x, int y) {
         this.Flush();
         if (this.colorPtr == 0 || x < 0 || y < 0 || x >= this.width || y >= this.height) { return 0; }
@@ -2626,8 +2629,7 @@ public sealed class SoftRaster3D {
         this.Flush();
         if (this.idPtr == 0) { return 0; }
         if (radius < 0) { radius = 0; }
-        int best = 0;
-        int bestD2 = 2147483647;
+        int best = 0; int bestD2 = 2147483647;
         Span<int> ids = new Span<int>(this.idPtr, this.width * this.height);
         for (int y = py - radius; y <= py + radius; y = y + 1) {
             if (y < 0 || y >= this.height) { continue; }
