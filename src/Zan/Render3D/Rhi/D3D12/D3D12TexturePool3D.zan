@@ -258,9 +258,11 @@ public sealed class D3D12TexturePool3D {
     public void Dispose() {
         if (this.d3d != null && this.d3d.IsReady) { this.d3d.WaitIdle(); }
         if (this.entries != null) {
-            foreach (long k in this.entries.Keys) {
-                D3D12PooledTexEntry e = this.entries[k];
-                if (e != null && e.Resource != (nint)0) { D3D12Com.Release(ref e.Resource); }
+            foreach (long k in this.entries) {
+                D3D12PooledTexEntry e = null;
+                if (this.entries.TryGetValue(k, out e) && e != null && e.Resource != (nint)0) {
+                    D3D12Com.Release(ref e.Resource);
+                }
             }
             this.entries.Clear();
         }

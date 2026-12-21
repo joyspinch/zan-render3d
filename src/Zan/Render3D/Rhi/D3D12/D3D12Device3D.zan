@@ -575,9 +575,9 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
         this.AbortFrameBatch();
         this.WaitIdle();
         if (this.buffers != null) {
-            foreach (long k in this.buffers.Keys) {
-                D3D12BufferEntry e = this.buffers[k];
-                if (e != null && e.Resource != (nint)0) {
+            foreach (long k in this.buffers) {
+                D3D12BufferEntry e = null;
+                if (this.buffers.TryGetValue(k, out e) && e != null && e.Resource != (nint)0) {
                     if (e.MappedPtr != (nint)0) {
                         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(e.Resource, 9), e.Resource, 0u, (nint)0);
                         e.MappedPtr = (nint)0;
