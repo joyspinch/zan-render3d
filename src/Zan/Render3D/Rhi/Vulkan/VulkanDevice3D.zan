@@ -1439,7 +1439,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         this.batchPending = false;
         this.SavePipelineCache();
         if (this.buffers != null && this.device != (nint)0) {
-            foreach (long k in this.buffers.Keys) {
+            foreach (long k in this.buffers) {
                 VkBufferEntry e = this.buffers[k];
                 if (e != null) {
                     if (e.SlabId == 0 && e.MappedPtr != (nint)0 && e.Memory != 0UL && this.fnUnmapMemory != (nint)0) {

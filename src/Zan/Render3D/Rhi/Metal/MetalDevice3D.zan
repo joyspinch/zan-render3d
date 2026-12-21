@@ -340,7 +340,7 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D {
 #if (MACOS || IOS) && ARM64
         this.WaitIdle();
         if (this.buffers != null) {
-            foreach (long k in this.buffers.Keys) {
+            foreach (long k in this.buffers) {
                 MtlBufferEntry e = this.buffers[k];
                 if (e != null && e.BufferObj != (nint)0) {
                     NativeMemory.InvokeVoid(fnSend, e.BufferObj, selRelease);

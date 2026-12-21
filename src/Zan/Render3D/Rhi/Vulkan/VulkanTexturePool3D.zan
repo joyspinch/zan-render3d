@@ -400,7 +400,7 @@ public sealed class VulkanTexturePool3D {
         if (this.vk != null && this.vk.IsReady) { this.vk.WaitIdle(); }
         if (this.entries != null) {
             nint dev = this.vk != null ? this.vk.RawDevice : (nint)0;
-            foreach (long k in this.entries.Keys) {
+            foreach (long k in this.entries) {
                 VkPooledTexEntry e = this.entries[k];
                 if (e != null) {
                     if (e.ImageView != 0UL && this.fnDestroyImageView != (nint)0 && dev != (nint)0) {

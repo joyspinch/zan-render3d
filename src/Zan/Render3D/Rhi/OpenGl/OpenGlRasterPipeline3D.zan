@@ -509,7 +509,7 @@ public sealed class OpenGlRasterPipeline3D {
         this.readbackRow = null;
         if (this.gl != null && this.gl.IsReady && this.gl.MakeCurrent()) {
             if (this.meshes != null) {
-                foreach (long k in this.meshes.Keys) {
+                foreach (long k in this.meshes) {
                     OpenGlMeshEntry e = this.meshes[k];
                     if (e != null) {
                         uint v = e.Vao; uint b = e.Vbo; uint ib = e.Ebo;
@@ -521,7 +521,7 @@ public sealed class OpenGlRasterPipeline3D {
                 this.meshes.Clear();
             }
             if (this.textures != null) {
-                foreach (long k in this.textures.Keys) {
+                foreach (long k in this.textures) {
                     uint t = this.textures[k];
                     if (t != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteTextures, 1, ref t); }
                 }

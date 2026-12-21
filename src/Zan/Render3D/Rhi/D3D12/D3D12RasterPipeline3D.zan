@@ -762,7 +762,7 @@ public sealed class D3D12RasterPipeline3D {
         this.batchSerial = 0L;
         if (this.textures != null) {
             List<D3D12TexEntry> list = new List<D3D12TexEntry>();
-            foreach (long k in this.textures.Keys) { list.Add(this.textures[k]); }
+            foreach (long k in this.textures) { list.Add(this.textures[k]); }
             this.textures.Clear();
             for (int i = 0; i < list.Count; i = i + 1) {
                 if (list[i] != null && list[i].Resource != (nint)0) {

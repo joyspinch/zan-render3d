@@ -889,7 +889,7 @@ public sealed class VulkanRasterPipeline3D {
             nint dev = this.vk.RawDevice;
             if (this.textures != null) {
                 List<VkTextureEntry> list = new List<VkTextureEntry>();
-                foreach (long k in this.textures.Keys) { list.Add(this.textures[k]); }
+                foreach (long k in this.textures) { list.Add(this.textures[k]); }
                 this.textures.Clear();
                 for (int i = 0; i < list.Count; i = i + 1) {
                     VkTextureEntry te = list[i];
