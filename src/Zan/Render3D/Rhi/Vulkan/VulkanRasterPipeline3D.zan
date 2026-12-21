@@ -787,8 +787,13 @@ public sealed class VulkanRasterPipeline3D {
             ulong lastBoundSet = 0UL;
             ulong lastVbuf = 0UL;
             ulong lastIbuf = 0UL;
-            // 在本次命令录制内复用已解析的资源。下一帧必须重新查找，句柄可能已被销毁。
+            // 在本次命令录制内复用已解析的资源与尾部光照材质常量。下一帧必须重新查找，句柄可能已被销毁。
             long lastVertex = 0L; long lastIndex = 0L; long lastTexture = 0L;
+            bool tailValid = false;
+            float pLx = 0.0f; float pLy = 0.0f; float pLz = 0.0f; float pRough = 0.0f;
+            float pVx = 0.0f; float pVy = 0.0f; float pVz = 0.0f; float pMetal = 0.0f;
+            float pAr = 0.0f; float pAg = 0.0f; float pAb = 0.0f; float pAmb = 0.0f;
+            float pLr = 0.0f; float pLg = 0.0f; float pLb = 0.0f; float pSpec = 0.0f;
             for (int i = 0; i < items.Count; i = i + 1) {
                 VulkanDrawItem3D it = items[i];
                 if (it == null || it.IndexCount <= 0 || it.MvpColMajor == null || it.MvpColMajor.Length < 16) { continue; }
@@ -807,24 +812,37 @@ public sealed class VulkanRasterPipeline3D {
                 }
 
                 NativeMemory.Copy(pcBuf, (nint)it.MvpColMajor, 64);
-                NativeMemory.At<float>(pcBuf, 16L) = it.LightX;
-                NativeMemory.At<float>(pcBuf, 17L) = it.LightY;
-                NativeMemory.At<float>(pcBuf, 18L) = it.LightZ;
-                NativeMemory.At<float>(pcBuf, 19L) = it.Roughness;
-                NativeMemory.At<float>(pcBuf, 20L) = it.ViewX;
-                NativeMemory.At<float>(pcBuf, 21L) = it.ViewY;
-                NativeMemory.At<float>(pcBuf, 22L) = it.ViewZ;
-                NativeMemory.At<float>(pcBuf, 23L) = it.Metallic;
-                NativeMemory.At<float>(pcBuf, 24L) = it.AlbedoR;
-                NativeMemory.At<float>(pcBuf, 25L) = it.AlbedoG;
-                NativeMemory.At<float>(pcBuf, 26L) = it.AlbedoB;
-                NativeMemory.At<float>(pcBuf, 27L) = it.Ambient;
-                NativeMemory.At<float>(pcBuf, 28L) = it.LightR;
-                NativeMemory.At<float>(pcBuf, 29L) = it.LightG;
-                NativeMemory.At<float>(pcBuf, 30L) = it.LightB;
-                NativeMemory.At<float>(pcBuf, 31L) = it.SpecularStrength;
-
-                NativeMemory.InvokeVoid(this.fnCmdPushConstants, cmd, this.pipeLayout, 0x11u, 0u, 128u, pcBuf);
+                bool sameTail = tailValid
+                    && it.LightX == pLx && it.LightY == pLy && it.LightZ == pLz && it.Roughness == pRough
+                    && it.ViewX == pVx && it.ViewY == pVy && it.ViewZ == pVz && it.Metallic == pMetal
+                    && it.AlbedoR == pAr && it.AlbedoG == pAg && it.AlbedoB == pAb && it.Ambient == pAmb
+                    && it.LightR == pLr && it.LightG == pLg && it.LightB == pLb && it.SpecularStrength == pSpec;
+                if (sameTail) {
+                    NativeMemory.InvokeVoid(this.fnCmdPushConstants, cmd, this.pipeLayout, 0x11u, 0u, 64u, pcBuf);
+                } else {
+                    pLx = it.LightX; pLy = it.LightY; pLz = it.LightZ; pRough = it.Roughness;
+                    pVx = it.ViewX; pVy = it.ViewY; pVz = it.ViewZ; pMetal = it.Metallic;
+                    pAr = it.AlbedoR; pAg = it.AlbedoG; pAb = it.AlbedoB; pAmb = it.Ambient;
+                    pLr = it.LightR; pLg = it.LightG; pLb = it.LightB; pSpec = it.SpecularStrength;
+                    tailValid = true;
+                    NativeMemory.At<float>(pcBuf, 16L) = pLx;
+                    NativeMemory.At<float>(pcBuf, 17L) = pLy;
+                    NativeMemory.At<float>(pcBuf, 18L) = pLz;
+                    NativeMemory.At<float>(pcBuf, 19L) = pRough;
+                    NativeMemory.At<float>(pcBuf, 20L) = pVx;
+                    NativeMemory.At<float>(pcBuf, 21L) = pVy;
+                    NativeMemory.At<float>(pcBuf, 22L) = pVz;
+                    NativeMemory.At<float>(pcBuf, 23L) = pMetal;
+                    NativeMemory.At<float>(pcBuf, 24L) = pAr;
+                    NativeMemory.At<float>(pcBuf, 25L) = pAg;
+                    NativeMemory.At<float>(pcBuf, 26L) = pAb;
+                    NativeMemory.At<float>(pcBuf, 27L) = pAmb;
+                    NativeMemory.At<float>(pcBuf, 28L) = pLr;
+                    NativeMemory.At<float>(pcBuf, 29L) = pLg;
+                    NativeMemory.At<float>(pcBuf, 30L) = pLb;
+                    NativeMemory.At<float>(pcBuf, 31L) = pSpec;
+                    NativeMemory.InvokeVoid(this.fnCmdPushConstants, cmd, this.pipeLayout, 0x11u, 0u, 128u, pcBuf);
+                }
                 if (vbuf != lastVbuf) {
                     NativeMemory.Write<ulong>(vbArr, vbuf);
                     NativeMemory.InvokeVoid(this.fnCmdBindVertexBuffers, cmd, 0u, 1u, vbArr, vbOff);

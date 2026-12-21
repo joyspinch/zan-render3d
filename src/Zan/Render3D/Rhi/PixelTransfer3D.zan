@@ -6,9 +6,20 @@ namespace Zan.Render3D.Rhi;
 internal static class PixelTransfer3D {
     // RGBA8 ↔ BGRA8。支持原地转换、非对齐目标和非整组尾部。
     public static void SwapRedBlue(nint src, nint dst, long pixels) {
-        // 低字节在前，每组四个像素按 2,1,0,3 / 6,5,4,7 / ... 读取。
+        // 低字节在前，每组四个像素按 2,1,0,3 / 6,5,4,7 / ... 读取；4 路展开饱和 128-bit SIMD 吞吐。
         Vector128 order = Vector128.Create(0x0704050603000102L, 0x0F0C0D0E0B08090AL);
         long i = 0L;
+        for (; i + 16L <= pixels; i += 16L) {
+            nint off = (nint)(i * 4L);
+            Vector128 v0 = Vector128.Load(src + off);
+            Vector128 v1 = Vector128.Load(src + off + (nint)16);
+            Vector128 v2 = Vector128.Load(src + off + (nint)32);
+            Vector128 v3 = Vector128.Load(src + off + (nint)48);
+            Vector128.Store(dst + off, Vector128.Shuffle(v0, order));
+            Vector128.Store(dst + off + (nint)16, Vector128.Shuffle(v1, order));
+            Vector128.Store(dst + off + (nint)32, Vector128.Shuffle(v2, order));
+            Vector128.Store(dst + off + (nint)48, Vector128.Shuffle(v3, order));
+        }
         for (; i + 4L <= pixels; i += 4L) {
             nint off = (nint)(i * 4L);
             Vector128.Store(dst + off, Vector128.Shuffle(Vector128.Load(src + off), order));

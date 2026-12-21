@@ -616,6 +616,7 @@ public sealed class UniversalRenderer3D {
             SoftRaster3D sr = new SoftRaster3D();
             if (!sr.Resize(targetWidth, targetHeight)) { sr.Dispose(); return false; }
             sr.ParallelRaster = true;
+            sr.DeferGeometry = true;
             sr.DepthTest = true;
             sr.DepthWrite = true;
             sr.CullMode = SoftRaster3D.CullNone;
@@ -1028,7 +1029,9 @@ public sealed class UniversalRenderer3D {
         float[] mvpRow = this.softMvpRow;
         float[] mdlRow = this.softMdlRow;
         float[] mvpCol = this.softMvpScratch;
+        float ySign = l.FlipYForVulkanViewProj ? -1.0f : 1.0f;
         UniversalMeshEntry3D e = null;
+        float[] lastMdl = null;
         for (int i = 0; i < items.Count; i = i + 1) {
             UniversalDrawItem3D u = items[i];
             if (u == null) { continue; }
@@ -1038,13 +1041,19 @@ public sealed class UniversalRenderer3D {
             }
             float[] mdl = (u.ModelColMajor != null && u.ModelColMajor.Length >= 16) ? u.ModelColMajor : l.ModelColMajor;
             if (this.CullMesh(e, mdl)) { continue; }
-            UniversalLighting3D.MatMulColMajorInto(l.ViewProjColMajor, mdl, mvpCol);
-            for (int row = 0; row < 4; row = row + 1) {
-                float ySign = (l.FlipYForVulkanViewProj && row == 1) ? -1.0f : 1.0f;
-                for (int col = 0; col < 4; col = col + 1) {
-                    mvpRow[row * 4 + col] = mvpCol[col * 4 + row] * ySign;
-                    mdlRow[row * 4 + col] = mdl[col * 4 + row];
-                }
+            if ((object)mdl != (object)lastMdl) {
+                UniversalLighting3D.MatMulColMajorInto(l.ViewProjColMajor, mdl, mvpCol);
+                mvpRow[0] = mvpCol[0]; mvpRow[1] = mvpCol[4]; mvpRow[2] = mvpCol[8];  mvpRow[3] = mvpCol[12];
+                mvpRow[4] = mvpCol[1] * ySign; mvpRow[5] = mvpCol[5] * ySign; mvpRow[6] = mvpCol[9] * ySign; mvpRow[7] = mvpCol[13] * ySign;
+                mvpRow[8] = mvpCol[2]; mvpRow[9] = mvpCol[6]; mvpRow[10] = mvpCol[10]; mvpRow[11] = mvpCol[14];
+                mvpRow[12] = mvpCol[3]; mvpRow[13] = mvpCol[7]; mvpRow[14] = mvpCol[11]; mvpRow[15] = mvpCol[15];
+                mdlRow[0] = mdl[0]; mdlRow[1] = mdl[4]; mdlRow[2] = mdl[8];  mdlRow[3] = mdl[12];
+                mdlRow[4] = mdl[1]; mdlRow[5] = mdl[5]; mdlRow[6] = mdl[9];  mdlRow[7] = mdl[13];
+                mdlRow[8] = mdl[2]; mdlRow[9] = mdl[6]; mdlRow[10] = mdl[10]; mdlRow[11] = mdl[14];
+                mdlRow[12] = mdl[3]; mdlRow[13] = mdl[7]; mdlRow[14] = mdl[11]; mdlRow[15] = mdl[15];
+                this.softRaster.SetMvp(mvpRow);
+                this.softRaster.SetModel(mdlRow);
+                lastMdl = mdl;
             }
             float tr = u.AlbedoR; float tg = u.AlbedoG; float tb = u.AlbedoB;
             UniversalCpuTex3D ct = this.ResolveCpuTex(u.TextureHandle);
@@ -1055,8 +1064,6 @@ public sealed class UniversalRenderer3D {
             }
             int tintR = ClampByte(tr); int tintG = ClampByte(tg); int tintB = ClampByte(tb);
             this.softRaster.TintArgb = unchecked((int)(0xFF000000u | ((uint)tintR << 16) | ((uint)tintG << 8) | (uint)tintB));
-            this.softRaster.SetMvp(mvpRow);
-            this.softRaster.SetModel(mdlRow);
             this.softRaster.DrawTriangles(e.CpuVerts, e.VertexCount, 12, 0, 3, 8, e.CpuIndices, e.IndexCount);
         }
         this.softRaster.TintArgb = -1;

@@ -40,8 +40,14 @@ public sealed class SoftRaster3D {
     internal const int FlagBlend = 4;
     internal const int FlagWriteIds = 8;
     internal const int FlagConstColor = 16;
-    // 命令缓冲上限（条）；满了先 Flush，次序不变
+    internal const int FlagPreEdges = 32;
+    const int BandShift = 4;
+    const int BandH = 16;
+    const int UpBandShift = 3;
+    const int UpBandH = 8;
+    // 命令缓冲初始容量与立即模式自适应上限（条）；按需扩容至 CmdMaxImmediate 以保持整帧单次融合 Clear+Hi-Z
     const int CmdFlushAt = 16384;
+    const int CmdMaxImmediate = 131072;
     // 延迟几何：每个作业最多处理的图元数（大网格拆成多个作业以均衡多核）
     const int JobPrims = 512;
     // 作业表：8 个 4 字节槽。[0] 绘制序号 [1] p0 [2] p1 [3] 输出起点（条）[4] 容量 [5] 实际条数 [6] 通过图元数 [7] 1=在溢出区
@@ -101,40 +107,70 @@ public sealed class SoftRaster3D {
     static int[] geoPoolLocks;
     SoftGeometry3D main;
     SoftGeometry3D redoGeo;
+    nint immY;
     nint snap;
     nint writtenCell;
-    // 延迟几何：绘制记录（快照 + 网格参数）、作业表、命令区、溢出区
+    // 延迟几何：绘制记录（快照 + 网格参数）、作业表、命令区、溢出区与紧凑行区间侧表
     nint drawRecs;
     int drawCount;
     int drawCap;
     nint jobs;
     int jobCap;
     nint arena;
+    nint arenaY;
     long arenaCap;
     nint spill;
+    nint spillY;
     long spillCap;
+    // 16 行分带前缀和命令索引桶（消除并行光栅 O(Bands × Cmds) 全量扫描）
+    nint binRefs;
+    long binRefsCap;
+    int[] bandOffsets;
+    int[] bandCursor;
     int drawsWithOutput;
-    // 放大上屏用的输出缓冲（PresentScaled）
+    // 放大上屏用的输出缓冲与可分离采样工作区（PresentScaled 零闭包分配）
     nint outPtr;
     int outCapacity;
     nint outBitmapPtr;
     ulong outSerial;
+    nint upScratch;
+    long upScratchBytes;
+    nint upMapPtr;
+    int upMapCap;
+    int upMapSw;
+    int upMapDw;
 
-    // 预绑定的无环并行分派委托与帧内瞬态参数（消除每帧 3~4 次 Parallel.ForRange 闭包分配）
-    Action<int, int> clearRangeDelegate;
-    Action<int, int> immRangeDelegate;
-    Action<int, int> geomRangeDelegate;
-    Action<int, int> deferRangeDelegate;
+    // 零闭包、零全局弱表锁的并行派发槽（单活跃光栅器 0B 堆分配且工作线程零锁读取，多实例重入自动回落局部闭包）
+    const int ParOpClear = 0;
+    const int ParOpBinnedBand = 1;
+    const int ParOpGeom = 2;
+    const int ParOpUpscale = 3;
+    const int HiZShift = 4;
+
+    static int parActiveLock;
+    static SoftRaster3D parActive;
+    static int parActiveOp;
+    static Action<int, int> parStaticAction;
+
     nint parClearCp;
     nint parClearDp;
     nint parClearIp;
     uint parClearCv;
     int parClearX0;
     int parClearX1;
-    int parImmCount;
-    int parJobCount;
     nint parCell;
     bool parBandClear;
+    int parCursor;
+    int parTotalUnits;
+    int parWorkerSlots;
+    nint hizBuf;
+    long hizBufBytes;
+    int parHiZChunksPerRow;
+    int parHiZSlotStrideBytes;
+    int parUpSw;
+    int parUpSh;
+    int parUpDw;
+    int parUpDh;
     bool pendClear;
     bool pendClearColor;
     bool pendClearDepth;
@@ -166,26 +202,80 @@ public sealed class SoftRaster3D {
         this.ModelRev = 1;
         this.EnvRev = 1;
         this.ParallelRaster = true;
-        WeakReference<SoftRaster3D> weakSelf = new WeakReference<SoftRaster3D>(this);
-        this.clearRangeDelegate = (int ys, int ye) => {
-            SoftRaster3D self = weakSelf.Target;
-            if (self != null) { self.RunClearRange(ys, ye); }
-        };
-        this.immRangeDelegate = (int ys, int ye) => {
-            SoftRaster3D self = weakSelf.Target;
-            if (self != null) { self.RunImmediateRange(ys, ye); }
-        };
-        this.geomRangeDelegate = (int s, int e) => {
-            SoftRaster3D self = weakSelf.Target;
-            if (self != null) { self.RunGeomRange(s, e); }
-        };
-        this.deferRangeDelegate = (int ys, int ye) => {
-            SoftRaster3D self = weakSelf.Target;
-            if (self != null) { self.RunDeferredRange(ys, ye); }
-        };
         SetIdentity(this.mvp);
         SetIdentity(this.model);
         this.ResetState();
+    }
+
+    [AlwaysInline]
+    static int CalcStealWorkers(int units) {
+        int w = Parallel.ProcessorCount * 2;
+        if (w < 2) { w = 2; }
+        if (w > 64) { w = 64; }
+        if (w > units) { w = units; }
+        return w;
+    }
+
+    bool EnsureHiZScratch(int W, int workerSlots) {
+        int chunksPerRow = (W + 15) >> HiZShift;
+        int slotBytes = ((BandH * chunksPerRow * 8) + 63) & ~63;
+        long need = (long)workerSlots * (long)slotBytes;
+        if (need > this.hizBufBytes) {
+            if (this.hizBuf != 0) { NativeMemory.Free(this.hizBuf); }
+            this.hizBuf = NativeMemory.Alloc((nint)need);
+            this.hizBufBytes = this.hizBuf != 0 ? need : 0L;
+        }
+        if (this.hizBuf == 0) {
+            this.parHiZChunksPerRow = 0;
+            this.parHiZSlotStrideBytes = 0;
+            return false;
+        }
+        this.parHiZChunksPerRow = chunksPerRow;
+        this.parHiZSlotStrideBytes = slotBytes;
+        return true;
+    }
+
+    [AlwaysInline]
+    static void InitBandHiZ(nint bandHiZ, int totalChunks) {
+        Vector256 vd = Vector256.Create(NativeMemory.AsI32(3.0e38f));
+        int c4 = totalChunks & ~3;
+        for (int c = 0; c < c4; c = c + 4) {
+            Vector256.Store(bandHiZ + (nint)(c * 8), vd);
+        }
+        for (int c = c4; c < totalChunks; c = c + 1) {
+            long fi = (long)(c * 2);
+            NativeMemory.At<float>(bandHiZ, fi) = 3.0e38f;
+            NativeMemory.At<float>(bandHiZ, fi + 1L) = 3.0e38f;
+        }
+    }
+
+    void DispatchPar(int start, int end, int opKind) {
+        if (Atomic.CompareExchangeBool(ref SoftRaster3D.parActiveLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            try {
+                if (SoftRaster3D.parStaticAction == null) {
+                    SoftRaster3D.parStaticAction = (int a, int b) => {
+                        SoftRaster3D self = SoftRaster3D.parActive;
+                        if (self != null) { self.RunParOp(SoftRaster3D.parActiveOp, a, b); }
+                    };
+                }
+                SoftRaster3D.parActive = this;
+                SoftRaster3D.parActiveOp = opKind;
+                Parallel.ForRange(start, end, SoftRaster3D.parStaticAction);
+            } finally {
+                SoftRaster3D.parActive = null;
+                Atomic.Store(ref SoftRaster3D.parActiveLock, 0, MemoryOrder.Release);
+            }
+        } else {
+            int op = opKind;
+            Parallel.ForRange(start, end, (int a, int b) => { this.RunParOp(op, a, b); });
+        }
+    }
+
+    void RunParOp(int op, int a, int b) {
+        if (op == ParOpClear) { this.RunClearRange(a, b); }
+        else if (op == ParOpBinnedBand) { this.RunBinnedBandRange(a, b); }
+        else if (op == ParOpGeom) { this.RunGeomRange(a, b); }
+        else { this.RunUpscaleBandRange(a, b); }
     }
 
     private void RunClearRange(int ys, int ye) {
@@ -193,31 +283,123 @@ public sealed class SoftRaster3D {
             this.parClearCv, this.parClearX0, this.parClearX1, ys, ye);
     }
 
-    private void RunImmediateRange(int ys, int ye) {
+    private void RunBinnedBandRange(int s, int e) {
+        int slot0 = (s + 63) >> 6;
+        int slot1 = (e + 63) >> 6;
+        if (slot0 >= slot1 || slot0 < 0 || slot0 >= this.parWorkerSlots) { return; }
+        int totalBands = this.parTotalUnits;
         int W = this.width;
-        int n = W * this.height;
-        if (this.parBandClear) {
-            ClearRows(this.parClearCp, this.parClearDp, this.parClearIp, W, n, this.parClearCv, 0, W, ys, ye);
+        int H = this.height;
+        int n = W * H;
+        nint cp = this.colorPtr;
+        nint dp = this.depthPtr;
+        nint ip = this.idPtr;
+        nint refs = this.binRefs;
+        int[] off = this.bandOffsets;
+        bool doClear = this.parBandClear;
+        int chunksPerRow = this.parHiZChunksPerRow;
+        nint bandHiZ = (doClear && this.parClearDp != 0 && this.hizBuf != 0 && this.parHiZSlotStrideBytes > 0)
+            ? (this.hizBuf + (nint)((long)slot0 * (long)this.parHiZSlotStrideBytes))
+            : (nint)0;
+        long wr = 0L;
+        while (true) {
+            int b = Atomic.FetchAdd(ref this.parCursor, 1, MemoryOrder.Relaxed);
+            if (b >= totalBands) { break; }
+            int ys = b << BandShift;
+            int ye = ys + BandH;
+            if (ye > H) { ye = H; }
+            if (doClear) {
+                ClearRows(this.parClearCp, this.parClearDp, this.parClearIp, W, n, this.parClearCv, 0, W, ys, ye);
+            }
+            int r0 = off[b];
+            int r1 = off[b + 1];
+            if (r0 >= r1) { continue; }
+            if (bandHiZ != 0) {
+                InitBandHiZ(bandHiZ, (ye - ys) * chunksPerRow);
+            }
+            for (int r = r0; r < r1; r = r + 1) {
+                nint rec = NativeMemory.At<nint>(refs, (long)r);
+                int y0 = NativeMemory.At<int>(rec, 4L);
+                int y1 = NativeMemory.At<int>(rec, 6L);
+                if (y0 < ys) { y0 = ys; }
+                if (y1 > ye) { y1 = ye; }
+                if (y0 >= y1) { continue; }
+                if (NativeMemory.At<int>(rec, 0L) == CmdTri) {
+                    wr = wr + ExecTri(rec, cp, dp, ip, W, n, y0, y1, bandHiZ, ys, chunksPerRow);
+                } else {
+                    wr = wr + ExecLine(rec, cp, dp, ip, W, n, y0, y1, bandHiZ, ys, chunksPerRow);
+                }
+            }
         }
-        long wr = ExecRange(this.main.Out, this.parImmCount, this.colorPtr, this.depthPtr, this.idPtr, W, n, ys, ye);
         if (wr != 0L) { AtomicInt.NativeAdd(this.parCell, wr); }
     }
 
     private void RunGeomRange(int s, int e) {
-        int j0 = (s + 63) / 64;
-        int j1 = (e + 63) / 64;
-        if (j0 < j1) { GeometryJobs(this.drawRecs, this.jobs, this.arena, j0, j1); }
+        int slot0 = (s + 63) >> 6;
+        int slot1 = (e + 63) >> 6;
+        if (slot0 >= slot1) { return; }
+        int totalJobs = this.parTotalUnits;
+        nint recs = this.drawRecs;
+        nint jobsP = this.jobs;
+        nint ar = this.arena;
+        nint arY = this.arenaY;
+        int slot = -1;
+        SoftGeometry3D g = RentGeometryWorker(slot0, out slot);
+        try {
+            int rs = SoftGeometry3D.SnapSlots * 4;
+            Span<int> jt = new Span<int>(jobsP, totalJobs * JobSlots);
+            int loaded = -1;
+            while (true) {
+                int j0 = Atomic.FetchAdd(ref this.parCursor, 2, MemoryOrder.Relaxed);
+                if (j0 >= totalJobs) { break; }
+                int j1 = j0 + 2;
+                if (j1 > totalJobs) { j1 = totalJobs; }
+                for (int k = j0; k < j1; k = k + 1) {
+                    int o = k * JobSlots;
+                    int d = jt[o];
+                    nint rec = recs + (nint)((long)d * (long)rs);
+                    if (d != loaded) {
+                        g.Load(rec);
+                        loaded = d;
+                    }
+                    long outStart = (long)jt[o + 3];
+                    g.Out = ar + (nint)(outStart * (long)CmdBytes);
+                    g.OutY = arY + (nint)(outStart * 4L);
+                    g.Count = 0;
+                    g.Cap = jt[o + 4];
+                    g.Overflow = false;
+                    int drawn = g.ProcessDraw(rec, jt[o + 1], jt[o + 2]);
+                    jt[o + 5] = g.Overflow ? -1 : g.Count;
+                    jt[o + 6] = drawn;
+                }
+            }
+        } finally {
+            ReturnGeometryWorker(slot);
+        }
     }
 
-    private void RunDeferredRange(int ys, int ye) {
-        int W = this.width;
-        int n = W * this.height;
-        if (this.parBandClear) {
-            ClearRows(this.parClearCp, this.parClearDp, this.parClearIp, W, n, this.parClearCv, 0, W, ys, ye);
+    private void RunUpscaleBandRange(int s, int e) {
+        int slot0 = (s + 63) >> 6;
+        int slot1 = (e + 63) >> 6;
+        if (slot0 >= slot1 || slot0 < 0 || slot0 >= this.parWorkerSlots) { return; }
+        int totalUpBands = this.parTotalUnits;
+        int sw = this.parUpSw;
+        int sh = this.parUpSh;
+        int dw = this.parUpDw;
+        int dh = this.parUpDh;
+        nint scratch = this.upScratch + (nint)((long)slot0 * (long)sw * 16L);
+        while (true) {
+            int bs = Atomic.FetchAdd(ref this.parCursor, 2, MemoryOrder.Relaxed);
+            if (bs >= totalUpBands) { break; }
+            int be = bs + 2;
+            if (be > totalUpBands) { be = totalUpBands; }
+            int ys = bs << UpBandShift;
+            int ye = be << UpBandShift;
+            if (ye > dh) { ye = dh; }
+            if (ys < ye) {
+                UpscaleRowsSeparable(this.colorPtr, sw, sh, this.outPtr, dw, dh, ys, ye, scratch, this.upMapPtr);
+            }
         }
-        long wr = ExecJobs(this.jobs, this.parJobCount, this.arena, this.spill, this.colorPtr, this.depthPtr,
-            this.idPtr, W, n, ys, ye);
-        if (wr != 0L) { AtomicInt.NativeAdd(this.parCell, wr); }
     }
 
     // 恢复默认渲染状态（不动缓冲内容与矩阵）。
@@ -303,14 +485,24 @@ public sealed class SoftRaster3D {
         this.FreeBuffers();
         if (this.bitmapPtr != 0) { NativeMemory.Free(this.bitmapPtr); this.bitmapPtr = 0; }
         if (this.main.Out != 0) { NativeMemory.Free(this.main.Out); this.main.Out = 0; this.main.Cap = 0; }
+        if (this.immY != 0) { NativeMemory.Free(this.immY); this.immY = 0; }
+        this.main.OutY = 0;
         if (this.snap != 0) { NativeMemory.Free(this.snap); this.snap = 0; }
         if (this.drawRecs != 0) { NativeMemory.Free(this.drawRecs); this.drawRecs = 0; this.drawCap = 0; }
         if (this.jobs != 0) { NativeMemory.Free(this.jobs); this.jobs = 0; this.jobCap = 0; }
         if (this.arena != 0) { NativeMemory.Free(this.arena); this.arena = 0; this.arenaCap = 0L; }
+        if (this.arenaY != 0) { NativeMemory.Free(this.arenaY); this.arenaY = 0; }
         if (this.spill != 0) { NativeMemory.Free(this.spill); this.spill = 0; this.spillCap = 0L; }
+        if (this.spillY != 0) { NativeMemory.Free(this.spillY); this.spillY = 0; }
+        if (this.binRefs != 0) { NativeMemory.Free(this.binRefs); this.binRefs = 0; this.binRefsCap = 0L; }
+        if (this.hizBuf != 0) { NativeMemory.Free(this.hizBuf); this.hizBuf = 0; this.hizBufBytes = 0L; }
+        this.parHiZChunksPerRow = 0;
+        this.parHiZSlotStrideBytes = 0;
         if (this.writtenCell != 0) { NativeMemory.Free(this.writtenCell); this.writtenCell = 0; }
         if (this.outPtr != 0) { NativeMemory.Free(this.outPtr); this.outPtr = 0; }
         if (this.outBitmapPtr != 0) { NativeMemory.Free(this.outBitmapPtr); this.outBitmapPtr = 0; }
+        if (this.upScratch != 0) { NativeMemory.Free(this.upScratch); this.upScratch = 0; this.upScratchBytes = 0L; }
+        if (this.upMapPtr != 0) { NativeMemory.Free(this.upMapPtr); this.upMapPtr = 0; this.upMapCap = 0; this.upMapSw = 0; this.upMapDw = 0; }
         this.outCapacity = 0;
         this.width = 0;
         this.height = 0;
@@ -357,7 +549,7 @@ public sealed class SoftRaster3D {
             this.parClearCv = cv;
             this.parClearX0 = 0;
             this.parClearX1 = W;
-            Parallel.ForRange(0, this.height, this.clearRangeDelegate);
+            this.DispatchPar(0, this.height, ParOpClear);
         } else {
             ClearRows(cp, dp, ip, W, n, cv, 0, W, 0, this.height);
         }
@@ -397,7 +589,7 @@ public sealed class SoftRaster3D {
                 this.parClearCv = cv;
                 this.parClearX0 = x0;
                 this.parClearX1 = x1;
-                Parallel.ForRange(this.scY0, this.scY1, this.clearRangeDelegate);
+                this.DispatchPar(this.scY0, this.scY1, ParOpClear);
             } else {
                 ClearRows(cp, dp, ip, W, n, cv, x0, x1, this.scY0, this.scY1);
             }
@@ -447,17 +639,169 @@ public sealed class SoftRaster3D {
 
     // ---- 命令缓冲 ----
 
+    // 立即模式的命令区按需翻倍扩容至 CmdMaxImmediate，避免单帧拆分成多次多核屏障并丢失 Hi-Z。
+    internal bool TryGrowImmediate() {
+        int curCap = this.main.Cap;
+        if (this.main.Out == 0 || this.immY == 0 || curCap <= 0 || curCap >= CmdMaxImmediate) { return false; }
+        int newCap = curCap * 2;
+        if (newCap > CmdMaxImmediate) { newCap = CmdMaxImmediate; }
+        nint nOut = NativeMemory.Alloc((nint)((long)newCap * (long)CmdBytes));
+        nint nY = NativeMemory.Alloc((nint)((long)newCap * 4L));
+        if (nOut == 0 || nY == 0) {
+            if (nOut != 0) { NativeMemory.Free(nOut); }
+            if (nY != 0) { NativeMemory.Free(nY); }
+            return false;
+        }
+        int cnt = this.main.Count;
+        if (cnt > 0) {
+            NativeMemory.Copy(nOut, this.main.Out, (nint)((long)cnt * (long)CmdBytes));
+            NativeMemory.Copy(nY, this.immY, (nint)((long)cnt * 4L));
+        }
+        NativeMemory.Free(this.main.Out);
+        NativeMemory.Free(this.immY);
+        this.main.Out = nOut;
+        this.immY = nY;
+        this.main.OutY = nY;
+        this.main.Cap = newCap;
+        return true;
+    }
+
     // 立即模式的命令区与快照（惰性分配）。
     bool EnsureImmediate() {
         if (this.main.Out == 0) {
             this.main.Out = NativeMemory.Alloc((nint)(CmdFlushAt * CmdBytes));
-            if (this.main.Out == 0) { return false; }
+            this.immY = NativeMemory.Alloc((nint)(CmdFlushAt * 4));
+            if (this.main.Out == 0 || this.immY == 0) {
+                if (this.main.Out != 0) { NativeMemory.Free(this.main.Out); this.main.Out = 0; }
+                if (this.immY != 0) { NativeMemory.Free(this.immY); this.immY = 0; }
+                return false;
+            }
+            this.main.OutY = this.immY;
             this.main.Cap = CmdFlushAt;
             this.main.Count = 0;
         }
         if (this.snap == 0) {
             this.snap = NativeMemory.Alloc((nint)(SoftGeometry3D.SnapSlots * 4));
             if (this.snap == 0) { return false; }
+        }
+        return true;
+    }
+
+    void EnsureBandArrays(int numBands) {
+        if (this.bandOffsets == null || this.bandOffsets.Length < numBands + 1) {
+            int cap = numBands + 65;
+            this.bandOffsets = new int[cap];
+            this.bandCursor = new int[cap];
+        }
+    }
+
+    bool EnsureBinRefs(long need) {
+        if (need <= this.binRefsCap) { return true; }
+        if (this.binRefs != 0) { NativeMemory.Free(this.binRefs); }
+        long cap = need + need / 4L + 256L;
+        this.binRefs = NativeMemory.Alloc((nint)(cap * (long)sizeof(nint)));
+        this.binRefsCap = this.binRefs != 0 ? cap : 0L;
+        return this.binRefs != 0;
+    }
+
+    bool BuildImmediateBins(nint cmds, nint yArr, int count, int numBands) {
+        this.EnsureBandArrays(numBands);
+        int[] cur = this.bandCursor;
+        int[] off = this.bandOffsets;
+        for (int b = 0; b < numBands; b = b + 1) { cur[b] = 0; }
+        int maxBand = numBands - 1;
+        for (int i = 0; i < count; i = i + 1) {
+            uint yp = NativeMemory.At<uint>(yArr, (long)i);
+            int b0 = (int)(yp & 0xFFFFU) >> BandShift;
+            int b1 = ((int)(yp >> 16) - 1) >> BandShift;
+            if (b0 < 0) { b0 = 0; }
+            if (b1 > maxBand) { b1 = maxBand; }
+            for (int b = b0; b <= b1; b = b + 1) { cur[b] = cur[b] + 1; }
+        }
+        int sum = 0;
+        for (int b = 0; b < numBands; b = b + 1) {
+            off[b] = sum;
+            int c = cur[b];
+            cur[b] = sum;
+            sum = sum + c;
+        }
+        off[numBands] = sum;
+        if (sum == 0) { return true; }
+        if (!this.EnsureBinRefs((long)sum)) { return false; }
+        nint refs = this.binRefs;
+        for (int i = 0; i < count; i = i + 1) {
+            uint yp = NativeMemory.At<uint>(yArr, (long)i);
+            int b0 = (int)(yp & 0xFFFFU) >> BandShift;
+            int b1 = ((int)(yp >> 16) - 1) >> BandShift;
+            if (b0 < 0) { b0 = 0; }
+            if (b1 > maxBand) { b1 = maxBand; }
+            nint rec = cmds + (nint)(i * CmdBytes);
+            for (int b = b0; b <= b1; b = b + 1) {
+                int dst = cur[b];
+                cur[b] = dst + 1;
+                NativeMemory.At<nint>(refs, (long)dst) = rec;
+            }
+        }
+        return true;
+    }
+
+    bool BuildDeferredBins(Span<int> jt, int jobCount, int numBands) {
+        this.EnsureBandArrays(numBands);
+        int[] cur = this.bandCursor;
+        int[] off = this.bandOffsets;
+        for (int b = 0; b < numBands; b = b + 1) { cur[b] = 0; }
+        int maxBand = numBands - 1;
+        nint arY = this.arenaY;
+        nint spY = this.spillY;
+        for (int k = 0; k < jobCount; k = k + 1) {
+            int o = k * JobSlots;
+            int cnt = jt[o + 5];
+            if (cnt <= 0) { continue; }
+            nint yBase = (jt[o + 7] != 0 ? spY : arY) + (nint)((long)jt[o + 3] * 4L);
+            for (int i = 0; i < cnt; i = i + 1) {
+                uint yp = NativeMemory.At<uint>(yBase, (long)i);
+                int b0 = (int)(yp & 0xFFFFU) >> BandShift;
+                int b1 = ((int)(yp >> 16) - 1) >> BandShift;
+                if (b0 < 0) { b0 = 0; }
+                if (b1 > maxBand) { b1 = maxBand; }
+                for (int b = b0; b <= b1; b = b + 1) { cur[b] = cur[b] + 1; }
+            }
+        }
+        long sumL = 0L;
+        for (int b = 0; b < numBands; b = b + 1) {
+            off[b] = (int)sumL;
+            int c = cur[b];
+            cur[b] = (int)sumL;
+            sumL = sumL + (long)c;
+        }
+        if (sumL > 2000000000L) { return false; }
+        off[numBands] = (int)sumL;
+        if (sumL == 0L) { return true; }
+        if (!this.EnsureBinRefs(sumL)) { return false; }
+        nint refs = this.binRefs;
+        nint ar = this.arena;
+        nint sp = this.spill;
+        for (int k = 0; k < jobCount; k = k + 1) {
+            int o = k * JobSlots;
+            int cnt = jt[o + 5];
+            if (cnt <= 0) { continue; }
+            bool inSpill = jt[o + 7] != 0;
+            long startCmd = (long)jt[o + 3];
+            nint yBase = (inSpill ? spY : arY) + (nint)(startCmd * 4L);
+            nint cBase = (inSpill ? sp : ar) + (nint)(startCmd * (long)CmdBytes);
+            for (int i = 0; i < cnt; i = i + 1) {
+                uint yp = NativeMemory.At<uint>(yBase, (long)i);
+                int b0 = (int)(yp & 0xFFFFU) >> BandShift;
+                int b1 = ((int)(yp >> 16) - 1) >> BandShift;
+                if (b0 < 0) { b0 = 0; }
+                if (b1 > maxBand) { b1 = maxBand; }
+                nint rec = cBase + (nint)(i * CmdBytes);
+                for (int b = b0; b <= b1; b = b + 1) {
+                    int dst = cur[b];
+                    cur[b] = dst + 1;
+                    NativeMemory.At<nint>(refs, (long)dst) = rec;
+                }
+            }
         }
         return true;
     }
@@ -488,10 +832,13 @@ public sealed class SoftRaster3D {
         nint clrIp = doClear && this.pendClearIds ? ip : 0;
         uint clrCv = this.pendClearCv;
         int W = this.width;
-        int n = W * this.height;
-        if (this.UseParallel(this.height)) {
+        int H = this.height;
+        int n = W * H;
+        int numBands = (H + BandH - 1) >> BandShift;
+        if (this.UseParallel(H) && this.immY != 0 && this.BuildImmediateBins(cmds, this.immY, count, numBands)) {
             nint cell = this.WrittenCell();
             if (cell == 0) { return; }
+            int workers = CalcStealWorkers(numBands);
             this.parBandClear = doClear;
             if (doClear) {
                 this.parClearCp = clrCp;
@@ -499,16 +846,23 @@ public sealed class SoftRaster3D {
                 this.parClearIp = clrIp;
                 this.parClearCv = clrCv;
             }
-            this.parImmCount = count;
+            if (doClear && clrDp != 0) {
+                this.EnsureHiZScratch(W, workers);
+            } else {
+                this.parHiZSlotStrideBytes = 0;
+            }
+            this.parCursor = 0;
+            this.parTotalUnits = numBands;
+            this.parWorkerSlots = workers;
             this.parCell = cell;
-            Parallel.ForRange(0, this.height, this.immRangeDelegate);
+            this.DispatchPar(0, workers << 6, ParOpBinnedBand);
             this.parBandClear = false;
             this.pixelsWritten = this.pixelsWritten + AtomicInt.NativeLoad(cell);
         } else {
             if (doClear) {
-                ClearRows(clrCp, clrDp, clrIp, W, n, clrCv, 0, W, 0, this.height);
+                ClearRows(clrCp, clrDp, clrIp, W, n, clrCv, 0, W, 0, H);
             }
-            this.pixelsWritten = this.pixelsWritten + ExecRange(cmds, count, cp, dp, ip, W, n, 0, this.height);
+            this.pixelsWritten = this.pixelsWritten + ExecRange(cmds, count, cp, dp, ip, W, n, 0, H);
         }
     }
 
@@ -598,7 +952,13 @@ public sealed class SoftRaster3D {
         this.FlushDeferred();
         if (this.main.Out == 0) {
             this.main.Out = NativeMemory.Alloc((nint)(CmdFlushAt * CmdBytes));
-            if (this.main.Out == 0) { return 0; }
+            this.immY = NativeMemory.Alloc((nint)(CmdFlushAt * 4));
+            if (this.main.Out == 0 || this.immY == 0) {
+                if (this.main.Out != 0) { NativeMemory.Free(this.main.Out); this.main.Out = 0; }
+                if (this.immY != 0) { NativeMemory.Free(this.immY); this.immY = 0; }
+                return 0;
+            }
+            this.main.OutY = this.immY;
             this.main.Cap = CmdFlushAt;
             this.main.Count = 0;
         }
@@ -667,19 +1027,30 @@ public sealed class SoftRaster3D {
         if (total > 2000000000L / (long)CmdBytes) { total = 2000000000L / (long)CmdBytes; }
         if (total > this.arenaCap) {
             if (this.arena != 0) { NativeMemory.Free(this.arena); }
+            if (this.arenaY != 0) { NativeMemory.Free(this.arenaY); }
             long cap = total + total / 4;
             this.arena = NativeMemory.Alloc((nint)(cap * (long)CmdBytes));
-            this.arenaCap = this.arena != 0 ? cap : 0L;
-            if (this.arena == 0) { return; }
+            this.arenaY = NativeMemory.Alloc((nint)(cap * 4L));
+            if (this.arena == 0 || this.arenaY == 0) {
+                if (this.arena != 0) { NativeMemory.Free(this.arena); this.arena = 0; }
+                if (this.arenaY != 0) { NativeMemory.Free(this.arenaY); this.arenaY = 0; }
+                this.arenaCap = 0L;
+                return;
+            }
+            this.arenaCap = cap;
         }
         nint recs = this.drawRecs;
         nint jobsP = this.jobs;
         nint ar = this.arena;
+        nint arY = this.arenaY;
         if (this.ParallelRaster && jobCount > 1 && Parallel.ProcessorCount > 1) {
-            // 每个作业映射到 [j*64, j*64+64)，保证作业数不足 64 时也能分到多核；作业起点落在块内的归该块处理
-            Parallel.ForRange(0, jobCount * 64, this.geomRangeDelegate);
+            int geomWorkers = CalcStealWorkers(jobCount);
+            this.parCursor = 0;
+            this.parTotalUnits = jobCount;
+            this.parWorkerSlots = geomWorkers;
+            this.DispatchPar(0, geomWorkers << 6, ParOpGeom);
         } else {
-            GeometryJobs(recs, jobsP, ar, 0, jobCount);
+            GeometryJobs(recs, jobsP, ar, arY, 0, jobCount);
         }
         // 估计不足的作业：按最坏容量串行重做进溢出区
         long spillUsed = 0L;
@@ -691,18 +1062,30 @@ public sealed class SoftRaster3D {
             if (spillUsed + need > this.spillCap) {
                 long cap = (spillUsed + need) * 2L;
                 nint ns = NativeMemory.Alloc((nint)(cap * (long)CmdBytes));
-                if (ns == 0) { jt[o + 5] = 0; continue; }
+                nint nsY = NativeMemory.Alloc((nint)(cap * 4L));
+                if (ns == 0 || nsY == 0) {
+                    if (ns != 0) { NativeMemory.Free(ns); }
+                    if (nsY != 0) { NativeMemory.Free(nsY); }
+                    jt[o + 5] = 0;
+                    continue;
+                }
                 if (this.spill != 0) {
                     if (spillUsed > 0L) { NativeMemory.Copy(ns, this.spill, (nint)(spillUsed * (long)CmdBytes)); }
                     NativeMemory.Free(this.spill);
                 }
+                if (this.spillY != 0) {
+                    if (spillUsed > 0L) { NativeMemory.Copy(nsY, this.spillY, (nint)(spillUsed * 4L)); }
+                    NativeMemory.Free(this.spillY);
+                }
                 this.spill = ns;
+                this.spillY = nsY;
                 this.spillCap = cap;
             }
             if (redo == null) { redo = new SoftGeometry3D(); this.redoGeo = redo; }
             nint rec = recs + (nint)((long)jt[o] * (long)rs);
             redo.Load(rec);
             redo.Out = this.spill + (nint)(spillUsed * (long)CmdBytes);
+            redo.OutY = this.spillY + (nint)(spillUsed * 4L);
             redo.Count = 0;
             redo.Cap = (int)need;
             redo.Overflow = false;
@@ -733,7 +1116,7 @@ public sealed class SoftRaster3D {
             }
         }
         if (drawDrawn > 0) { this.drawsWithOutput = this.drawsWithOutput + 1; }
-        // 2) 按行带光栅化（融合待定全屏清屏）
+        // 2) 按 16 行命令分桶并行光栅化（融合待定全屏清屏）
         bool doClear = this.pendClear;
         this.pendClear = false;
         nint sp = this.spill;
@@ -745,10 +1128,13 @@ public sealed class SoftRaster3D {
         nint clrIp = doClear && this.pendClearIds ? ip : 0;
         uint clrCv = this.pendClearCv;
         int W = this.width;
-        int n = W * this.height;
-        if (this.UseParallel(this.height)) {
+        int H = this.height;
+        int n = W * H;
+        int numBands = (H + BandH - 1) >> BandShift;
+        if (this.UseParallel(H) && this.BuildDeferredBins(jt, jobCount, numBands)) {
             nint cell = this.WrittenCell();
             if (cell == 0) { return; }
+            int workers = CalcStealWorkers(numBands);
             this.parBandClear = doClear;
             if (doClear) {
                 this.parClearCp = clrCp;
@@ -756,16 +1142,23 @@ public sealed class SoftRaster3D {
                 this.parClearIp = clrIp;
                 this.parClearCv = clrCv;
             }
-            this.parJobCount = jobCount;
+            if (doClear && clrDp != 0) {
+                this.EnsureHiZScratch(W, workers);
+            } else {
+                this.parHiZSlotStrideBytes = 0;
+            }
+            this.parCursor = 0;
+            this.parTotalUnits = numBands;
+            this.parWorkerSlots = workers;
             this.parCell = cell;
-            Parallel.ForRange(0, this.height, this.deferRangeDelegate);
+            this.DispatchPar(0, workers << 6, ParOpBinnedBand);
             this.parBandClear = false;
             this.pixelsWritten = this.pixelsWritten + AtomicInt.NativeLoad(cell);
         } else {
             if (doClear) {
-                ClearRows(clrCp, clrDp, clrIp, W, n, clrCv, 0, W, 0, this.height);
+                ClearRows(clrCp, clrDp, clrIp, W, n, clrCv, 0, W, 0, H);
             }
-            this.pixelsWritten = this.pixelsWritten + ExecJobs(jobsP, jobCount, ar, sp, cp, dp, ip, W, n, 0, this.height);
+            this.pixelsWritten = this.pixelsWritten + ExecJobs(jobsP, jobCount, ar, sp, cp, dp, ip, W, n, 0, H);
         }
     }
 
@@ -806,7 +1199,7 @@ public sealed class SoftRaster3D {
     }
 
     // 跑作业 [j0, j1) 的几何前端（一个工作块租用一份前端；快照相同的相邻作业不重复 Load）。
-    static void GeometryJobs(nint recs, nint jobsP, nint ar, int j0, int j1) {
+    static void GeometryJobs(nint recs, nint jobsP, nint ar, nint arY, int j0, int j1) {
         int slot = -1;
         SoftGeometry3D g = RentGeometryWorker(j0, out slot);
         try {
@@ -821,7 +1214,9 @@ public sealed class SoftRaster3D {
                     g.Load(rec);
                     loaded = d;
                 }
-                g.Out = ar + (nint)((long)jt[o + 3] * (long)CmdBytes);
+                long outStart = (long)jt[o + 3];
+                g.Out = ar + (nint)(outStart * (long)CmdBytes);
+                g.OutY = arY + (nint)(outStart * 4L);
                 g.Count = 0;
                 g.Cap = jt[o + 4];
                 g.Overflow = false;
@@ -858,9 +1253,9 @@ public sealed class SoftRaster3D {
             if (y0 < ys) { y0 = ys; }
             if (y1 > ye) { y1 = ye; }
             if (NativeMemory.At<int>(rec, 0L) == CmdTri) {
-                written = written + ExecTri(rec, cp, dp, ip, W, n, y0, y1);
+                written = written + ExecTri(rec, cp, dp, ip, W, n, y0, y1, (nint)0, 0, 0);
             } else {
-                written = written + ExecLine(rec, cp, dp, ip, W, n, y0, y1);
+                written = written + ExecLine(rec, cp, dp, ip, W, n, y0, y1, (nint)0, 0, 0);
             }
         }
         return written;
@@ -991,14 +1386,55 @@ public sealed class SoftRaster3D {
         return r;
     }
 
+    [AlwaysInline]
     internal static float Clamp01(float x) {
         if (x < 0.0f) { return 0.0f; }
         if (x > 1.0f) { return 1.0f; }
         return x;
     }
 
+    [AlwaysInline]
+    static void LowerHiZMin(nint rowHiZ, int chunk, float z) {
+        long idx = (long)(chunk * 2);
+        if (z < NativeMemory.At<float>(rowHiZ, idx)) {
+            NativeMemory.At<float>(rowHiZ, idx) = z;
+        }
+    }
+
+    [AlwaysInline]
+    static void UpdateHiZScalar(nint rowHiZ, int chunk, float z, bool depthTested) {
+        long idx = (long)(chunk * 2);
+        if (z < NativeMemory.At<float>(rowHiZ, idx)) {
+            NativeMemory.At<float>(rowHiZ, idx) = z;
+        }
+        if (!depthTested && z > NativeMemory.At<float>(rowHiZ, idx + 1L)) {
+            NativeMemory.At<float>(rowHiZ, idx + 1L) = z;
+        }
+    }
+
+    [AlwaysInline]
+    static void CommitHiZ16AllPass(nint rowHiZ, int c0, int c1, float triMin, float triMax,
+                                   bool prevAllPass16, float prevMin, float prevMax) {
+        if (c0 == c1) {
+            long idx = (long)(c0 * 2);
+            NativeMemory.At<float>(rowHiZ, idx) = triMin;
+            NativeMemory.At<float>(rowHiZ, idx + 1L) = triMax;
+        } else {
+            LowerHiZMin(rowHiZ, c0, triMin);
+            LowerHiZMin(rowHiZ, c1, triMin);
+            if (prevAllPass16) {
+                float combMin = prevMin < triMin ? prevMin : triMin;
+                float combMax = prevMax > triMax ? prevMax : triMax;
+                long idx = (long)(c0 * 2);
+                NativeMemory.At<float>(rowHiZ, idx) = combMin;
+                NativeMemory.At<float>(rowHiZ, idx + 1L) = combMax;
+            }
+        }
+    }
+
     // 按行区间 [ys, ye) 光栅化一条三角形命令，返回写入像素数。
-    static long ExecTriFastConst(nint rec, nint colorPtr, nint depthPtr, int W, int ys, int ye) {
+    static long ExecTriFastConst(nint rec, nint colorPtr, nint depthPtr, int W, int ys, int ye,
+                                 nint bandHiZ, int bandYs, int chunksPerRow) {
         int x0 = NativeMemory.At<int>(rec, 3L);
         int x1 = NativeMemory.At<int>(rec, 5L);
         float k0 = NativeMemory.At<float>(rec, 10L); float h0 = NativeMemory.At<float>(rec, 11L);
@@ -1013,8 +1449,6 @@ public sealed class SoftRaster3D {
         float e0dx = -k0; float e1dx = -k1; float e2dx = -k2;
         float px0 = (float)x0 + 0.5f;
         Vector128 vConstColor = Vector128.Create((int)constPacked);
-        Vector128 vDz = Vector128.Create(dzdx);
-        Vector128 vStep0123 = Vector128.Create(0.5f, 1.5f, 2.5f, 3.5f);
         long written = 0L;
         for (int y = ys; y < ye; y = y + 1) {
             float py = (float)y + 0.5f;
@@ -1031,6 +1465,7 @@ public sealed class SoftRaster3D {
                 continue;
             }
             int row = y * W;
+            nint rowHiZ = bandHiZ != 0 ? (bandHiZ + (nint)(((y - bandYs) * chunksPerRow) * 8)) : (nint)0;
             float zBase = c0 * azA + c1 * bzA + c2 * czA;
             int inXs = xe;
             int inXe = xe;
@@ -1056,12 +1491,13 @@ public sealed class SoftRaster3D {
                 if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
                     NativeMemory.At<uint>(colorPtr, off) = constPacked;
                     NativeMemory.At<float>(depthPtr, off) = z;
+                    if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); }
                     written = written + 1L;
                 }
             }
             if (inXs < inXe) {
-                written = written + ExecTriInteriorSimd(colorPtr, depthPtr, row, inXs, inXe,
-                    zBase, dzdx, vDz, vStep0123, vConstColor, constPacked, false);
+                written = written + ExecTriInteriorSimd(colorPtr, depthPtr, rowHiZ, row, inXs, inXe,
+                    zBase, dzdx, vConstColor, constPacked);
                 for (int rx = inXe; rx < xe; rx = rx + 1) {
                     float pxc = (float)rx + 0.5f;
                     if (c0 - k0 * pxc < 0.0f) { continue; }
@@ -1072,6 +1508,7 @@ public sealed class SoftRaster3D {
                     if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
                         NativeMemory.At<uint>(colorPtr, off) = constPacked;
                         NativeMemory.At<float>(depthPtr, off) = z;
+                        if (rowHiZ != 0) { LowerHiZMin(rowHiZ, rx >> HiZShift, z); }
                         written = written + 1L;
                     }
                 }
@@ -1080,14 +1517,15 @@ public sealed class SoftRaster3D {
         return written;
     }
 
-    static long ExecTri(nint rec, nint colorPtr, nint depthPtr, nint idPtr, int W, int n, int ys, int ye) {
+    static long ExecTri(nint rec, nint colorPtr, nint depthPtr, nint idPtr, int W, int n, int ys, int ye,
+                        nint bandHiZ, int bandYs, int chunksPerRow) {
         int flags = NativeMemory.At<int>(rec, 1L);
         bool writeIds = (flags & FlagWriteIds) != 0 && idPtr != 0;
         bool depthTest = (flags & FlagDepthTest) != 0;
         bool depthWrite = (flags & FlagDepthWrite) != 0;
         bool blend = (flags & FlagBlend) != 0;
         if (!writeIds && !blend && (flags & FlagConstColor) != 0 && depthTest && depthWrite) {
-            return ExecTriFastConst(rec, colorPtr, depthPtr, W, ys, ye);
+            return ExecTriFastConst(rec, colorPtr, depthPtr, W, ys, ye, bandHiZ, bandYs, chunksPerRow);
         }
         Span<int> hd = new Span<int>(rec, 7);
         Span<float> f = new Span<float>(rec + (nint)28, 24);
@@ -1098,20 +1536,19 @@ public sealed class SoftRaster3D {
         float ax = f[0]; float ay = f[1]; float az = f[2];
         float bx = f[8]; float by = f[9]; float bz = f[10];
         float cx = f[16]; float cy = f[17]; float cz = f[18];
-        float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-        float invArea = 1.0f / area;
+        float invArea;
         float k0; float h0; float p0x; float p0y; float azA;
         float k1; float h1; float p1x; float p1y; float bzA;
         float k2; float h2; float p2x; float p2y; float czA;
-        float dzdx;
-        bool narrowRows;
-        if ((flags & FlagConstColor) != 0) {
+        float dzdx = NativeMemory.At<float>(rec, 32L);
+        bool narrowRows = NativeMemory.At<int>(rec, 33L) != 0;
+        if ((flags & FlagPreEdges) != 0) {
+            invArea = 1.0f / ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax));
             k0 = f[3]; h0 = f[4]; p0x = f[5]; p0y = f[6]; azA = f[7];
             k1 = f[11]; h1 = f[12]; p1x = f[13]; p1y = f[14]; bzA = f[15];
             k2 = f[19]; h2 = f[20]; p2x = f[21]; p2y = f[22]; czA = f[23];
-            dzdx = NativeMemory.At<float>(rec, 32L);
-            narrowRows = NativeMemory.At<int>(rec, 33L) != 0;
         } else {
+            invArea = NativeMemory.At<float>(rec, 31L);
             float s0; float q0x; float q0y;
             EdgeCanon(bx, by, cx, cy, out s0, out p0x, out p0y, out q0x, out q0y);
             float s1; float q1x; float q1y;
@@ -1120,11 +1557,9 @@ public sealed class SoftRaster3D {
             EdgeCanon(ax, ay, bx, by, out s2, out p2x, out p2y, out q2x, out q2y);
             k0 = s0 * (q0y - p0y); k1 = s1 * (q1y - p1y); k2 = s2 * (q2y - p2y);
             h0 = s0 * (q0x - p0x); h1 = s1 * (q1x - p1x); h2 = s2 * (q2x - p2x);
-            azA = az * invArea; bzA = bz * invArea; czA = cz * invArea;
-            dzdx = -(k0 * azA + k1 * bzA + k2 * czA);
-            float span = 8192.0f;
-            narrowRows = ax > -span && ax < span && bx > -span && bx < span && cx > -span && cx < span
-                && ay > -span && ay < span && by > -span && by < span && cy > -span && cy < span;
+            azA = NativeMemory.At<float>(rec, 34L);
+            bzA = NativeMemory.At<float>(rec, 35L);
+            czA = cz * invArea;
         }
         float e0dx = -k0;
         float e1dx = -k1;
@@ -1147,6 +1582,10 @@ public sealed class SoftRaster3D {
         float agA = 0.0f; float bgA = 0.0f; float cgA = 0.0f;
         float abA = 0.0f; float bbA = 0.0f; float cbA = 0.0f;
         float aaA = 0.0f; float baA = 0.0f; float caA = 0.0f;
+        float diwdx = 0.0f;
+        float drdx = 0.0f;
+        float dgdx = 0.0f;
+        float dbdx = 0.0f;
         if (!constColor && !writeIds) {
             aw = f[3]; bw = f[11]; cw = f[19];
             ar = f[4]; ag = f[5]; ab = f[6]; aa = f[7];
@@ -1158,13 +1597,15 @@ public sealed class SoftRaster3D {
             agA = ag * invArea; bgA = bg * invArea; cgA = cg * invArea;
             abA = ab * invArea; bbA = bb * invArea; cbA = cb * invArea;
             aaA = aa * invArea; baA = ba * invArea; caA = ca * invArea;
+            diwdx = -(k0 * awA + k1 * bwA + k2 * cwA);
+            drdx = -(k0 * arA + k1 * brA + k2 * crA);
+            dgdx = -(k0 * agA + k1 * bgA + k2 * cgA);
+            dbdx = -(k0 * abA + k1 * bbA + k2 * cbA);
         }
         bool fastIds = writeIds && depthTest;
         bool fastOpaqueGouraud = !writeIds && !constColor && !blend && depthTest && depthWrite;
         float px0 = (float)x0 + 0.5f;
         Vector128 vEid = Vector128.Create(eid);
-        Vector128 vDz = Vector128.Create(dzdx);
-        Vector128 vStep0123 = Vector128.Create(0.5f, 1.5f, 2.5f, 3.5f);
 
         for (int y = y0; y < y1; y = y + 1) {
             float py = (float)y + 0.5f;
@@ -1181,6 +1622,7 @@ public sealed class SoftRaster3D {
                 continue;
             }
             int row = y * W;
+            nint rowHiZ = bandHiZ != 0 ? (bandHiZ + (nint)(((y - bandYs) * chunksPerRow) * 8)) : (nint)0;
             float zBase = c0 * azA + c1 * bzA + c2 * czA;
             int inXs = xe;
             int inXe = xe;
@@ -1210,12 +1652,13 @@ public sealed class SoftRaster3D {
                     if (z <= 1.0f && z < depth[o]) {
                         ids[o] = eid;
                         depth[o] = z;
+                        if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); }
                         written = written + 1L;
                     }
                 }
                 if (inXs < inXe) {
-                    written = written + ExecTriInteriorSimd(idPtr, depthPtr, row, inXs, inXe,
-                        zBase, dzdx, vDz, vStep0123, vEid, (uint)eid, true);
+                    written = written + ExecTriInteriorSimd(idPtr, depthPtr, rowHiZ, row, inXs, inXe,
+                        zBase, dzdx, vEid, (uint)eid);
                     for (int rx = inXe; rx < xe; rx = rx + 1) {
                         float pxc = (float)rx + 0.5f;
                         w0 = c0 - k0 * pxc;
@@ -1229,6 +1672,7 @@ public sealed class SoftRaster3D {
                         if (z <= 1.0f && z < depth[o]) {
                             ids[o] = eid;
                             depth[o] = z;
+                            if (rowHiZ != 0) { LowerHiZMin(rowHiZ, rx >> HiZShift, z); }
                             written = written + 1L;
                         }
                     }
@@ -1254,18 +1698,19 @@ public sealed class SoftRaster3D {
                             float fb = (w0 * abA + w1 * bbA + w2 * cbA) * rw;
                             color[o] = PackOpaque(fr, fg, fb);
                             depth[o] = z;
+                            if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); }
                             written = written + 1L;
                         }
                     }
                 }
                 if (inXs < inXe) {
-                    if (allOpaqueAlpha && inXe - inXs >= 8) {
-                        written = written + ExecTriGouraudSimd(colorPtr, depthPtr, row, inXs, inXe,
+                    if (allOpaqueAlpha && inXe - inXs >= 4) {
+                        written = written + ExecTriGouraudSimd(colorPtr, depthPtr, rowHiZ, row, inXs, inXe,
                             zBase, dzdx,
-                            c0 * awA + c1 * bwA + c2 * cwA, -(k0 * awA + k1 * bwA + k2 * cwA),
-                            c0 * arA + c1 * brA + c2 * crA, -(k0 * arA + k1 * brA + k2 * crA),
-                            c0 * agA + c1 * bgA + c2 * cgA, -(k0 * agA + k1 * bgA + k2 * cgA),
-                            c0 * abA + c1 * bbA + c2 * cbA, -(k0 * abA + k1 * bbA + k2 * cbA));
+                            c0 * awA + c1 * bwA + c2 * cwA, diwdx,
+                            c0 * arA + c1 * brA + c2 * crA, drdx,
+                            c0 * agA + c1 * bgA + c2 * cgA, dgdx,
+                            c0 * abA + c1 * bbA + c2 * cbA, dbdx);
                     } else {
                         for (int x = inXs; x < inXe; x = x + 1) {
                             float pxc = (float)x + 0.5f;
@@ -1283,6 +1728,7 @@ public sealed class SoftRaster3D {
                                     float fb = (w0 * abA + w1 * bbA + w2 * cbA) * rw;
                                     color[o] = PackOpaque(fr, fg, fb);
                                     depth[o] = z;
+                                    if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); }
                                     written = written + 1L;
                                 }
                             }
@@ -1307,6 +1753,7 @@ public sealed class SoftRaster3D {
                                 float fb = (w0 * abA + w1 * bbA + w2 * cbA) * rw;
                                 color[o] = PackOpaque(fr, fg, fb);
                                 depth[o] = z;
+                                if (rowHiZ != 0) { LowerHiZMin(rowHiZ, rx >> HiZShift, z); }
                                 written = written + 1L;
                             }
                         }
@@ -1330,10 +1777,14 @@ public sealed class SoftRaster3D {
                         if (writeIds) {
                             ids[o] = eid;
                             depth[o] = z;
+                            if (rowHiZ != 0) { UpdateHiZScalar(rowHiZ, x >> HiZShift, z, depthTest); }
                             written = written + 1L;
                         } else if (constColor) {
                             color[o] = constPacked;
-                            if (depthWrite) { depth[o] = z; }
+                            if (depthWrite) {
+                                depth[o] = z;
+                                if (rowHiZ != 0) { UpdateHiZScalar(rowHiZ, x >> HiZShift, z, depthTest); }
+                            }
                             written = written + 1L;
                         } else {
                             float iw = l0 * aw + l1 * bw + l2 * cw;
@@ -1344,7 +1795,10 @@ public sealed class SoftRaster3D {
                                 float fg = (l0 * ag + l1 * bg + l2 * cg) * rw;
                                 float fb = (l0 * ab + l1 * bb + l2 * cb) * rw;
                                 color[o] = blend ? BlendOver(color[o], fr, fg, fb, fa) : PackOpaque(fr, fg, fb);
-                                if (depthWrite) { depth[o] = z; }
+                                if (depthWrite) {
+                                    depth[o] = z;
+                                    if (rowHiZ != 0) { UpdateHiZScalar(rowHiZ, x >> HiZShift, z, depthTest); }
+                                }
                                 written = written + 1L;
                             }
                         }
@@ -1355,10 +1809,9 @@ public sealed class SoftRaster3D {
         return written;
     }
 
-    // 安全内区间 [inXs, inXe) 上的增量 SIMD 深度测试与常量写回（供 fastConst 与 fastIds 共用）。
-    static long ExecTriInteriorSimd(nint dstPtr, nint depthPtr, int row, int inXs, int inXe,
-                                    float zBase, float dzdx, Vector128 vDz, Vector128 vStep0123,
-                                    Vector128 vPayload, uint payloadU32, bool isIds) {
+    // 安全内区间 [inXs, inXe) 上的增量 SIMD 深度测试与常量写回（融合 16px L1 双极值 Hi-Z 早拒与零读快路径）。
+    static long ExecTriInteriorSimd(nint dstPtr, nint depthPtr, nint rowHiZ, int row, int inXs, int inXe,
+                                    float zBase, float dzdx, Vector128 vPayload, uint payloadU32) {
         long written = 0L;
         float zL = zBase + dzdx * ((float)inXs + 0.5f);
         float zR = zBase + dzdx * ((float)(inXe - 1) + 0.5f);
@@ -1367,8 +1820,134 @@ public sealed class SoftRaster3D {
             Vector128 vz = Vector128.Create(zL, zL + dzdx, zL + dzdx * 2.0f, zL + dzdx * 3.0f);
             Vector128 vDz4 = Vector128.Create(dzdx * 4.0f);
             if (inXe - inXs >= 16) {
-                int lim8 = inXe - 7;
                 Vector256 vPay8 = Vector256.Create((int)payloadU32);
+                if (rowHiZ != 0) {
+                    int lim16 = inXe - 15;
+                    bool prevAllPass16 = false;
+                    float prevMin = 0.0f;
+                    float prevMax = 0.0f;
+                    while (x < lim16) {
+                        Vector128 vz1 = Vector128.AddFloat(vz, vDz4);
+                        Vector128 vz2 = Vector128.AddFloat(vz1, vDz4);
+                        Vector128 vz3 = Vector128.AddFloat(vz2, vDz4);
+                        Vector128 vzNext = Vector128.AddFloat(vz3, vDz4);
+                        float firstZ = NativeMemory.AsF32((int)vz.Low);
+                        float lastZ = NativeMemory.AsF32((int)(vz3.High >> 32));
+                        float triMin = dzdx >= 0.0f ? firstZ : lastZ;
+                        float triMax = dzdx >= 0.0f ? lastZ : firstZ;
+                        int c0 = x >> HiZShift;
+                        int c1 = (x + 15) >> HiZShift;
+                        float c0Min = NativeMemory.At<float>(rowHiZ, (long)(c0 * 2));
+                        float c0Max = NativeMemory.At<float>(rowHiZ, (long)(c0 * 2 + 1));
+                        float boundMax = c0Max;
+                        if (c1 != c0) {
+                            float c1Max = NativeMemory.At<float>(rowHiZ, (long)(c1 * 2 + 1));
+                            if (c1Max > boundMax) { boundMax = c1Max; }
+                        }
+                        if (triMin >= boundMax) {
+                            vz = vzNext;
+                            prevAllPass16 = false;
+                            x = x + 16;
+                            continue;
+                        }
+                        float boundMin = c0Min;
+                        if (c1 != c0) {
+                            float c1Min = NativeMemory.At<float>(rowHiZ, (long)(c1 * 2));
+                            if (c1Min < boundMin) { boundMin = c1Min; }
+                        }
+                        long off = (long)(row + x);
+                        nint dAddr0 = depthPtr + (nint)(off * 4L);
+                        nint cAddr0 = dstPtr + (nint)(off * 4L);
+                        if (triMax < boundMin) {
+                            Vector128.Store(dAddr0, vz);
+                            Vector128.Store(dAddr0 + (nint)16, vz1);
+                            Vector128.Store(dAddr0 + (nint)32, vz2);
+                            Vector128.Store(dAddr0 + (nint)48, vz3);
+                            Vector256.Store(cAddr0, vPay8);
+                            Vector256.Store(cAddr0 + (nint)32, vPay8);
+                            written = written + 16L;
+                            CommitHiZ16AllPass(rowHiZ, c0, c1, triMin, triMax, prevAllPass16, prevMin, prevMax);
+                            prevAllPass16 = true;
+                            prevMin = triMin;
+                            prevMax = triMax;
+                            vz = vzNext;
+                            x = x + 16;
+                            continue;
+                        }
+                        Vector128 vd0 = Vector128.Load(dAddr0);
+                        Vector128 vd1 = Vector128.Load(dAddr0 + (nint)16);
+                        Vector128 vd2 = Vector128.Load(dAddr0 + (nint)32);
+                        Vector128 vd3 = Vector128.Load(dAddr0 + (nint)48);
+                        int m0 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd0)) & 0x8888;
+                        int m1 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz1, vd1)) & 0x8888;
+                        int m2 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz2, vd2)) & 0x8888;
+                        int m3 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz3, vd3)) & 0x8888;
+                        if (m0 == 0x8888 && m1 == 0x8888 && m2 == 0x8888 && m3 == 0x8888) {
+                            Vector128.Store(dAddr0, vz);
+                            Vector128.Store(dAddr0 + (nint)16, vz1);
+                            Vector128.Store(dAddr0 + (nint)32, vz2);
+                            Vector128.Store(dAddr0 + (nint)48, vz3);
+                            Vector256.Store(cAddr0, vPay8);
+                            Vector256.Store(cAddr0 + (nint)32, vPay8);
+                            written = written + 16L;
+                            CommitHiZ16AllPass(rowHiZ, c0, c1, triMin, triMax, prevAllPass16, prevMin, prevMax);
+                            prevAllPass16 = true;
+                            prevMin = triMin;
+                            prevMax = triMax;
+                        } else {
+                            prevAllPass16 = false;
+                            if (m0 == 0x8888 && m1 == 0x8888) {
+                                Vector128.Store(dAddr0, vz);
+                                Vector128.Store(dAddr0 + (nint)16, vz1);
+                                Vector256.Store(cAddr0, vPay8);
+                                written = written + 8L;
+                            } else {
+                                if (m0 == 0x8888) {
+                                    Vector128.Store(dAddr0, vz);
+                                    Vector128.Store(cAddr0, vPayload);
+                                    written = written + 4L;
+                                } else if (m0 != 0) {
+                                    written = written + WriteMasked4(dstPtr, depthPtr, off, m0, zBase, dzdx, x, payloadU32);
+                                }
+                                if (m1 == 0x8888) {
+                                    Vector128.Store(dAddr0 + (nint)16, vz1);
+                                    Vector128.Store(cAddr0 + (nint)16, vPayload);
+                                    written = written + 4L;
+                                } else if (m1 != 0) {
+                                    written = written + WriteMasked4(dstPtr, depthPtr, off + 4L, m1, zBase, dzdx, x + 4, payloadU32);
+                                }
+                            }
+                            if (m2 == 0x8888 && m3 == 0x8888) {
+                                Vector128.Store(dAddr0 + (nint)32, vz2);
+                                Vector128.Store(dAddr0 + (nint)48, vz3);
+                                Vector256.Store(cAddr0 + (nint)32, vPay8);
+                                written = written + 8L;
+                            } else {
+                                if (m2 == 0x8888) {
+                                    Vector128.Store(dAddr0 + (nint)32, vz2);
+                                    Vector128.Store(cAddr0 + (nint)32, vPayload);
+                                    written = written + 4L;
+                                } else if (m2 != 0) {
+                                    written = written + WriteMasked4(dstPtr, depthPtr, off + 8L, m2, zBase, dzdx, x + 8, payloadU32);
+                                }
+                                if (m3 == 0x8888) {
+                                    Vector128.Store(dAddr0 + (nint)48, vz3);
+                                    Vector128.Store(cAddr0 + (nint)48, vPayload);
+                                    written = written + 4L;
+                                } else if (m3 != 0) {
+                                    written = written + WriteMasked4(dstPtr, depthPtr, off + 12L, m3, zBase, dzdx, x + 12, payloadU32);
+                                }
+                            }
+                            if ((m0 | m1 | m2 | m3) != 0) {
+                                LowerHiZMin(rowHiZ, c0, triMin);
+                                if (c1 != c0) { LowerHiZMin(rowHiZ, c1, triMin); }
+                            }
+                        }
+                        vz = vzNext;
+                        x = x + 16;
+                    }
+                }
+                int lim8 = inXe - 7;
                 while (x < lim8) {
                     Vector128 vz1 = Vector128.AddFloat(vz, vDz4);
                     long off = (long)(row + x);
@@ -1399,6 +1978,15 @@ public sealed class SoftRaster3D {
                             written = written + WriteMasked4(dstPtr, depthPtr, off + 4L, m1, zBase, dzdx, x + 4, payloadU32);
                         }
                     }
+                    if (rowHiZ != 0 && (m0 | m1) != 0) {
+                        float fZ = NativeMemory.AsF32((int)vz.Low);
+                        float lZ = NativeMemory.AsF32((int)(vz1.High >> 32));
+                        float bMin = dzdx >= 0.0f ? fZ : lZ;
+                        int hc0 = x >> HiZShift;
+                        int hc1 = (x + 7) >> HiZShift;
+                        LowerHiZMin(rowHiZ, hc0, bMin);
+                        if (hc1 != hc0) { LowerHiZMin(rowHiZ, hc1, bMin); }
+                    }
                     vz = Vector128.AddFloat(vz1, vDz4);
                     x = x + 8;
                 }
@@ -1416,6 +2004,15 @@ public sealed class SoftRaster3D {
                 } else if (zMask != 0) {
                     written = written + WriteMasked4(dstPtr, depthPtr, off, zMask, zBase, dzdx, x, payloadU32);
                 }
+                if (rowHiZ != 0 && zMask != 0) {
+                    float fZ = NativeMemory.AsF32((int)vz.Low);
+                    float lZ = NativeMemory.AsF32((int)(vz.High >> 32));
+                    float bMin = dzdx >= 0.0f ? fZ : lZ;
+                    int hc0 = x >> HiZShift;
+                    int hc1 = (x + 3) >> HiZShift;
+                    LowerHiZMin(rowHiZ, hc0, bMin);
+                    if (hc1 != hc0) { LowerHiZMin(rowHiZ, hc1, bMin); }
+                }
                 vz = Vector128.AddFloat(vz, vDz4);
                 x = x + 4;
             }
@@ -1426,6 +2023,7 @@ public sealed class SoftRaster3D {
             if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
                 NativeMemory.At<uint>(dstPtr, off) = payloadU32;
                 NativeMemory.At<float>(depthPtr, off) = z;
+                if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); }
                 written = written + 1L;
             }
         }
@@ -1457,20 +2055,232 @@ public sealed class SoftRaster3D {
         return written;
     }
 
-    // Gouraud 不透明内区间 [inXs, inXe)：4 宽 SIMD 深度早拒 + 线性化透视属性求值（被遮挡像素零颜色算术）。
-    static long ExecTriGouraudSimd(nint colorPtr, nint depthPtr, int row, int inXs, int inXe,
+    [AlwaysInline]
+    static void ShadeGouraud4(nint cAddr, Vector128 vPx,
+                              bool constW, Vector128 vConstRw, bool iwSafe,
+                              Vector128 vIwBase, Vector128 vDiwDx,
+                              Vector128 vRBase, Vector128 vDrDx,
+                              Vector128 vGBase, Vector128 vDgDx,
+                              Vector128 vBBase, Vector128 vDbDx) {
+        Vector128 vRw;
+        if (constW) {
+            vRw = vConstRw;
+        } else {
+            Vector128 vIw = Vector128.AddFloat(vIwBase, Vector128.Multiply(vDiwDx, vPx));
+            long iwLo = vIw.Low;
+            long iwHi = vIw.High;
+            float iw0 = NativeMemory.AsF32((int)iwLo);
+            float iw1 = NativeMemory.AsF32((int)(iwLo >> 32));
+            float iw2 = NativeMemory.AsF32((int)iwHi);
+            float iw3 = NativeMemory.AsF32((int)(iwHi >> 32));
+            float rw0;
+            float rw1;
+            float rw2;
+            float rw3;
+            if (iwSafe) {
+                rw0 = 1.0f / iw0;
+                rw1 = 1.0f / iw1;
+                rw2 = 1.0f / iw2;
+                rw3 = 1.0f / iw3;
+            } else {
+                rw0 = iw0 > 1e-30f ? 1.0f / iw0 : 0.0f;
+                rw1 = iw1 > 1e-30f ? 1.0f / iw1 : 0.0f;
+                rw2 = iw2 > 1e-30f ? 1.0f / iw2 : 0.0f;
+                rw3 = iw3 > 1e-30f ? 1.0f / iw3 : 0.0f;
+            }
+            vRw = Vector128.Create(rw0, rw1, rw2, rw3);
+        }
+        Vector128 vR = Vector128.Multiply(Vector128.AddFloat(vRBase, Vector128.Multiply(vDrDx, vPx)), vRw);
+        Vector128 vG = Vector128.Multiply(Vector128.AddFloat(vGBase, Vector128.Multiply(vDgDx, vPx)), vRw);
+        Vector128 vB = Vector128.Multiply(Vector128.AddFloat(vBBase, Vector128.Multiply(vDbDx, vPx)), vRw);
+        long rLo = vR.Low; long rHi = vR.High;
+        long gLo = vG.Low; long gHi = vG.High;
+        long bLo = vB.Low; long bHi = vB.High;
+        uint c0 = PackOpaque(NativeMemory.AsF32((int)rLo), NativeMemory.AsF32((int)gLo), NativeMemory.AsF32((int)bLo));
+        uint c1 = PackOpaque(NativeMemory.AsF32((int)(rLo >> 32)), NativeMemory.AsF32((int)(gLo >> 32)), NativeMemory.AsF32((int)(bLo >> 32)));
+        uint c2 = PackOpaque(NativeMemory.AsF32((int)rHi), NativeMemory.AsF32((int)gHi), NativeMemory.AsF32((int)bHi));
+        uint c3 = PackOpaque(NativeMemory.AsF32((int)(rHi >> 32)), NativeMemory.AsF32((int)(gHi >> 32)), NativeMemory.AsF32((int)(bHi >> 32)));
+        NativeMemory.Write<ulong>(cAddr, (ulong)c0 | ((ulong)c1 << 32));
+        NativeMemory.Write<ulong>(cAddr + (nint)8, (ulong)c2 | ((ulong)c3 << 32));
+    }
+
+    [AlwaysInline]
+    static long WriteMaskedGouraud4(nint colorPtr, nint depthPtr, long off, int zMask, int x,
+                                    float zBase, float dzdx,
+                                    bool constW, float constRw,
+                                    float iwBase, float diwdx,
+                                    float rBase, float drdx,
+                                    float gBase, float dgdx,
+                                    float bBase, float dbdx) {
+        long written = 0L;
+        for (int lane = 0; lane < 4; lane = lane + 1) {
+            if ((zMask & (8 << (lane * 4))) != 0) {
+                float pxc = (float)(x + lane) + 0.5f;
+                float rw = constW ? constRw : ((iwBase + diwdx * pxc) > 1e-30f ? 1.0f / (iwBase + diwdx * pxc) : 0.0f);
+                NativeMemory.At<uint>(colorPtr, off + (long)lane) = PackOpaque(
+                    (rBase + drdx * pxc) * rw,
+                    (gBase + dgdx * pxc) * rw,
+                    (bBase + dbdx * pxc) * rw);
+                NativeMemory.At<float>(depthPtr, off + (long)lane) = zBase + dzdx * pxc;
+                written = written + 1L;
+            }
+        }
+        return written;
+    }
+
+    // Gouraud 不透明内区间 [inXs, inXe)：16px L1 双极值 Hi-Z 早拒/零读通过 + 正交等 W 零除法 + 透视 4 路向量化属性求值。
+    static long ExecTriGouraudSimd(nint colorPtr, nint depthPtr, nint rowHiZ, int row, int inXs, int inXe,
                                    float zBase, float dzdx,
                                    float iwBase, float diwdx,
                                    float rBase, float drdx,
                                    float gBase, float dgdx,
                                    float bBase, float dbdx) {
         long written = 0L;
-        float zL = zBase + dzdx * ((float)inXs + 0.5f);
-        float zR = zBase + dzdx * ((float)(inXe - 1) + 0.5f);
+        float pxStart = (float)inXs + 0.5f;
+        float pxEnd = (float)(inXe - 1) + 0.5f;
+        float zL = zBase + dzdx * pxStart;
+        float zR = zBase + dzdx * pxEnd;
         int x = inXs;
+        bool constW = diwdx == 0.0f;
+        float constRw = constW ? (iwBase > 1e-30f ? 1.0f / iwBase : 0.0f) : 0.0f;
         if (zL <= 1.0f && zR <= 1.0f) {
+            bool iwSafe = !constW && ((iwBase + diwdx * pxStart) > 1e-20f) && ((iwBase + diwdx * pxEnd) > 1e-20f);
             Vector128 vz = Vector128.Create(zL, zL + dzdx, zL + dzdx * 2.0f, zL + dzdx * 3.0f);
             Vector128 vDz4 = Vector128.Create(dzdx * 4.0f);
+            Vector128 vPx = Vector128.Create(pxStart, pxStart + 1.0f, pxStart + 2.0f, pxStart + 3.0f);
+            Vector128 vFour = Vector128.Create(4.0f);
+            Vector128 vConstRw = Vector128.Create(constRw);
+            Vector128 vIwBase = Vector128.Create(iwBase);
+            Vector128 vDiwDx = Vector128.Create(diwdx);
+            Vector128 vRBase = Vector128.Create(rBase);
+            Vector128 vDrDx = Vector128.Create(drdx);
+            Vector128 vGBase = Vector128.Create(gBase);
+            Vector128 vDgDx = Vector128.Create(dgdx);
+            Vector128 vBBase = Vector128.Create(bBase);
+            Vector128 vDbDx = Vector128.Create(dbdx);
+            if (rowHiZ != 0 && inXe - inXs >= 16) {
+                int lim16 = inXe - 15;
+                Vector128 vSixteen = Vector128.Create(16.0f);
+                bool prevAllPass16 = false;
+                float prevMin = 0.0f;
+                float prevMax = 0.0f;
+                while (x < lim16) {
+                    Vector128 vz1 = Vector128.AddFloat(vz, vDz4);
+                    Vector128 vz2 = Vector128.AddFloat(vz1, vDz4);
+                    Vector128 vz3 = Vector128.AddFloat(vz2, vDz4);
+                    Vector128 vzNext = Vector128.AddFloat(vz3, vDz4);
+                    float firstZ = NativeMemory.AsF32((int)vz.Low);
+                    float lastZ = NativeMemory.AsF32((int)(vz3.High >> 32));
+                    float triMin = dzdx >= 0.0f ? firstZ : lastZ;
+                    float triMax = dzdx >= 0.0f ? lastZ : firstZ;
+                    int c0 = x >> HiZShift;
+                    int c1 = (x + 15) >> HiZShift;
+                    float c0Min = NativeMemory.At<float>(rowHiZ, (long)(c0 * 2));
+                    float c0Max = NativeMemory.At<float>(rowHiZ, (long)(c0 * 2 + 1));
+                    float boundMax = c0Max;
+                    if (c1 != c0) {
+                        float c1Max = NativeMemory.At<float>(rowHiZ, (long)(c1 * 2 + 1));
+                        if (c1Max > boundMax) { boundMax = c1Max; }
+                    }
+                    if (triMin >= boundMax) {
+                        vz = vzNext;
+                        vPx = Vector128.AddFloat(vPx, vSixteen);
+                        prevAllPass16 = false;
+                        x = x + 16;
+                        continue;
+                    }
+                    float boundMin = c0Min;
+                    if (c1 != c0) {
+                        float c1Min = NativeMemory.At<float>(rowHiZ, (long)(c1 * 2));
+                        if (c1Min < boundMin) { boundMin = c1Min; }
+                    }
+                    Vector128 vPx1 = Vector128.AddFloat(vPx, vFour);
+                    Vector128 vPx2 = Vector128.AddFloat(vPx1, vFour);
+                    Vector128 vPx3 = Vector128.AddFloat(vPx2, vFour);
+                    long off = (long)(row + x);
+                    nint dAddr0 = depthPtr + (nint)(off * 4L);
+                    nint cAddr0 = colorPtr + (nint)(off * 4L);
+                    if (triMax < boundMin) {
+                        Vector128.Store(dAddr0, vz);
+                        Vector128.Store(dAddr0 + (nint)16, vz1);
+                        Vector128.Store(dAddr0 + (nint)32, vz2);
+                        Vector128.Store(dAddr0 + (nint)48, vz3);
+                        ShadeGouraud4(cAddr0, vPx, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        ShadeGouraud4(cAddr0 + (nint)16, vPx1, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        ShadeGouraud4(cAddr0 + (nint)32, vPx2, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        ShadeGouraud4(cAddr0 + (nint)48, vPx3, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        written = written + 16L;
+                        CommitHiZ16AllPass(rowHiZ, c0, c1, triMin, triMax, prevAllPass16, prevMin, prevMax);
+                        prevAllPass16 = true;
+                        prevMin = triMin;
+                        prevMax = triMax;
+                        vz = vzNext;
+                        vPx = Vector128.AddFloat(vPx, vSixteen);
+                        x = x + 16;
+                        continue;
+                    }
+                    Vector128 vd0 = Vector128.Load(dAddr0);
+                    Vector128 vd1 = Vector128.Load(dAddr0 + (nint)16);
+                    Vector128 vd2 = Vector128.Load(dAddr0 + (nint)32);
+                    Vector128 vd3 = Vector128.Load(dAddr0 + (nint)48);
+                    int m0 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd0)) & 0x8888;
+                    int m1 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz1, vd1)) & 0x8888;
+                    int m2 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz2, vd2)) & 0x8888;
+                    int m3 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz3, vd3)) & 0x8888;
+                    if (m0 == 0x8888 && m1 == 0x8888 && m2 == 0x8888 && m3 == 0x8888) {
+                        Vector128.Store(dAddr0, vz);
+                        Vector128.Store(dAddr0 + (nint)16, vz1);
+                        Vector128.Store(dAddr0 + (nint)32, vz2);
+                        Vector128.Store(dAddr0 + (nint)48, vz3);
+                        ShadeGouraud4(cAddr0, vPx, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        ShadeGouraud4(cAddr0 + (nint)16, vPx1, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        ShadeGouraud4(cAddr0 + (nint)32, vPx2, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        ShadeGouraud4(cAddr0 + (nint)48, vPx3, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        written = written + 16L;
+                        CommitHiZ16AllPass(rowHiZ, c0, c1, triMin, triMax, prevAllPass16, prevMin, prevMax);
+                        prevAllPass16 = true;
+                        prevMin = triMin;
+                        prevMax = triMax;
+                    } else {
+                        prevAllPass16 = false;
+                        if (m0 == 0x8888) {
+                            Vector128.Store(dAddr0, vz);
+                            ShadeGouraud4(cAddr0, vPx, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                            written = written + 4L;
+                        } else if (m0 != 0) {
+                            written = written + WriteMaskedGouraud4(colorPtr, depthPtr, off, m0, x, zBase, dzdx, constW, constRw, iwBase, diwdx, rBase, drdx, gBase, dgdx, bBase, dbdx);
+                        }
+                        if (m1 == 0x8888) {
+                            Vector128.Store(dAddr0 + (nint)16, vz1);
+                            ShadeGouraud4(cAddr0 + (nint)16, vPx1, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                            written = written + 4L;
+                        } else if (m1 != 0) {
+                            written = written + WriteMaskedGouraud4(colorPtr, depthPtr, off + 4L, m1, x + 4, zBase, dzdx, constW, constRw, iwBase, diwdx, rBase, drdx, gBase, dgdx, bBase, dbdx);
+                        }
+                        if (m2 == 0x8888) {
+                            Vector128.Store(dAddr0 + (nint)32, vz2);
+                            ShadeGouraud4(cAddr0 + (nint)32, vPx2, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                            written = written + 4L;
+                        } else if (m2 != 0) {
+                            written = written + WriteMaskedGouraud4(colorPtr, depthPtr, off + 8L, m2, x + 8, zBase, dzdx, constW, constRw, iwBase, diwdx, rBase, drdx, gBase, dgdx, bBase, dbdx);
+                        }
+                        if (m3 == 0x8888) {
+                            Vector128.Store(dAddr0 + (nint)48, vz3);
+                            ShadeGouraud4(cAddr0 + (nint)48, vPx3, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                            written = written + 4L;
+                        } else if (m3 != 0) {
+                            written = written + WriteMaskedGouraud4(colorPtr, depthPtr, off + 12L, m3, x + 12, zBase, dzdx, constW, constRw, iwBase, diwdx, rBase, drdx, gBase, dgdx, bBase, dbdx);
+                        }
+                        if ((m0 | m1 | m2 | m3) != 0) {
+                            LowerHiZMin(rowHiZ, c0, triMin);
+                            if (c1 != c0) { LowerHiZMin(rowHiZ, c1, triMin); }
+                        }
+                    }
+                    vz = vzNext;
+                    vPx = Vector128.AddFloat(vPx, vSixteen);
+                    x = x + 16;
+                }
+            }
             int lim4 = inXe - 3;
             while (x < lim4) {
                 long off = (long)(row + x);
@@ -1479,37 +2289,28 @@ public sealed class SoftRaster3D {
                 int zMask = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd)) & 0x8888;
                 if (zMask == 0) {
                     vz = Vector128.AddFloat(vz, vDz4);
+                    vPx = Vector128.AddFloat(vPx, vFour);
                     x = x + 4;
                     continue;
                 }
                 if (zMask == 0x8888) {
                     Vector128.Store(dAddr, vz);
-                    for (int lane = 0; lane < 4; lane = lane + 1) {
-                        float pxc = (float)(x + lane) + 0.5f;
-                        float iw = iwBase + diwdx * pxc;
-                        float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
-                        NativeMemory.At<uint>(colorPtr, off + (long)lane) = PackOpaque(
-                            (rBase + drdx * pxc) * rw,
-                            (gBase + dgdx * pxc) * rw,
-                            (bBase + dbdx * pxc) * rw);
-                    }
+                    ShadeGouraud4(colorPtr + (nint)(off * 4L), vPx, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
                     written = written + 4L;
                 } else {
-                    for (int lane = 0; lane < 4; lane = lane + 1) {
-                        if ((zMask & (8 << (lane * 4))) != 0) {
-                            float pxc = (float)(x + lane) + 0.5f;
-                            float iw = iwBase + diwdx * pxc;
-                            float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
-                            NativeMemory.At<uint>(colorPtr, off + (long)lane) = PackOpaque(
-                                (rBase + drdx * pxc) * rw,
-                                (gBase + dgdx * pxc) * rw,
-                                (bBase + dbdx * pxc) * rw);
-                            NativeMemory.At<float>(depthPtr, off + (long)lane) = zBase + dzdx * pxc;
-                            written = written + 1L;
-                        }
-                    }
+                    written = written + WriteMaskedGouraud4(colorPtr, depthPtr, off, zMask, x, zBase, dzdx, constW, constRw, iwBase, diwdx, rBase, drdx, gBase, dgdx, bBase, dbdx);
+                }
+                if (rowHiZ != 0) {
+                    float fZ = NativeMemory.AsF32((int)vz.Low);
+                    float lZ = NativeMemory.AsF32((int)(vz.High >> 32));
+                    float bMin = dzdx >= 0.0f ? fZ : lZ;
+                    int hc0 = x >> HiZShift;
+                    int hc1 = (x + 3) >> HiZShift;
+                    LowerHiZMin(rowHiZ, hc0, bMin);
+                    if (hc1 != hc0) { LowerHiZMin(rowHiZ, hc1, bMin); }
                 }
                 vz = Vector128.AddFloat(vz, vDz4);
+                vPx = Vector128.AddFloat(vPx, vFour);
                 x = x + 4;
             }
         }
@@ -1518,13 +2319,13 @@ public sealed class SoftRaster3D {
             float z = zBase + dzdx * pxc;
             long off = (long)(row + x);
             if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
-                float iw = iwBase + diwdx * pxc;
-                float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                float rw = constW ? constRw : ((iwBase + diwdx * pxc) > 1e-30f ? 1.0f / (iwBase + diwdx * pxc) : 0.0f);
                 NativeMemory.At<uint>(colorPtr, off) = PackOpaque(
                     (rBase + drdx * pxc) * rw,
                     (gBase + dgdx * pxc) * rw,
                     (bBase + dbdx * pxc) * rw);
                 NativeMemory.At<float>(depthPtr, off) = z;
+                if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); }
                 written = written + 1L;
             }
         }
@@ -1572,6 +2373,7 @@ public sealed class SoftRaster3D {
         return xs < xe;
     }
 
+    [AlwaysInline]
     internal static uint PackOpaque(float r, float g, float b) {
         uint ri = (uint)(Clamp01(r) * 255.0f + 0.5f);
         uint gi = (uint)(Clamp01(g) * 255.0f + 0.5f);
@@ -1603,7 +2405,8 @@ public sealed class SoftRaster3D {
     }
 
     // 按行区间 [ys, ye) 执行一条线段命令（DDA 逐步、线宽方块），返回写入像素数。
-    static long ExecLine(nint rec, nint colorPtr, nint depthPtr, nint idPtr, int W, int n, int ys, int ye) {
+    static long ExecLine(nint rec, nint colorPtr, nint depthPtr, nint idPtr, int W, int n, int ys, int ye,
+                         nint bandHiZ, int bandYs, int chunksPerRow) {
         Span<int> hd = new Span<int>(rec, 10);
         Span<float> f = new Span<float>(rec + (nint)32, 28);
         int flags = hd[1];
@@ -1667,6 +2470,7 @@ public sealed class SoftRaster3D {
             for (int oy = 0; oy < lw; oy = oy + 1) {
                 int py = by + oy;
                 if (py < ys || py >= ye) { continue; }
+                nint rowHiZ = bandHiZ != 0 ? (bandHiZ + (nint)(((py - bandYs) * chunksPerRow) * 8)) : (nint)0;
                 for (int ox = 0; ox < lw; ox = ox + 1) {
                     int px = bx + ox;
                     if (px < scX0 || px >= scX1) { continue; }
@@ -1675,10 +2479,14 @@ public sealed class SoftRaster3D {
                     if (writeIds) {
                         ids[o] = eid;
                         depth[o] = z;
+                        if (rowHiZ != 0) { UpdateHiZScalar(rowHiZ, px >> HiZShift, z, depthTest); }
                     } else {
                         if (al <= 0.0f) { continue; }
                         color[o] = (blend || al < 0.999f) ? BlendOver(color[o], r, g, bl, al) : PackOpaque(r, g, bl);
-                        if (depthWrite) { depth[o] = z; }
+                        if (depthWrite) {
+                            depth[o] = z;
+                            if (rowHiZ != 0) { UpdateHiZScalar(rowHiZ, px >> HiZShift, z, depthTest); }
+                        }
                     }
                     written = written + 1L;
                 }
@@ -1748,8 +2556,47 @@ public sealed class SoftRaster3D {
         return this.bitmapPtr;
     }
 
+    bool EnsureUpscaleScratch(int sw, int numUpBands, int dw) {
+        long needBytes = (long)numUpBands * (long)sw * 16L;
+        if (needBytes > this.upScratchBytes) {
+            if (this.upScratch != 0) { NativeMemory.Free(this.upScratch); }
+            this.upScratch = NativeMemory.Alloc((nint)needBytes);
+            this.upScratchBytes = this.upScratch != 0 ? needBytes : 0L;
+            if (this.upScratch == 0) { return false; }
+        }
+        if (dw != sw * 2) {
+            if (this.upMapPtr == 0 || this.upMapCap < dw) {
+                if (this.upMapPtr != 0) { NativeMemory.Free(this.upMapPtr); }
+                this.upMapPtr = NativeMemory.Alloc((nint)((long)dw * 4L));
+                this.upMapCap = this.upMapPtr != 0 ? dw : 0;
+                this.upMapSw = 0;
+                this.upMapDw = 0;
+                if (this.upMapPtr == 0) { return false; }
+            }
+            if (this.upMapSw != sw || this.upMapDw != dw) {
+                long stepX = ((long)sw << 16) / (long)dw;
+                long maxX = (long)(sw - 1) << 16;
+                long fx = (stepX >> 1) - 32768L;
+                nint mp = this.upMapPtr;
+                for (int x = 0; x < dw; x = x + 1) {
+                    long fxc = fx;
+                    if (fxc < 0L) { fxc = 0L; }
+                    else if (fxc > maxX) { fxc = maxX; }
+                    int sx0 = (int)(fxc >> 16);
+                    int delta = sx0 + 1 < sw ? 1 : 0;
+                    uint wx = (uint)((fxc >> 8) & 255L);
+                    NativeMemory.At<uint>(mp, (long)x) = (uint)sx0 | ((uint)delta << 15) | (wx << 16);
+                    fx = fx + stepX;
+                }
+                this.upMapSw = sw;
+                this.upMapDw = dw;
+            }
+        }
+        return true;
+    }
+
     // 上屏用位图：目标尺寸与渲染尺寸相同直接给 NativeBitmapPtr()；内部比例 < 1（渲染尺寸小于 dw x dh）时
-    // 在本对象的输出缓冲里做双线性放大（多核按行并行），返回其位图头，调用方照常 1:1 BlitPixels。
+    // 在本对象的输出缓冲里做双线性放大（多核按行并行，零闭包堆分配），返回其位图头，调用方照常 1:1 BlitPixels。
     public nint PresentScaled(int dw, int dh) {
         if (dw == this.width && dh == this.height) { return this.NativeBitmapPtr(); }
         this.Flush();
@@ -1765,8 +2612,22 @@ public sealed class SoftRaster3D {
         nint dst = this.outPtr;
         int sw = this.width;
         int sh = this.height;
-        if (this.UseParallel(dh)) {
-            Parallel.ForRange(0, dh, (int ys, int ye) => { UpscaleRows(src, sw, sh, dst, dw, dh, ys, ye); });
+        bool usePar = this.UseParallel(dh);
+        int numUpBands = usePar ? ((dh + UpBandH - 1) >> UpBandShift) : 1;
+        int upWorkers = usePar ? CalcStealWorkers(numUpBands) : 1;
+        if (this.EnsureUpscaleScratch(sw, upWorkers, dw)) {
+            if (usePar) {
+                this.parUpSw = sw;
+                this.parUpSh = sh;
+                this.parUpDw = dw;
+                this.parUpDh = dh;
+                this.parCursor = 0;
+                this.parTotalUnits = numUpBands;
+                this.parWorkerSlots = upWorkers;
+                this.DispatchPar(0, upWorkers << 6, ParOpUpscale);
+            } else {
+                UpscaleRowsSeparable(src, sw, sh, dst, dw, dh, 0, dh, this.upScratch, this.upMapPtr);
+            }
         } else {
             UpscaleRows(src, sw, sh, dst, dw, dh, 0, dh);
         }
@@ -1784,6 +2645,187 @@ public sealed class SoftRaster3D {
         new Span<int>(this.outBitmapPtr + (nint)(ps + 8), 1)[0] = dw;
         new Span<ulong>(this.outBitmapPtr + (nint)(ps == 8 ? 24 : 16), 1)[0] = this.outSerial;
         return this.outBitmapPtr;
+    }
+
+    // 与 Lerp2 逐位严格等价的可分离无中间舍入双线性放大（纵向先判整行纯色直通或按 sw 求和，横向支持纯色游程直通、2x 无分支双像素写与缓存采样表）。
+    static void UpscaleRowsSeparable(nint src, int sw, int sh, nint dst, int dw, int dh,
+                                     int ys, int ye, nint scratch, nint xMap) {
+        nint vRb = scratch;
+        nint vAg = scratch + (nint)((long)sw * 8L);
+        long stepY = ((long)sh << 16) / (long)dh;
+        long maxY = (long)(sh - 1) << 16;
+        int cachedSy0 = -1;
+        int cachedSy1 = -1;
+        uint cachedWy = 0xFFFFFFFFU;
+        bool rowUniform = false;
+        uint uniformPx = 0U;
+        int dw8 = dw & ~7;
+        bool exact2x = (dw == sw * 2);
+        for (int y = ys; y < ye; y = y + 1) {
+            long fy = (((long)y * 2L + 1L) * stepY >> 1) - 32768L;
+            if (fy < 0L) { fy = 0L; }
+            if (fy > maxY) { fy = maxY; }
+            int sy0 = (int)(fy >> 16);
+            int sy1 = sy0 + 1 < sh ? sy0 + 1 : sy0;
+            uint wy = (uint)((fy >> 8) & 255L);
+            if (sy0 != cachedSy0 || sy1 != cachedSy1 || wy != cachedWy) {
+                nint r0 = src + (nint)((long)sy0 * (long)sw * 4L);
+                uint p00 = NativeMemory.At<uint>(r0, 0L);
+                bool unif = true;
+                if (wy == 0U || sy0 == sy1) {
+                    for (int s = 1; s < sw; s = s + 1) {
+                        if (NativeMemory.At<uint>(r0, (long)s) != p00) { unif = false; break; }
+                    }
+                    if (!unif) {
+                        for (int s = 0; s < sw; s = s + 1) {
+                            uint a = NativeMemory.At<uint>(r0, (long)s);
+                            NativeMemory.At<ulong>(vRb, (long)s) = Spread(a) << 8;
+                            NativeMemory.At<ulong>(vAg, (long)s) = Spread(a >> 8) << 8;
+                        }
+                    }
+                } else {
+                    nint r1 = src + (nint)((long)sy1 * (long)sw * 4L);
+                    for (int s = 0; s < sw; s = s + 1) {
+                        if (NativeMemory.At<uint>(r0, (long)s) != p00 || NativeMemory.At<uint>(r1, (long)s) != p00) {
+                            unif = false;
+                            break;
+                        }
+                    }
+                    if (!unif) {
+                        uint iy = 256U - wy;
+                        for (int s = 0; s < sw; s = s + 1) {
+                            uint a = NativeMemory.At<uint>(r0, (long)s);
+                            uint c = NativeMemory.At<uint>(r1, (long)s);
+                            if (a == c) {
+                                NativeMemory.At<ulong>(vRb, (long)s) = Spread(a) << 8;
+                                NativeMemory.At<ulong>(vAg, (long)s) = Spread(a >> 8) << 8;
+                            } else {
+                                NativeMemory.At<ulong>(vRb, (long)s) = Spread(a) * iy + Spread(c) * wy;
+                                NativeMemory.At<ulong>(vAg, (long)s) = Spread(a >> 8) * iy + Spread(c >> 8) * wy;
+                            }
+                        }
+                    }
+                }
+                rowUniform = unif;
+                uniformPx = p00;
+                cachedSy0 = sy0;
+                cachedSy1 = sy1;
+                cachedWy = wy;
+            }
+            nint dRow = dst + (nint)((long)y * (long)dw * 4L);
+            if (rowUniform) {
+                Vector256 vu = Vector256.Create((int)uniformPx);
+                for (int x = 0; x < dw8; x = x + 8) {
+                    Vector256.Store(dRow + (nint)(x * 4), vu);
+                }
+                for (int x = dw8; x < dw; x = x + 1) {
+                    NativeMemory.At<uint>(dRow, (long)x) = uniformPx;
+                }
+                continue;
+            }
+            if (exact2x) {
+                ulong rb0 = NativeMemory.At<ulong>(vRb, 0L);
+                ulong ag0 = NativeMemory.At<ulong>(vAg, 0L);
+                uint firstOut = PackLerp64(rb0 << 8, ag0 << 8);
+                NativeMemory.At<uint>(dRow, 0L) = firstOut;
+                ulong lastRb = rb0;
+                ulong lastAg = ag0;
+                ulong lastPair = (ulong)firstOut | ((ulong)firstOut << 32);
+                for (int i = 0; i < sw - 1; i = i + 1) {
+                    ulong rb1 = NativeMemory.At<ulong>(vRb, (long)(i + 1));
+                    ulong ag1 = NativeMemory.At<ulong>(vAg, (long)(i + 1));
+                    if (rb0 == rb1 && ag0 == ag1) {
+                        if (rb0 != lastRb || ag0 != lastAg) {
+                            uint so = PackLerp64(rb0 << 8, ag0 << 8);
+                            lastRb = rb0;
+                            lastAg = ag0;
+                            lastPair = (ulong)so | ((ulong)so << 32);
+                        }
+                        NativeMemory.Write<ulong>(dRow + (nint)((2 * i + 1) * 4), lastPair);
+                    } else {
+                        uint p0 = PackLerp64((rb0 * 3UL + rb1) << 6, (ag0 * 3UL + ag1) << 6);
+                        uint p1 = PackLerp64((rb0 + rb1 * 3UL) << 6, (ag0 + ag1 * 3UL) << 6);
+                        NativeMemory.Write<ulong>(dRow + (nint)((2 * i + 1) * 4), (ulong)p0 | ((ulong)p1 << 32));
+                        rb0 = rb1;
+                        ag0 = ag1;
+                    }
+                }
+                NativeMemory.At<uint>(dRow, (long)(dw - 1)) = (rb0 == lastRb && ag0 == lastAg)
+                    ? (uint)lastPair
+                    : PackLerp64(rb0 << 8, ag0 << 8);
+            } else {
+                ulong lastRb = NativeMemory.At<ulong>(vRb, 0L);
+                ulong lastAg = NativeMemory.At<ulong>(vAg, 0L);
+                uint lastOut = PackLerp64(lastRb << 8, lastAg << 8);
+                int x = 0;
+                int lim2 = dw - 1;
+                while (x < lim2) {
+                    uint e0 = NativeMemory.At<uint>(xMap, (long)x);
+                    int s00 = (int)(e0 & 0x7FFFU);
+                    int s01 = s00 + (int)((e0 >> 15) & 1U);
+                    ulong rb00 = NativeMemory.At<ulong>(vRb, (long)s00);
+                    ulong rb01 = NativeMemory.At<ulong>(vRb, (long)s01);
+                    ulong ag00 = NativeMemory.At<ulong>(vAg, (long)s00);
+                    ulong ag01 = NativeMemory.At<ulong>(vAg, (long)s01);
+                    uint p0;
+                    if (rb00 == rb01 && ag00 == ag01) {
+                        if (rb00 != lastRb || ag00 != lastAg) {
+                            lastRb = rb00;
+                            lastAg = ag00;
+                            lastOut = PackLerp64(rb00 << 8, ag00 << 8);
+                        }
+                        p0 = lastOut;
+                    } else {
+                        uint wx0 = e0 >> 16;
+                        uint ix0 = 256U - wx0;
+                        p0 = PackLerp64(rb00 * ix0 + rb01 * wx0, ag00 * ix0 + ag01 * wx0);
+                    }
+
+                    uint e1 = NativeMemory.At<uint>(xMap, (long)(x + 1));
+                    int s10 = (int)(e1 & 0x7FFFU);
+                    int s11 = s10 + (int)((e1 >> 15) & 1U);
+                    ulong rb10 = NativeMemory.At<ulong>(vRb, (long)s10);
+                    ulong rb11 = NativeMemory.At<ulong>(vRb, (long)s11);
+                    ulong ag10 = NativeMemory.At<ulong>(vAg, (long)s10);
+                    ulong ag11 = NativeMemory.At<ulong>(vAg, (long)s11);
+                    uint p1;
+                    if (rb10 == rb11 && ag10 == ag11) {
+                        if (rb10 != lastRb || ag10 != lastAg) {
+                            lastRb = rb10;
+                            lastAg = ag10;
+                            lastOut = PackLerp64(rb10 << 8, ag10 << 8);
+                        }
+                        p1 = lastOut;
+                    } else {
+                        uint wx1 = e1 >> 16;
+                        uint ix1 = 256U - wx1;
+                        p1 = PackLerp64(rb10 * ix1 + rb11 * wx1, ag10 * ix1 + ag11 * wx1);
+                    }
+
+                    NativeMemory.Write<ulong>(dRow + (nint)(x * 4), (ulong)p0 | ((ulong)p1 << 32));
+                    x = x + 2;
+                }
+                if (x < dw) {
+                    uint e = NativeMemory.At<uint>(xMap, (long)x);
+                    int sx0 = (int)(e & 0x7FFFU);
+                    int sx1 = sx0 + (int)((e >> 15) & 1U);
+                    uint wx = e >> 16;
+                    uint ix = 256U - wx;
+                    NativeMemory.At<uint>(dRow, (long)x) = PackLerp64(
+                        NativeMemory.At<ulong>(vRb, (long)sx0) * ix + NativeMemory.At<ulong>(vRb, (long)sx1) * wx,
+                        NativeMemory.At<ulong>(vAg, (long)sx0) * ix + NativeMemory.At<ulong>(vAg, (long)sx1) * wx);
+                }
+            }
+        }
+    }
+
+    [AlwaysInline]
+    static uint PackLerp64(ulong rb, ulong ag) {
+        ulong rbSum = rb + 0x0000800000008000UL;
+        ulong agSum = ag + 0x0000800000008000UL;
+        uint orb = ((uint)(rbSum >> 16) & 0x000000FFU) | ((uint)(rbSum >> 32) & 0x00FF0000U);
+        uint oag = ((uint)(agSum >> 8) & 0x0000FF00U) | ((uint)(agSum >> 24) & 0xFF000000U);
+        return orb | oag;
     }
 
     // 双线性放大 [ys, ye) 行（像素中心对齐，16.16 定点权重，逐通道含 alpha）。
@@ -1830,11 +2872,7 @@ public sealed class SoftRaster3D {
         // 两通道一组摊到 64 位的低 / 高 32 位里同时乘加（权重和 = 65536，单通道积 < 2^24 不串位）
         ulong rb = Spread(a) * w00 + Spread(b) * w10 + Spread(c) * w01 + Spread(e) * w11;
         ulong ag = Spread(a >> 8) * w00 + Spread(b >> 8) * w10 + Spread(c >> 8) * w01 + Spread(e >> 8) * w11;
-        rb = (rb + 0x0000800000008000UL) >> 16;
-        ag = (ag + 0x0000800000008000UL) >> 16;
-        uint orb = (uint)rb & 0x00FF00FFU;
-        uint oag = (uint)ag & 0x00FF00FFU;
-        return orb | (oag << 8);
+        return PackLerp64(rb, ag);
     }
 
     // 取 v 的第 0 / 第 2 字节，分别放到 64 位的 bit 0 与 bit 32。

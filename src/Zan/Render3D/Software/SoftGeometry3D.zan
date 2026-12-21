@@ -97,10 +97,21 @@ internal sealed class SoftGeometry3D {
 
     // 输出区
     internal nint Out;
+    internal nint OutY;
     internal int Count;
     internal int Cap;
     internal bool Overflow;
     internal weak SoftRaster3D Owner;
+
+    // 512 槽每批次直接映射共享顶点变换与法线光照缓存（消除索引网格 ~80% 重复 MVP 变换、法线归一化 Sqrt 与光照求值）
+    const int VCacheSize = 512;
+    const int VCacheMask = 511;
+    long[] vcPosTag;
+    long[] vcShadeTag;
+    float[] vcPos;
+    float[] vcShade;
+    float[] fastPoly;
+    int vcGen;
 
     internal SoftGeometry3D() {
         this.mvp = new float[16];
@@ -112,6 +123,11 @@ internal sealed class SoftGeometry3D {
         this.polyA = new float[SoftRaster3D.MaxPolyVerts * SoftRaster3D.Stride];
         this.polyB = new float[SoftRaster3D.MaxPolyVerts * SoftRaster3D.Stride];
         this.tri = new float[3 * 9];
+        this.vcPosTag = new long[VCacheSize];
+        this.vcShadeTag = new long[VCacheSize];
+        this.vcPos = new float[VCacheSize * 8];
+        this.vcShade = new float[VCacheSize * 8];
+        this.fastPoly = new float[24];
     }
 
     // 立即模式直接从 SoftRaster3D 增量同步状态，免去每次 DrawTriangles 往返序列化 108 槽快照。
@@ -227,18 +243,24 @@ internal sealed class SoftGeometry3D {
         this.height = n[SHeight];
     }
 
-    // 下一条命令记录地址；区满时立即模式回调 owner 执行后复用，延迟模式置 Overflow 返回 0。
-    nint NextCmd() {
+    // 下一条命令记录地址；区满时立即模式先按需翻倍扩容以维持整帧单次融合清屏+Hi-Z并行通道，达上限再回调 owner 执行复用。
+    nint NextCmd(int y0, int y1) {
         if (this.Count >= this.Cap) {
             if (this.Owner == null) {
                 this.Overflow = true;
                 return 0;
             }
-            this.Owner.FlushImmediate();
+            if (!this.Owner.TryGrowImmediate()) {
+                this.Owner.FlushImmediate();
+            }
             if (this.Count >= this.Cap) { return 0; }
         }
-        nint rec = this.Out + (nint)(this.Count * SoftRaster3D.CmdBytes);
-        this.Count = this.Count + 1;
+        int idx = this.Count;
+        if (this.OutY != 0) {
+            NativeMemory.At<uint>(this.OutY, (long)idx) = (uint)y0 | ((uint)y1 << 16);
+        }
+        nint rec = this.Out + (nint)(idx * SoftRaster3D.CmdBytes);
+        this.Count = idx + 1;
         return rec;
     }
 
@@ -254,6 +276,34 @@ internal sealed class SoftGeometry3D {
         Span<float> v = new Span<float>(verts, vcount * strideFloats);
         Span<int> ix = new Span<int>(idx != 0 ? idx : verts, idx != 0 ? icount : 0);
         int drawn = 0;
+        bool canCache = idx != 0 && this.planeCount == 0
+            && (this.ShadeMode == SoftRaster3D.ShadeUnlit
+                || (this.ShadeMode == SoftRaster3D.ShadeLambert && normOff >= 0));
+        if (canCache) {
+            this.vcGen = this.vcGen + 1;
+            if (this.vcGen <= 0 || this.vcGen >= 0x40000000) {
+                for (int c = 0; c < VCacheSize; c = c + 1) {
+                    this.vcPosTag[c] = 0L;
+                    this.vcShadeTag[c] = 0L;
+                }
+                this.vcGen = 1;
+            }
+            long genTag = ((long)this.vcGen) << 33;
+            float W = (float)this.width;
+            float H = (float)this.height;
+            for (int p = p0; p < p1; p = p + 1) {
+                int t = p * 3;
+                int i0 = ix[t];
+                int i1 = ix[t + 1];
+                int i2 = ix[t + 2];
+                if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= vcount || i1 >= vcount || i2 >= vcount) { continue; }
+                if (this.TriangleCached(v, strideFloats, posOff, normOff, colOff, i0, i1, i2, genTag, W, H)) {
+                    drawn = drawn + 1;
+                }
+                if (this.Overflow) { return drawn; }
+            }
+            return drawn;
+        }
         for (int p = p0; p < p1; p = p + 1) {
             int t = p * 3;
             int i0 = idx != 0 ? ix[t] : t;
@@ -264,6 +314,155 @@ internal sealed class SoftGeometry3D {
             if (this.Overflow) { return drawn; }
         }
         return drawn;
+    }
+
+    bool CachedVertexPos(Span<float> v, int stride, int posOff, int vi, long genTag, float W, float H, int slot) {
+        long tag = genTag | (long)(uint)vi;
+        if (this.vcPosTag[slot] == tag) { return true; }
+        int b = vi * stride + posOff;
+        float px = v[b];
+        float py = v[b + 1];
+        float pz = v[b + 2];
+        float[] m = this.mvp;
+        float cx = m[0] * px + m[1] * py + m[2] * pz + m[3];
+        float cy = m[4] * px + m[5] * py + m[6] * pz + m[7];
+        float cz = m[8] * px + m[9] * py + m[10] * pz + m[11];
+        float cw = m[12] * px + m[13] * py + m[14] * pz + m[15];
+        float nearDist = this.ZeroToOneDepth ? cz : (cz + cw);
+        if (!(cw > 1e-6f && nearDist >= 0.0f)) { return false; }
+        float iw = 1.0f / cw;
+        int po = slot * 8;
+        float[] vp = this.vcPos;
+        vp[po] = cx;
+        vp[po + 1] = cy;
+        vp[po + 2] = cz;
+        vp[po + 3] = cw;
+        vp[po + 4] = (cx * iw * 0.5f + 0.5f) * W;
+        vp[po + 5] = (0.5f - cy * iw * 0.5f) * H;
+        vp[po + 6] = cz * iw;
+        vp[po + 7] = iw;
+        this.vcPosTag[slot] = tag;
+        return true;
+    }
+
+    bool CachedVertexShade(Span<float> v, int stride, int normOff, int colOff, int vi, long shadeGenTag, float vcFlip, int slot) {
+        long tag = shadeGenTag | (long)(uint)vi;
+        if (this.vcShadeTag[slot] == tag) { return true; }
+        int b = vi * stride;
+        float shade = 1.0f;
+        if (this.ShadeMode == SoftRaster3D.ShadeLambert) {
+            float lnx = v[b + normOff];
+            float lny = v[b + normOff + 1];
+            float lnz = v[b + normOff + 2];
+            float[] w = this.model;
+            float nx = (w[0] * lnx + w[1] * lny + w[2] * lnz) * vcFlip;
+            float ny = (w[4] * lnx + w[5] * lny + w[6] * lnz) * vcFlip;
+            float nz = (w[8] * lnx + w[9] * lny + w[10] * lnz) * vcFlip;
+            float nl = (float)Math.Sqrt((double)(nx * nx + ny * ny + nz * nz));
+            if (!(nl > 1e-20f)) { return false; }
+            shade = this.ShadeNormal(nx / nl, ny / nl, nz / nl);
+        }
+        float r0 = 1.0f; float g0 = 1.0f; float b0 = 1.0f; float a0 = 1.0f;
+        if (colOff >= 0) {
+            r0 = v[b + colOff]; g0 = v[b + colOff + 1]; b0 = v[b + colOff + 2]; a0 = v[b + colOff + 3];
+        }
+        float r = r0 * this.tintR * shade;
+        float g = g0 * this.tintG * shade;
+        float bl = b0 * this.tintB * shade;
+        if (this.HighlightAmount > 0.0f) {
+            float h = this.HighlightAmount;
+            r = r + (this.hiR - r) * h; g = g + (this.hiG - g) * h; bl = bl + (this.hiB - bl) * h;
+        }
+        float al = a0 * this.tintA * this.AlphaScale;
+        float cr = SoftRaster3D.Clamp01(r);
+        float cg = SoftRaster3D.Clamp01(g);
+        float cb = SoftRaster3D.Clamp01(bl);
+        float ca = SoftRaster3D.Clamp01(al);
+        float iw = this.vcPos[slot * 8 + 7];
+        int so = slot * 8;
+        float[] vs = this.vcShade;
+        vs[so] = cr; vs[so + 1] = cg; vs[so + 2] = cb; vs[so + 3] = ca;
+        vs[so + 4] = cr * iw; vs[so + 5] = cg * iw; vs[so + 6] = cb * iw; vs[so + 7] = ca * iw;
+        this.vcShadeTag[slot] = tag;
+        return true;
+    }
+
+    bool TriangleCached(Span<float> v, int stride, int posOff, int normOff, int colOff,
+                        int i0, int i1, int i2, long genTag, float W, float H) {
+        if (((i0 ^ i1) & VCacheMask) == 0 || ((i0 ^ i2) & VCacheMask) == 0 || ((i1 ^ i2) & VCacheMask) == 0) {
+            return this.Triangle(v, stride, posOff, normOff, colOff, i0, i1, i2);
+        }
+        int s0 = i0 & VCacheMask;
+        int s1 = i1 & VCacheMask;
+        int s2 = i2 & VCacheMask;
+        if (!this.CachedVertexPos(v, stride, posOff, i0, genTag, W, H, s0)
+            || !this.CachedVertexPos(v, stride, posOff, i1, genTag, W, H, s1)
+            || !this.CachedVertexPos(v, stride, posOff, i2, genTag, W, H, s2)) {
+            return this.Triangle(v, stride, posOff, normOff, colOff, i0, i1, i2);
+        }
+        float[] vp = this.vcPos;
+        int p0 = s0 * 8; int p1 = s1 * 8; int p2 = s2 * 8;
+        float cx0 = vp[p0]; float cy0 = vp[p0 + 1]; float cw0 = vp[p0 + 3];
+        float cx1 = vp[p1]; float cy1 = vp[p1 + 1]; float cw1 = vp[p1 + 3];
+        float cx2 = vp[p2]; float cy2 = vp[p2 + 1]; float cw2 = vp[p2 + 3];
+        if ((cx0 > cw0 && cx1 > cw1 && cx2 > cw2) || (cx0 < -cw0 && cx1 < -cw1 && cx2 < -cw2)
+            || (cy0 > cw0 && cy1 > cw1 && cy2 > cw2) || (cy0 < -cw0 && cy1 < -cw1 && cy2 < -cw2)) {
+            return false;
+        }
+        float sx0 = vp[p0 + 4]; float sy0 = vp[p0 + 5];
+        float sx1 = vp[p1 + 4]; float sy1 = vp[p1 + 5];
+        float sx2 = vp[p2 + 4]; float sy2 = vp[p2 + 5];
+        float area = (sx0 * sy1 - sx1 * sy0) + (sx1 * sy2 - sx2 * sy1) + (sx2 * sy0 - sx0 * sy2);
+        if (area > -0.1f && area < 0.1f) {
+            return this.Triangle(v, stride, posOff, normOff, colOff, i0, i1, i2);
+        }
+        bool front = area < 0.0f;
+        if (this.CullMode == SoftRaster3D.CullBack && !front) { return false; }
+        if (this.CullMode == SoftRaster3D.CullFront && front) { return false; }
+
+        if ((this.Flags & SoftRaster3D.FlagWriteIds) != 0) {
+            float[] fpId = this.fastPoly;
+            fpId[0] = sx0; fpId[1] = sy0; fpId[2] = vp[p0 + 6]; fpId[3] = vp[p0 + 7];
+            fpId[4] = 0.0f; fpId[5] = 0.0f; fpId[6] = 0.0f; fpId[7] = 1.0f;
+            fpId[8] = sx1; fpId[9] = sy1; fpId[10] = vp[p1 + 6]; fpId[11] = vp[p1 + 7];
+            fpId[12] = 0.0f; fpId[13] = 0.0f; fpId[14] = 0.0f; fpId[15] = 1.0f;
+            fpId[16] = sx2; fpId[17] = sy2; fpId[18] = vp[p2 + 6]; fpId[19] = vp[p2 + 7];
+            fpId[20] = 0.0f; fpId[21] = 0.0f; fpId[22] = 0.0f; fpId[23] = 1.0f;
+            this.RasterTri(fpId, 0, 8, 16, false, 0U);
+            return true;
+        }
+
+        float effFlip = (!front && this.DoubleSidedLighting) ? -1.0f : 1.0f;
+        long shadeGenTag = effFlip < 0.0f ? (genTag | (1L << 32)) : genTag;
+        if (!this.CachedVertexShade(v, stride, normOff, colOff, i0, shadeGenTag, effFlip, s0)
+            || !this.CachedVertexShade(v, stride, normOff, colOff, i1, shadeGenTag, effFlip, s1)
+            || !this.CachedVertexShade(v, stride, normOff, colOff, i2, shadeGenTag, effFlip, s2)) {
+            return this.Triangle(v, stride, posOff, normOff, colOff, i0, i1, i2);
+        }
+        float[] vs = this.vcShade;
+        float c0r = vs[p0]; float c0g = vs[p0 + 1]; float c0b = vs[p0 + 2]; float c0a = vs[p0 + 3];
+        bool allSameColor = (this.Flags & (SoftRaster3D.FlagWriteIds | SoftRaster3D.FlagBlend)) == 0;
+        if (allSameColor) {
+            if (!SoftRaster3D.SameColor(c0r, vs[p1]) || !SoftRaster3D.SameColor(c0g, vs[p1 + 1])
+                || !SoftRaster3D.SameColor(c0b, vs[p1 + 2]) || !SoftRaster3D.SameColor(c0a, vs[p1 + 3])
+                || !SoftRaster3D.SameColor(c0r, vs[p2]) || !SoftRaster3D.SameColor(c0g, vs[p2 + 1])
+                || !SoftRaster3D.SameColor(c0b, vs[p2 + 2]) || !SoftRaster3D.SameColor(c0a, vs[p2 + 3])) {
+                allSameColor = false;
+            }
+        }
+        if (allSameColor && c0a <= 0.0f) { return true; }
+        uint constPacked = allSameColor ? SoftRaster3D.PackOpaque(c0r, c0g, c0b) : 0U;
+        float[] fp = this.fastPoly;
+        fp[0] = sx0; fp[1] = sy0; fp[2] = vp[p0 + 6];
+        fp[8] = sx1; fp[9] = sy1; fp[10] = vp[p1 + 6];
+        fp[16] = sx2; fp[17] = sy2; fp[18] = vp[p2 + 6];
+        if (!allSameColor) {
+            fp[3] = vp[p0 + 7]; fp[4] = vs[p0 + 4]; fp[5] = vs[p0 + 5]; fp[6] = vs[p0 + 6]; fp[7] = vs[p0 + 7];
+            fp[11] = vp[p1 + 7]; fp[12] = vs[p1 + 4]; fp[13] = vs[p1 + 5]; fp[14] = vs[p1 + 6]; fp[15] = vs[p1 + 7];
+            fp[19] = vp[p2 + 7]; fp[20] = vs[p2 + 4]; fp[21] = vs[p2 + 5]; fp[22] = vs[p2 + 6]; fp[23] = vs[p2 + 7];
+        }
+        this.RasterTri(fp, 0, 8, 16, allSameColor, constPacked);
+        return true;
     }
 
     // 处理线段 [p0, p1)，返回通过裁剪的线段数。
@@ -597,29 +796,30 @@ internal sealed class SoftGeometry3D {
         if (y1 > this.scY1) { y1 = this.scY1; }
         if (x0 >= x1 || y0 >= y1) { return; }
 
-        nint rec = this.NextCmd();
+        nint rec = this.NextCmd(y0, y1);
         if (rec == 0) { return; }
         Span<int> hd = new Span<int>(rec, 7);
-        int flags = isConst ? (this.Flags | SoftRaster3D.FlagConstColor) : this.Flags;
+        bool preEdges = isConst || (this.Flags & SoftRaster3D.FlagWriteIds) != 0;
+        int flags = this.Flags | (isConst ? SoftRaster3D.FlagConstColor : 0) | (preEdges ? SoftRaster3D.FlagPreEdges : 0);
         hd[0] = SoftRaster3D.CmdTri; hd[1] = flags; hd[2] = this.EntityId;
         hd[3] = x0; hd[4] = y0; hd[5] = x1; hd[6] = y1;
         Span<float> f = new Span<float>(rec + (nint)28, 24);
-        if (isConst) {
-            float az = p[a + 2]; float bz = p[b + 2]; float cz = p[c + 2];
-            float invArea = 1.0f / area;
-            float s0; float p0x; float p0y; float q0x; float q0y;
-            SoftRaster3D.EdgeCanon(bx, by, cx, cy, out s0, out p0x, out p0y, out q0x, out q0y);
-            float s1; float p1x; float p1y; float q1x; float q1y;
-            SoftRaster3D.EdgeCanon(cx, cy, ax, ay, out s1, out p1x, out p1y, out q1x, out q1y);
-            float s2; float p2x; float p2y; float q2x; float q2y;
-            SoftRaster3D.EdgeCanon(ax, ay, bx, by, out s2, out p2x, out p2y, out q2x, out q2y);
-            float k0 = s0 * (q0y - p0y); float k1 = s1 * (q1y - p1y); float k2 = s2 * (q2y - p2y);
+        float az = p[a + 2]; float bz = p[b + 2]; float cz = p[c + 2];
+        float invArea = 1.0f / area;
+        float s0; float p0x; float p0y; float q0x; float q0y;
+        SoftRaster3D.EdgeCanon(bx, by, cx, cy, out s0, out p0x, out p0y, out q0x, out q0y);
+        float s1; float p1x; float p1y; float q1x; float q1y;
+        SoftRaster3D.EdgeCanon(cx, cy, ax, ay, out s1, out p1x, out p1y, out q1x, out q1y);
+        float s2; float p2x; float p2y; float q2x; float q2y;
+        SoftRaster3D.EdgeCanon(ax, ay, bx, by, out s2, out p2x, out p2y, out q2x, out q2y);
+        float k0 = s0 * (q0y - p0y); float k1 = s1 * (q1y - p1y); float k2 = s2 * (q2y - p2y);
+        float azA = az * invArea; float bzA = bz * invArea; float czA = cz * invArea;
+        float dzdx = -(k0 * azA + k1 * bzA + k2 * czA);
+        float span = 8192.0f;
+        bool narrowRows = ax > -span && ax < span && bx > -span && bx < span && cx > -span && cx < span
+            && ay > -span && ay < span && by > -span && by < span && cy > -span && cy < span;
+        if (preEdges) {
             float h0 = s0 * (q0x - p0x); float h1 = s1 * (q1x - p1x); float h2 = s2 * (q2x - p2x);
-            float azA = az * invArea; float bzA = bz * invArea; float czA = cz * invArea;
-            float dzdx = -(k0 * azA + k1 * bzA + k2 * czA);
-            float span = 8192.0f;
-            bool narrowRows = ax > -span && ax < span && bx > -span && bx < span && cx > -span && cx < span
-                && ay > -span && ay < span && by > -span && by < span && cy > -span && cy < span;
             f[0] = ax; f[1] = ay; f[2] = az;
             f[3] = k0; f[4] = h0; f[5] = p0x; f[6] = p0y; f[7] = azA;
             f[8] = bx; f[9] = by; f[10] = bz;
@@ -635,6 +835,11 @@ internal sealed class SoftGeometry3D {
                 f[8 + j] = p[b + j];
                 f[16 + j] = p[c + j];
             }
+            NativeMemory.At<float>(rec, 31L) = invArea;
+            NativeMemory.At<float>(rec, 32L) = dzdx;
+            NativeMemory.At<int>(rec, 33L) = narrowRows ? 1 : 0;
+            NativeMemory.At<float>(rec, 34L) = azA;
+            NativeMemory.At<float>(rec, 35L) = bzA;
         }
     }
 
@@ -705,7 +910,7 @@ internal sealed class SoftGeometry3D {
         if (ry0 < this.scY0) { ry0 = this.scY0; }
         if (ry1 > this.scY1) { ry1 = this.scY1; }
         if (ry0 >= ry1 || this.scX0 >= this.scX1) { return true; }
-        nint rec = this.NextCmd();
+        nint rec = this.NextCmd(ry0, ry1);
         if (rec == 0) { return true; }
         Span<int> hd = new Span<int>(rec, 10);
         int flags = this.Flags;

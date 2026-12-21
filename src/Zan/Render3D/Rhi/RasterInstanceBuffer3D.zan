@@ -2,37 +2,48 @@ using System;
 
 namespace Zan.Render3D.Rhi;
 
-// 一个缓冲只供一个已完成的帧槽重用。两个矩阵和五个 float4 对应 HLSL / MSL 的 InstanceData。
+// 一个缓冲只供一个已完成的帧槽重用。支持默认 208B（HLSL 单实例全量）或按管线指定步长（如 Metal 96B 瘦实例）。
 internal sealed class RasterInstanceBuffer3D {
     public const int InitialCapacity = 256;
     public const long Stride = 208L;
     public long Handle;
-    private long capacity;
+    private long capacityBytes;
 
     public bool EnsureCapacity(IGpuComputeDevice3D device, int count) {
-        if (count < 0) { return false; }
-        if (this.Handle != 0L && this.capacity >= (long)count) { return true; }
+        return this.EnsureCapacity(device, count, Stride);
+    }
+
+    public bool EnsureCapacity(IGpuComputeDevice3D device, int count, long strideBytes) {
+        if (count < 0 || strideBytes <= 0L) { return false; }
+        long neededBytes = (long)count * strideBytes;
+        if (this.Handle != 0L && this.capacityBytes >= neededBytes) { return true; }
         // 结构化缓冲的字节偏移必须可用 32 位表示。扩容失败时保留仍能渲染小帧的旧缓冲。
-        if ((long)count * Stride > 4294967295L) { return false; }
-        long next = this.capacity > 0L ? this.capacity : (long)InitialCapacity;
+        if (neededBytes > 4294967295L) { return false; }
+        long curCount = this.capacityBytes > 0L ? (this.capacityBytes / strideBytes) : 0L;
+        long next = curCount > 0L ? curCount : (long)InitialCapacity;
         while (next < (long)count) { next = next * 2L; }
-        if (next * Stride > 4294967295L) { next = (long)count; }
-        long handle = device.CreateBuffer(next * Stride, GpuBufferUsage3D.Upload);
+        long allocBytes = next * strideBytes;
+        if (allocBytes > 4294967295L) {
+            next = (long)count;
+            allocBytes = neededBytes;
+        }
+        long handle = device.CreateBuffer(allocBytes, GpuBufferUsage3D.Upload);
         // 显存紧张时只申请本帧所需的空间。
         if (handle == 0L && count > 0 && next > (long)count) {
             next = (long)count;
-            handle = device.CreateBuffer(next * Stride, GpuBufferUsage3D.Upload);
+            allocBytes = neededBytes;
+            handle = device.CreateBuffer(allocBytes, GpuBufferUsage3D.Upload);
         }
         if (handle == 0L) { return false; }
         this.Release(device);
         this.Handle = handle;
-        this.capacity = next;
+        this.capacityBytes = allocBytes;
         return true;
     }
 
     public void Release(IGpuComputeDevice3D device) {
         if (this.Handle != 0L && device != null && device.IsReady) { device.DestroyBuffer(this.Handle); }
         this.Handle = 0L;
-        this.capacity = 0L;
+        this.capacityBytes = 0L;
     }
 }
