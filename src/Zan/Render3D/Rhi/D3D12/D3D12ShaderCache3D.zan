@@ -255,11 +255,11 @@ public static class D3D12ShaderCache3D {
 
     private static string Hex64(ulong v) {
         string hex = "0123456789abcdef";
-        string res = "";
+        StringBuilder sb = new StringBuilder(16);
         for (int shift = 60; shift >= 0; shift = shift - 4) {
             int nib = (int)((v >> shift) & 15UL);
-            res = res + hex.Substring(nib, 1);
+            sb.Append(hex, nib, 1);
         }
-        return res;
+        return sb.ToString();
     }
 }

@@ -512,11 +512,12 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
             h = (h ^ (ulong)tag[i]) * 1099511628211UL;
         }
         string hex = "0123456789abcdef";
-        string idStr = "";
+        StringBuilder idSb = new StringBuilder(16);
         for (int shift = 60; shift >= 0; shift = shift - 4) {
             int nib = (int)((h >> shift) & 15UL);
-            idStr = idStr + hex.Substring(nib, 1);
+            idSb.Append(hex, nib, 1);
         }
+        string idStr = idSb.ToString();
         return Path.Combine(Path.Combine(Path.GetTempPath(), "zan_render3d_vkpc"), "vkpc_" + idStr + ".bin");
     }
 
