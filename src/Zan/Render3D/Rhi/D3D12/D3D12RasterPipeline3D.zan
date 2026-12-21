@@ -106,6 +106,8 @@ public sealed class D3D12RasterPipeline3D {
     // 持久 256B 帧级暂存区（+0:clearCol(16), +16:vp(24), +40:sc(16), +56:rtvArr(8), +64:dsvPtr(8),
     // +72:heapArr(8), +80:vbv(16), +96:ibv(16), +112:dstLoc(48), +160:srcLoc(48), +208:bar(32)）
     private nint frameScratch;
+    // 持久 256B 纹理描述符暂存区（+0:hp(24), +24:rd(56), +80:dstLoc(48), +128:srcLoc(48), +176:bar(32), +208:srvDesc(40), +248:whitePx(4)）
+    private nint texScratch;
 
     public D3D12RasterPipeline3D(D3D12Device3D device) {
         this.d3d = device;
@@ -136,12 +138,15 @@ public sealed class D3D12RasterPipeline3D {
 
         if (!this.firstInstances.EnsureCapacity(this.d3d, MaxDrawsPerFrame)) { this.Dispose(); return false; }
 
+        this.texScratch = NativeMemory.Alloc(256L);
+        if (this.texScratch == (nint)0) { this.Dispose(); return false; }
+        NativeMemory.Fill(this.texScratch, 0, 256L);
+
         // 先标记 ready 以便创建内置 1x1 纯白默认纹理
         this.ready = true;
-        nint whitePx = NativeMemory.Alloc(4);
+        nint whitePx = this.texScratch + (nint)248;
         NativeMemory.Write<uint>(whitePx, 0xFFFFFFFFu);
         this.whiteTexHandle = this.CreateTextureRgba8(1, 1, whitePx);
-        NativeMemory.Free(whitePx);
         if (this.whiteTexHandle == 0L) { this.Dispose(); return false; }
         this.whiteSrvGpu = this.ResolveSrvGpuHandle(this.whiteTexHandle);
         return true;
@@ -150,6 +155,10 @@ public sealed class D3D12RasterPipeline3D {
     // 创建 2D RGBA8 硬件 SRV 纹理（自动 256B 行对齐上传到 DEFAULT 显存堆并切到 PIXEL_SHADER_RESOURCE）。
     public long CreateTextureRgba8(int texWidth, int texHeight, nint rgbaPtr) {
         if (!this.ready || rgbaPtr == (nint)0 || texWidth <= 0 || texHeight <= 0) { return 0L; }
+        if (this.texScratch == (nint)0) {
+            this.texScratch = NativeMemory.Alloc(256L);
+            if (this.texScratch == (nint)0) { return 0L; }
+        }
         int slot = this.AllocTextureSlot();
         if (slot < 0) { return 0L; }
 
@@ -158,21 +167,29 @@ public sealed class D3D12RasterPipeline3D {
         long stagingBuf = this.d3d.CreateBuffer(stagingBytes, GpuBufferUsage3D.Upload);
         if (stagingBuf == 0L) { this.slotUsed[slot] = false; return 0L; }
 
-        nint pitched = NativeMemory.Alloc(stagingBytes);
-        NativeMemory.Fill(pitched, 0, stagingBytes);
         long tightRow = (long)texWidth * 4L;
-        for (int y = 0; y < texHeight; y = y + 1) {
-            NativeMemory.Copy(pitched + (nint)((long)y * (long)rowPitch),
-                              rgbaPtr + (nint)((long)y * tightRow), tightRow);
+        bool upOk;
+        if ((long)rowPitch == tightRow) {
+            upOk = this.d3d.UploadBuffer(stagingBuf, rgbaPtr, stagingBytes, 0L);
+        } else {
+            nint pitched = NativeMemory.Alloc(stagingBytes);
+            if (pitched == (nint)0) { this.d3d.DestroyBuffer(stagingBuf); this.slotUsed[slot] = false; return 0L; }
+            for (int y = 0; y < texHeight; y = y + 1) {
+                nint dstRow = pitched + (nint)((long)y * (long)rowPitch);
+                NativeMemory.Copy(dstRow, rgbaPtr + (nint)((long)y * tightRow), tightRow);
+                NativeMemory.Fill(dstRow + (nint)tightRow, 0, (long)rowPitch - tightRow);
+            }
+            upOk = this.d3d.UploadBuffer(stagingBuf, pitched, stagingBytes, 0L);
+            NativeMemory.Free(pitched);
         }
-        bool upOk = this.d3d.UploadBuffer(stagingBuf, pitched, stagingBytes, 0L);
-        NativeMemory.Free(pitched);
         if (!upOk) { this.d3d.DestroyBuffer(stagingBuf); this.slotUsed[slot] = false; return 0L; }
 
+        nint ts = this.texScratch;
+        NativeMemory.Fill(ts, 0, 248L);
         nint dev = this.d3d.RawDevice;
-        nint hp = NativeMemory.Alloc(24); NativeMemory.Fill(hp, 0, 24);
+        nint hp = ts;
         NativeMemory.Write<uint>(hp + (nint)0, 1u); NativeMemory.Write<uint>(hp + (nint)12, 1u); NativeMemory.Write<uint>(hp + (nint)16, 1u);
-        nint rd = NativeMemory.Alloc(56); NativeMemory.Fill(rd, 0, 56);
+        nint rd = ts + (nint)24;
         NativeMemory.Write<uint>(rd + (nint)0, 3u); // TEXTURE2D
         NativeMemory.Write<ulong>(rd + (nint)16, (ulong)texWidth);
         NativeMemory.Write<uint>(rd + (nint)24, (uint)texHeight);
@@ -182,16 +199,15 @@ public sealed class D3D12RasterPipeline3D {
         NativeMemory.Write<uint>(rd + (nint)36, 1u);
         nint texRes = (nint)0;
         int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 27), dev, hp, 0u, rd, StateCopyDest, (nint)0, D3D12Com.IidD3D12Resource, ref texRes);
-        NativeMemory.Free(rd); NativeMemory.Free(hp);
         if (hr < 0 || texRes == (nint)0) {
             this.d3d.DestroyBuffer(stagingBuf); this.slotUsed[slot] = false; return 0L;
         }
 
         nint srcRes = this.d3d.GetResourcePtr(stagingBuf);
-        nint dstLoc = NativeMemory.Alloc(48); NativeMemory.Fill(dstLoc, 0, 48);
+        nint dstLoc = ts + (nint)80;
         NativeMemory.Write<nint>(dstLoc + (nint)0, texRes);
         NativeMemory.Write<uint>(dstLoc + (nint)8, 0u); // SUBRESOURCE_INDEX
-        nint srcLoc = NativeMemory.Alloc(48); NativeMemory.Fill(srcLoc, 0, 48);
+        nint srcLoc = ts + (nint)128;
         NativeMemory.Write<nint>(srcLoc + (nint)0, srcRes);
         NativeMemory.Write<uint>(srcLoc + (nint)8, 1u); // PLACED_FOOTPRINT
         NativeMemory.Write<uint>(srcLoc + (nint)24, DxgiFormatR8G8B8A8Unorm);
@@ -199,18 +215,17 @@ public sealed class D3D12RasterPipeline3D {
         NativeMemory.Write<uint>(srcLoc + (nint)32, (uint)texHeight);
         NativeMemory.Write<uint>(srcLoc + (nint)36, 1u);
         NativeMemory.Write<uint>(srcLoc + (nint)40, (uint)rowPitch);
-        nint bar = NativeMemory.Alloc(32);
+        nint bar = ts + (nint)176;
 
         bool copyOk = this.d3d.ExecuteAndWaitInternal((nint cl) => {
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 16), cl, dstLoc, 0u, 0u, 0u, srcLoc, (nint)0);
             EmitTransition(cl, bar, texRes, StateCopyDest, StatePixelShaderResource);
         });
-        NativeMemory.Free(bar); NativeMemory.Free(srcLoc); NativeMemory.Free(dstLoc);
         this.d3d.DestroyBuffer(stagingBuf);
         if (!copyOk) { D3D12Com.Release(ref texRes); this.slotUsed[slot] = false; return 0L; }
 
         // 创建 SRV 描述符
-        nint srvDesc = NativeMemory.Alloc(40); NativeMemory.Fill(srvDesc, 0, 40);
+        nint srvDesc = ts + (nint)208;
         NativeMemory.Write<uint>(srvDesc + (nint)0, DxgiFormatR8G8B8A8Unorm);
         NativeMemory.Write<uint>(srvDesc + (nint)4, 4u); // D3D12_SRV_DIMENSION_TEXTURE2D
         NativeMemory.Write<uint>(srvDesc + (nint)8, 0x1688u); // DEFAULT_SHADER_4_COMPONENT_MAPPING
@@ -219,7 +234,6 @@ public sealed class D3D12RasterPipeline3D {
         ulong cpuH = this.srvCpuBase + (ulong)slot * (ulong)this.srvIncrement;
         ulong gpuH = this.srvGpuBase + (ulong)slot * (ulong)this.srvIncrement;
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 18), dev, texRes, srvDesc, cpuH); // CreateShaderResourceView
-        NativeMemory.Free(srvDesc);
 
         D3D12TexEntry te = new D3D12TexEntry();
         te.Handle = this.nextTexHandle;
@@ -777,6 +791,7 @@ public sealed class D3D12RasterPipeline3D {
         }
         this.whiteTexHandle = 0L;
         this.whiteSrvGpu = 0UL;
+        if (this.texScratch != (nint)0) { NativeMemory.Free(this.texScratch); this.texScratch = (nint)0; }
         if (this.frameScratch != (nint)0) { NativeMemory.Free(this.frameScratch); this.frameScratch = (nint)0; }
         D3D12Com.Release(ref this.depthTex);
         D3D12Com.Release(ref this.colorTex);

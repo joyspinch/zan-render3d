@@ -107,8 +107,10 @@ internal sealed class SoftGeometry3D {
     const int VCacheSize = 512;
     const int VCacheMask = 511;
     long[] vcPosTag;
+    long[] vcWorldTag;
     long[] vcShadeTag;
     float[] vcPos;
+    float[] vcWorld;
     float[] vcShade;
     float[] fastPoly;
     int vcGen;
@@ -124,8 +126,10 @@ internal sealed class SoftGeometry3D {
         this.polyB = new float[SoftRaster3D.MaxPolyVerts * SoftRaster3D.Stride];
         this.tri = new float[3 * 9];
         this.vcPosTag = new long[VCacheSize];
+        this.vcWorldTag = new long[VCacheSize];
         this.vcShadeTag = new long[VCacheSize];
         this.vcPos = new float[VCacheSize * 8];
+        this.vcWorld = new float[VCacheSize * 3];
         this.vcShade = new float[VCacheSize * 8];
         this.fastPoly = new float[24];
     }
@@ -278,12 +282,14 @@ internal sealed class SoftGeometry3D {
         int drawn = 0;
         bool canCache = idx != 0 && this.planeCount == 0
             && (this.ShadeMode == SoftRaster3D.ShadeUnlit
+                || this.ShadeMode == SoftRaster3D.ShadeFlat
                 || (this.ShadeMode == SoftRaster3D.ShadeLambert && normOff >= 0));
         if (canCache) {
             this.vcGen = this.vcGen + 1;
             if (this.vcGen <= 0 || this.vcGen >= 0x40000000) {
                 for (int c = 0; c < VCacheSize; c = c + 1) {
                     this.vcPosTag[c] = 0L;
+                    this.vcWorldTag[c] = 0L;
                     this.vcShadeTag[c] = 0L;
                 }
                 this.vcGen = 1;
@@ -343,6 +349,20 @@ internal sealed class SoftGeometry3D {
         vp[po + 7] = iw;
         this.vcPosTag[slot] = tag;
         return true;
+    }
+
+    void CachedVertexWorld(Span<float> v, int stride, int posOff, int vi, long genTag, int slot) {
+        long tag = genTag | (long)(uint)vi;
+        if (this.vcWorldTag[slot] == tag) { return; }
+        int b = vi * stride + posOff;
+        float px = v[b]; float py = v[b + 1]; float pz = v[b + 2];
+        float[] w = this.model;
+        int wo = slot * 3;
+        float[] vw = this.vcWorld;
+        vw[wo] = w[0] * px + w[1] * py + w[2] * pz + w[3];
+        vw[wo + 1] = w[4] * px + w[5] * py + w[6] * pz + w[7];
+        vw[wo + 2] = w[8] * px + w[9] * py + w[10] * pz + w[11];
+        this.vcWorldTag[slot] = tag;
     }
 
     bool CachedVertexShade(Span<float> v, int stride, int normOff, int colOff, int vi, long shadeGenTag, float vcFlip, int slot) {
@@ -433,6 +453,70 @@ internal sealed class SoftGeometry3D {
         }
 
         float effFlip = (!front && this.DoubleSidedLighting) ? -1.0f : 1.0f;
+        if (this.ShadeMode == SoftRaster3D.ShadeFlat) {
+            this.CachedVertexWorld(v, stride, posOff, i0, genTag, s0);
+            this.CachedVertexWorld(v, stride, posOff, i1, genTag, s1);
+            this.CachedVertexWorld(v, stride, posOff, i2, genTag, s2);
+            float[] vw = this.vcWorld;
+            int w0o = s0 * 3; int w1o = s1 * 3; int w2o = s2 * 3;
+            float ex1 = vw[w1o] - vw[w0o]; float ey1 = vw[w1o + 1] - vw[w0o + 1]; float ez1 = vw[w1o + 2] - vw[w0o + 2];
+            float ex2 = vw[w2o] - vw[w0o]; float ey2 = vw[w2o + 1] - vw[w0o + 1]; float ez2 = vw[w2o + 2] - vw[w0o + 2];
+            float fnx = ey1 * ez2 - ez1 * ey2;
+            float fny = ez1 * ex2 - ex1 * ez2;
+            float fnz = ex1 * ey2 - ey1 * ex2;
+            float fl = (float)Math.Sqrt((double)(fnx * fnx + fny * fny + fnz * fnz));
+            if (fl > 1e-20f) { fnx = fnx / fl; fny = fny / fl; fnz = fnz / fl; }
+            float flatShade = this.ShadeNormal(fnx * effFlip, fny * effFlip, fnz * effFlip);
+            bool flatSame = (this.Flags & (SoftRaster3D.FlagWriteIds | SoftRaster3D.FlagBlend)) == 0;
+            float[] fpFlat = this.fastPoly;
+            fpFlat[0] = sx0; fpFlat[1] = sy0; fpFlat[2] = vp[p0 + 6];
+            fpFlat[8] = sx1; fpFlat[9] = sy1; fpFlat[10] = vp[p1 + 6];
+            fpFlat[16] = sx2; fpFlat[17] = sy2; fpFlat[18] = vp[p2 + 6];
+            float tr = this.tintR; float tg = this.tintG; float tb = this.tintB; float ta = this.tintA;
+            float hAmt = this.HighlightAmount; float hr = this.hiR; float hg = this.hiG; float hb = this.hiB;
+            float aScale = this.AlphaScale;
+            if (colOff < 0) {
+                float r = (1.0f * tr) * flatShade; float g = (1.0f * tg) * flatShade; float bl = (1.0f * tb) * flatShade;
+                if (hAmt > 0.0f) { r = r + (hr - r) * hAmt; g = g + (hg - g) * hAmt; bl = bl + (hb - bl) * hAmt; }
+                float cr = SoftRaster3D.Clamp01(r); float cg = SoftRaster3D.Clamp01(g); float cb = SoftRaster3D.Clamp01(bl);
+                float ca = SoftRaster3D.Clamp01((1.0f * ta) * aScale);
+                if (flatSame) {
+                    if (ca <= 0.0f) { return true; }
+                    this.RasterTri(fpFlat, 0, 8, 16, true, SoftRaster3D.PackOpaque(cr, cg, cb));
+                    return true;
+                }
+                float iw0 = vp[p0 + 7]; float iw1 = vp[p1 + 7]; float iw2 = vp[p2 + 7];
+                fpFlat[3] = iw0; fpFlat[4] = cr * iw0; fpFlat[5] = cg * iw0; fpFlat[6] = cb * iw0; fpFlat[7] = ca * iw0;
+                fpFlat[11] = iw1; fpFlat[12] = cr * iw1; fpFlat[13] = cg * iw1; fpFlat[14] = cb * iw1; fpFlat[15] = ca * iw1;
+                fpFlat[19] = iw2; fpFlat[20] = cr * iw2; fpFlat[21] = cg * iw2; fpFlat[22] = cb * iw2; fpFlat[23] = ca * iw2;
+                this.RasterTri(fpFlat, 0, 8, 16, false, 0U);
+                return true;
+            }
+            float fc0r = 0.0f; float fc0g = 0.0f; float fc0b = 0.0f; float fc0a = 0.0f;
+            for (int k = 0; k < 3; k = k + 1) {
+                int vi = k == 0 ? i0 : (k == 1 ? i1 : i2);
+                int ps = k == 0 ? p0 : (k == 1 ? p1 : p2);
+                int bc = vi * stride + colOff;
+                float r = (v[bc] * tr) * flatShade; float g = (v[bc + 1] * tg) * flatShade; float bl = (v[bc + 2] * tb) * flatShade;
+                if (hAmt > 0.0f) { r = r + (hr - r) * hAmt; g = g + (hg - g) * hAmt; bl = bl + (hb - bl) * hAmt; }
+                float cr = SoftRaster3D.Clamp01(r); float cg = SoftRaster3D.Clamp01(g); float cb = SoftRaster3D.Clamp01(bl);
+                float ca = SoftRaster3D.Clamp01((v[bc + 3] * ta) * aScale);
+                if (k == 0) {
+                    fc0r = cr; fc0g = cg; fc0b = cb; fc0a = ca;
+                } else if (flatSame) {
+                    if (!SoftRaster3D.SameColor(fc0r, cr) || !SoftRaster3D.SameColor(fc0g, cg)
+                        || !SoftRaster3D.SameColor(fc0b, cb) || !SoftRaster3D.SameColor(fc0a, ca)) {
+                        flatSame = false;
+                    }
+                }
+                float iw = vp[ps + 7];
+                int fo = k * 8;
+                fpFlat[fo + 3] = iw; fpFlat[fo + 4] = cr * iw; fpFlat[fo + 5] = cg * iw; fpFlat[fo + 6] = cb * iw; fpFlat[fo + 7] = ca * iw;
+            }
+            if (flatSame && fc0a <= 0.0f) { return true; }
+            this.RasterTri(fpFlat, 0, 8, 16, flatSame, flatSame ? SoftRaster3D.PackOpaque(fc0r, fc0g, fc0b) : 0U);
+            return true;
+        }
         long shadeGenTag = effFlip < 0.0f ? (genTag | (1L << 32)) : genTag;
         if (!this.CachedVertexShade(v, stride, normOff, colOff, i0, shadeGenTag, effFlip, s0)
             || !this.CachedVertexShade(v, stride, normOff, colOff, i1, shadeGenTag, effFlip, s1)
