@@ -1,0 +1,707 @@
+using System;
+using System.Runtime.Intrinsics;
+using System.Threading;
+
+namespace Zan.Render3D.Software;
+
+public sealed partial class SoftRaster3D {
+    static long ExecTriInteriorSimd(nint dstPtr, nint depthPtr, nint rowHiZ, int row, int inXs, int inXe,
+                                    float zBase, float dzdx, Vector128 vPayload, uint payloadU32) {
+        long written = 0L;
+        float zL = zBase + dzdx * ((float)inXs + 0.5f);
+        float zR = zBase + dzdx * ((float)(inXe - 1) + 0.5f);
+        int x = inXs;
+        if (zL <= 1.0f && zR <= 1.0f && inXe - inXs >= 4) {
+            Vector128 vz = Vector128.Create(zL, zL + dzdx, zL + dzdx * 2.0f, zL + dzdx * 3.0f);
+            Vector128 vDz4 = Vector128.Create(dzdx * 4.0f);
+            if (inXe - inXs >= 16) {
+                Vector256 vPay8 = Vector256.Create((int)payloadU32);
+                if (rowHiZ != 0) {
+                    int lim16 = inXe - 15;
+                    bool prevAllPass16 = false;
+                    float prevMin = 0.0f;
+                    float prevMax = 0.0f;
+                    while (x < lim16) {
+                        Vector128 vz1 = Vector128.AddFloat(vz, vDz4);
+                        Vector128 vz2 = Vector128.AddFloat(vz1, vDz4);
+                        Vector128 vz3 = Vector128.AddFloat(vz2, vDz4);
+                        Vector128 vzNext = Vector128.AddFloat(vz3, vDz4);
+                        float firstZ = NativeMemory.AsF32((int)vz.Low);
+                        float lastZ = NativeMemory.AsF32((int)(vz3.High >> 32));
+                        float triMin = dzdx >= 0.0f ? firstZ : lastZ;
+                        float triMax = dzdx >= 0.0f ? lastZ : firstZ;
+                        int c0 = x >> HiZShift;
+                        int c1 = (x + 15) >> HiZShift;
+                        float c0Min = NativeMemory.At<float>(rowHiZ, (long)(c0 * 2));
+                        float c0Max = NativeMemory.At<float>(rowHiZ, (long)(c0 * 2 + 1));
+                        float boundMax = c0Max;
+                        if (c1 != c0) {
+                            float c1Max = NativeMemory.At<float>(rowHiZ, (long)(c1 * 2 + 1));
+                            if (c1Max > boundMax) { boundMax = c1Max; }
+                        }
+                        if (triMin >= boundMax) {
+                            vz = vzNext;
+                            prevAllPass16 = false;
+                            x = x + 16;
+                            continue;
+                        }
+                        float boundMin = c0Min;
+                        if (c1 != c0) {
+                            float c1Min = NativeMemory.At<float>(rowHiZ, (long)(c1 * 2));
+                            if (c1Min < boundMin) { boundMin = c1Min; }
+                        }
+                        long off = (long)(row + x);
+                        nint dAddr0 = depthPtr + (nint)(off * 4L);
+                        nint cAddr0 = dstPtr + (nint)(off * 4L);
+                        if (triMax < boundMin) {
+                            Vector128.Store(dAddr0, vz);
+                            Vector128.Store(dAddr0 + (nint)16, vz1);
+                            Vector128.Store(dAddr0 + (nint)32, vz2);
+                            Vector128.Store(dAddr0 + (nint)48, vz3);
+                            Vector256.Store(cAddr0, vPay8);
+                            Vector256.Store(cAddr0 + (nint)32, vPay8);
+                            written = written + 16L;
+                            CommitHiZ16AllPass(rowHiZ, c0, c1, triMin, triMax, prevAllPass16, prevMin, prevMax);
+                            prevAllPass16 = true;
+                            prevMin = triMin;
+                            prevMax = triMax;
+                            vz = vzNext;
+                            x = x + 16;
+                            continue;
+                        }
+                        Vector128 vd0 = Vector128.Load(dAddr0);
+                        Vector128 vd1 = Vector128.Load(dAddr0 + (nint)16);
+                        Vector128 vd2 = Vector128.Load(dAddr0 + (nint)32);
+                        Vector128 vd3 = Vector128.Load(dAddr0 + (nint)48);
+                        int m0 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd0)) & 0x8888;
+                        int m1 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz1, vd1)) & 0x8888;
+                        int m2 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz2, vd2)) & 0x8888;
+                        int m3 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz3, vd3)) & 0x8888;
+                        if (m0 == 0x8888 && m1 == 0x8888 && m2 == 0x8888 && m3 == 0x8888) {
+                            Vector128.Store(dAddr0, vz);
+                            Vector128.Store(dAddr0 + (nint)16, vz1);
+                            Vector128.Store(dAddr0 + (nint)32, vz2);
+                            Vector128.Store(dAddr0 + (nint)48, vz3);
+                            Vector256.Store(cAddr0, vPay8);
+                            Vector256.Store(cAddr0 + (nint)32, vPay8);
+                            written = written + 16L;
+                            CommitHiZ16AllPass(rowHiZ, c0, c1, triMin, triMax, prevAllPass16, prevMin, prevMax);
+                            prevAllPass16 = true;
+                            prevMin = triMin;
+                            prevMax = triMax;
+                        } else {
+                            prevAllPass16 = false;
+                            if (m0 == 0x8888 && m1 == 0x8888) {
+                                Vector128.Store(dAddr0, vz);
+                                Vector128.Store(dAddr0 + (nint)16, vz1);
+                                Vector256.Store(cAddr0, vPay8);
+                                written = written + 8L;
+                            } else {
+                                if (m0 == 0x8888) {
+                                    Vector128.Store(dAddr0, vz);
+                                    Vector128.Store(cAddr0, vPayload);
+                                    written = written + 4L;
+                                } else if (m0 != 0) {
+                                    written = written + WriteMasked4(dstPtr, depthPtr, off, m0, zBase, dzdx, x, payloadU32);
+                                }
+                                if (m1 == 0x8888) {
+                                    Vector128.Store(dAddr0 + (nint)16, vz1);
+                                    Vector128.Store(cAddr0 + (nint)16, vPayload);
+                                    written = written + 4L;
+                                } else if (m1 != 0) {
+                                    written = written + WriteMasked4(dstPtr, depthPtr, off + 4L, m1, zBase, dzdx, x + 4, payloadU32);
+                                }
+                            }
+                            if (m2 == 0x8888 && m3 == 0x8888) {
+                                Vector128.Store(dAddr0 + (nint)32, vz2);
+                                Vector128.Store(dAddr0 + (nint)48, vz3);
+                                Vector256.Store(cAddr0 + (nint)32, vPay8);
+                                written = written + 8L;
+                            } else {
+                                if (m2 == 0x8888) {
+                                    Vector128.Store(dAddr0 + (nint)32, vz2);
+                                    Vector128.Store(cAddr0 + (nint)32, vPayload);
+                                    written = written + 4L;
+                                } else if (m2 != 0) {
+                                    written = written + WriteMasked4(dstPtr, depthPtr, off + 8L, m2, zBase, dzdx, x + 8, payloadU32);
+                                }
+                                if (m3 == 0x8888) {
+                                    Vector128.Store(dAddr0 + (nint)48, vz3);
+                                    Vector128.Store(cAddr0 + (nint)48, vPayload);
+                                    written = written + 4L;
+                                } else if (m3 != 0) {
+                                    written = written + WriteMasked4(dstPtr, depthPtr, off + 12L, m3, zBase, dzdx, x + 12, payloadU32);
+                                }
+                            }
+                            if ((m0 | m1 | m2 | m3) != 0) {
+                                LowerHiZMin(rowHiZ, c0, triMin);
+                                if (c1 != c0) { LowerHiZMin(rowHiZ, c1, triMin); }
+                            }
+                        }
+                        vz = vzNext;
+                        x = x + 16;
+                    }
+                }
+                int lim8 = inXe - 7;
+                while (x < lim8) {
+                    Vector128 vz1 = Vector128.AddFloat(vz, vDz4);
+                    long off = (long)(row + x);
+                    nint dAddr0 = depthPtr + (nint)(off * 4L);
+                    nint dAddr1 = dAddr0 + (nint)16;
+                    Vector128 vd0 = Vector128.Load(dAddr0);
+                    Vector128 vd1 = Vector128.Load(dAddr1);
+                    int m0 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd0)) & 0x8888;
+                    int m1 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz1, vd1)) & 0x8888;
+                    if (m0 == 0x8888 && m1 == 0x8888) {
+                        Vector128.Store(dAddr0, vz);
+                        Vector128.Store(dAddr1, vz1);
+                        Vector256.Store(dstPtr + (nint)(off * 4L), vPay8);
+                        written = written + 8L;
+                    } else {
+                        if (m0 == 0x8888) {
+                            Vector128.Store(dAddr0, vz);
+                            Vector128.Store(dstPtr + (nint)(off * 4L), vPayload);
+                            written = written + 4L;
+                        } else if (m0 != 0) {
+                            written = written + WriteMasked4(dstPtr, depthPtr, off, m0, zBase, dzdx, x, payloadU32);
+                        }
+                        if (m1 == 0x8888) {
+                            Vector128.Store(dAddr1, vz1);
+                            Vector128.Store(dstPtr + (nint)((off + 4L) * 4L), vPayload);
+                            written = written + 4L;
+                        } else if (m1 != 0) {
+                            written = written + WriteMasked4(dstPtr, depthPtr, off + 4L, m1, zBase, dzdx, x + 4, payloadU32);
+                        }
+                    }
+                    if (rowHiZ != 0 && (m0 | m1) != 0) {
+                        float fZ = NativeMemory.AsF32((int)vz.Low);
+                        float lZ = NativeMemory.AsF32((int)(vz1.High >> 32));
+                        float bMin = dzdx >= 0.0f ? fZ : lZ;
+                        int hc0 = x >> HiZShift;
+                        int hc1 = (x + 7) >> HiZShift;
+                        LowerHiZMin(rowHiZ, hc0, bMin);
+                        if (hc1 != hc0) { LowerHiZMin(rowHiZ, hc1, bMin); }
+                    }
+                    vz = Vector128.AddFloat(vz1, vDz4);
+                    x = x + 8;
+                }
+            }
+            int lim4 = inXe - 3;
+            while (x < lim4) {
+                long off = (long)(row + x);
+                nint dAddr = depthPtr + (nint)(off * 4L);
+                Vector128 vd = Vector128.Load(dAddr);
+                int zMask = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd)) & 0x8888;
+                if (zMask == 0x8888) {
+                    Vector128.Store(dAddr, vz);
+                    Vector128.Store(dstPtr + (nint)(off * 4L), vPayload);
+                    written = written + 4L;
+                } else if (zMask != 0) {
+                    written = written + WriteMasked4(dstPtr, depthPtr, off, zMask, zBase, dzdx, x, payloadU32);
+                }
+                if (rowHiZ != 0 && zMask != 0) {
+                    float fZ = NativeMemory.AsF32((int)vz.Low);
+                    float lZ = NativeMemory.AsF32((int)(vz.High >> 32));
+                    float bMin = dzdx >= 0.0f ? fZ : lZ;
+                    int hc0 = x >> HiZShift;
+                    int hc1 = (x + 3) >> HiZShift;
+                    LowerHiZMin(rowHiZ, hc0, bMin);
+                    if (hc1 != hc0) { LowerHiZMin(rowHiZ, hc1, bMin); }
+                }
+                vz = Vector128.AddFloat(vz, vDz4);
+                x = x + 4;
+            }
+        }
+        for (; x < inXe; x = x + 1) {
+            float z = zBase + dzdx * ((float)x + 0.5f);
+            long off = (long)(row + x);
+            if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
+                NativeMemory.At<uint>(dstPtr, off) = payloadU32;
+                NativeMemory.At<float>(depthPtr, off) = z;
+                if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); }
+                written = written + 1L;
+            }
+        }
+        return written;
+    }
+
+    static long WriteMasked4(nint dstPtr, nint depthPtr, long off, int zMask, float zBase, float dzdx, int x, uint payloadU32) {
+        long written = 0L;
+        if ((zMask & 0x0008) != 0) {
+            NativeMemory.At<uint>(dstPtr, off) = payloadU32;
+            NativeMemory.At<float>(depthPtr, off) = zBase + dzdx * ((float)x + 0.5f);
+            written = written + 1L;
+        }
+        if ((zMask & 0x0080) != 0) {
+            NativeMemory.At<uint>(dstPtr, off + 1L) = payloadU32;
+            NativeMemory.At<float>(depthPtr, off + 1L) = zBase + dzdx * ((float)(x + 1) + 0.5f);
+            written = written + 1L;
+        }
+        if ((zMask & 0x0800) != 0) {
+            NativeMemory.At<uint>(dstPtr, off + 2L) = payloadU32;
+            NativeMemory.At<float>(depthPtr, off + 2L) = zBase + dzdx * ((float)(x + 2) + 0.5f);
+            written = written + 1L;
+        }
+        if ((zMask & 0x8000) != 0) {
+            NativeMemory.At<uint>(dstPtr, off + 3L) = payloadU32;
+            NativeMemory.At<float>(depthPtr, off + 3L) = zBase + dzdx * ((float)(x + 3) + 0.5f);
+            written = written + 1L;
+        }
+        return written;
+    }
+
+    [AlwaysInline]
+    static void ShadeGouraud4(nint cAddr, Vector128 vPx,
+                              bool constW, Vector128 vConstRw, bool iwSafe,
+                              Vector128 vIwBase, Vector128 vDiwDx,
+                              Vector128 vRBase, Vector128 vDrDx,
+                              Vector128 vGBase, Vector128 vDgDx,
+                              Vector128 vBBase, Vector128 vDbDx) {
+        Vector128 vRw;
+        if (constW) {
+            vRw = vConstRw;
+        } else {
+            Vector128 vIw = Vector128.AddFloat(vIwBase, Vector128.Multiply(vDiwDx, vPx));
+            long iwLo = vIw.Low;
+            long iwHi = vIw.High;
+            float iw0 = NativeMemory.AsF32((int)iwLo);
+            float iw1 = NativeMemory.AsF32((int)(iwLo >> 32));
+            float iw2 = NativeMemory.AsF32((int)iwHi);
+            float iw3 = NativeMemory.AsF32((int)(iwHi >> 32));
+            float rw0;
+            float rw1;
+            float rw2;
+            float rw3;
+            if (iwSafe) {
+                rw0 = 1.0f / iw0;
+                rw1 = 1.0f / iw1;
+                rw2 = 1.0f / iw2;
+                rw3 = 1.0f / iw3;
+            } else {
+                rw0 = iw0 > 1e-30f ? 1.0f / iw0 : 0.0f;
+                rw1 = iw1 > 1e-30f ? 1.0f / iw1 : 0.0f;
+                rw2 = iw2 > 1e-30f ? 1.0f / iw2 : 0.0f;
+                rw3 = iw3 > 1e-30f ? 1.0f / iw3 : 0.0f;
+            }
+            vRw = Vector128.Create(rw0, rw1, rw2, rw3);
+        }
+        Vector128 vR = Vector128.Multiply(Vector128.AddFloat(vRBase, Vector128.Multiply(vDrDx, vPx)), vRw);
+        Vector128 vG = Vector128.Multiply(Vector128.AddFloat(vGBase, Vector128.Multiply(vDgDx, vPx)), vRw);
+        Vector128 vB = Vector128.Multiply(Vector128.AddFloat(vBBase, Vector128.Multiply(vDbDx, vPx)), vRw);
+        long rLo = vR.Low; long rHi = vR.High;
+        long gLo = vG.Low; long gHi = vG.High;
+        long bLo = vB.Low; long bHi = vB.High;
+        uint c0 = PackOpaque(NativeMemory.AsF32((int)rLo), NativeMemory.AsF32((int)gLo), NativeMemory.AsF32((int)bLo));
+        uint c1 = PackOpaque(NativeMemory.AsF32((int)(rLo >> 32)), NativeMemory.AsF32((int)(gLo >> 32)), NativeMemory.AsF32((int)(bLo >> 32)));
+        uint c2 = PackOpaque(NativeMemory.AsF32((int)rHi), NativeMemory.AsF32((int)gHi), NativeMemory.AsF32((int)bHi));
+        uint c3 = PackOpaque(NativeMemory.AsF32((int)(rHi >> 32)), NativeMemory.AsF32((int)(gHi >> 32)), NativeMemory.AsF32((int)(bHi >> 32)));
+        NativeMemory.Write<ulong>(cAddr, (ulong)c0 | ((ulong)c1 << 32));
+        NativeMemory.Write<ulong>(cAddr + (nint)8, (ulong)c2 | ((ulong)c3 << 32));
+    }
+
+    [AlwaysInline]
+    static long WriteMaskedGouraud4(nint colorPtr, nint depthPtr, long off, int zMask, int x,
+                                    float zBase, float dzdx,
+                                    bool constW, float constRw,
+                                    float iwBase, float diwdx,
+                                    float rBase, float drdx,
+                                    float gBase, float dgdx,
+                                    float bBase, float dbdx) {
+        long written = 0L;
+        for (int lane = 0; lane < 4; lane = lane + 1) {
+            if ((zMask & (8 << (lane * 4))) != 0) {
+                float pxc = (float)(x + lane) + 0.5f;
+                float rw = constW ? constRw : ((iwBase + diwdx * pxc) > 1e-30f ? 1.0f / (iwBase + diwdx * pxc) : 0.0f);
+                NativeMemory.At<uint>(colorPtr, off + (long)lane) = PackOpaque(
+                    (rBase + drdx * pxc) * rw,
+                    (gBase + dgdx * pxc) * rw,
+                    (bBase + dbdx * pxc) * rw);
+                NativeMemory.At<float>(depthPtr, off + (long)lane) = zBase + dzdx * pxc;
+                written = written + 1L;
+            }
+        }
+        return written;
+    }
+
+    // Gouraud 不透明内区间 [inXs, inXe)：16px L1 双极值 Hi-Z 早拒/零读通过 + 正交等 W 零除法 + 透视 4 路向量化属性求值。
+    static long ExecTriGouraudSimd(nint colorPtr, nint depthPtr, nint rowHiZ, int row, int inXs, int inXe,
+                                   float zBase, float dzdx,
+                                   float iwBase, float diwdx,
+                                   float rBase, float drdx,
+                                   float gBase, float dgdx,
+                                   float bBase, float dbdx) {
+        long written = 0L;
+        float pxStart = (float)inXs + 0.5f;
+        float pxEnd = (float)(inXe - 1) + 0.5f;
+        float zL = zBase + dzdx * pxStart;
+        float zR = zBase + dzdx * pxEnd;
+        int x = inXs;
+        bool constW = diwdx == 0.0f;
+        float constRw = constW ? (iwBase > 1e-30f ? 1.0f / iwBase : 0.0f) : 0.0f;
+        if (zL <= 1.0f && zR <= 1.0f) {
+            bool iwSafe = !constW && ((iwBase + diwdx * pxStart) > 1e-20f) && ((iwBase + diwdx * pxEnd) > 1e-20f);
+            Vector128 vz = Vector128.Create(zL, zL + dzdx, zL + dzdx * 2.0f, zL + dzdx * 3.0f);
+            Vector128 vDz4 = Vector128.Create(dzdx * 4.0f);
+            Vector128 vPx = Vector128.Create(pxStart, pxStart + 1.0f, pxStart + 2.0f, pxStart + 3.0f);
+            Vector128 vFour = Vector128.Create(4.0f);
+            Vector128 vConstRw = Vector128.Create(constRw);
+            Vector128 vIwBase = Vector128.Create(iwBase);
+            Vector128 vDiwDx = Vector128.Create(diwdx);
+            Vector128 vRBase = Vector128.Create(rBase);
+            Vector128 vDrDx = Vector128.Create(drdx);
+            Vector128 vGBase = Vector128.Create(gBase);
+            Vector128 vDgDx = Vector128.Create(dgdx);
+            Vector128 vBBase = Vector128.Create(bBase);
+            Vector128 vDbDx = Vector128.Create(dbdx);
+            if (rowHiZ != 0 && inXe - inXs >= 16) {
+                int lim16 = inXe - 15;
+                Vector128 vSixteen = Vector128.Create(16.0f);
+                bool prevAllPass16 = false;
+                float prevMin = 0.0f;
+                float prevMax = 0.0f;
+                while (x < lim16) {
+                    Vector128 vz1 = Vector128.AddFloat(vz, vDz4);
+                    Vector128 vz2 = Vector128.AddFloat(vz1, vDz4);
+                    Vector128 vz3 = Vector128.AddFloat(vz2, vDz4);
+                    Vector128 vzNext = Vector128.AddFloat(vz3, vDz4);
+                    float firstZ = NativeMemory.AsF32((int)vz.Low);
+                    float lastZ = NativeMemory.AsF32((int)(vz3.High >> 32));
+                    float triMin = dzdx >= 0.0f ? firstZ : lastZ;
+                    float triMax = dzdx >= 0.0f ? lastZ : firstZ;
+                    int c0 = x >> HiZShift;
+                    int c1 = (x + 15) >> HiZShift;
+                    float c0Min = NativeMemory.At<float>(rowHiZ, (long)(c0 * 2));
+                    float c0Max = NativeMemory.At<float>(rowHiZ, (long)(c0 * 2 + 1));
+                    float boundMax = c0Max;
+                    if (c1 != c0) {
+                        float c1Max = NativeMemory.At<float>(rowHiZ, (long)(c1 * 2 + 1));
+                        if (c1Max > boundMax) { boundMax = c1Max; }
+                    }
+                    if (triMin >= boundMax) {
+                        vz = vzNext;
+                        vPx = Vector128.AddFloat(vPx, vSixteen);
+                        prevAllPass16 = false;
+                        x = x + 16;
+                        continue;
+                    }
+                    float boundMin = c0Min;
+                    if (c1 != c0) {
+                        float c1Min = NativeMemory.At<float>(rowHiZ, (long)(c1 * 2));
+                        if (c1Min < boundMin) { boundMin = c1Min; }
+                    }
+                    Vector128 vPx1 = Vector128.AddFloat(vPx, vFour);
+                    Vector128 vPx2 = Vector128.AddFloat(vPx1, vFour);
+                    Vector128 vPx3 = Vector128.AddFloat(vPx2, vFour);
+                    long off = (long)(row + x);
+                    nint dAddr0 = depthPtr + (nint)(off * 4L);
+                    nint cAddr0 = colorPtr + (nint)(off * 4L);
+                    if (triMax < boundMin) {
+                        Vector128.Store(dAddr0, vz);
+                        Vector128.Store(dAddr0 + (nint)16, vz1);
+                        Vector128.Store(dAddr0 + (nint)32, vz2);
+                        Vector128.Store(dAddr0 + (nint)48, vz3);
+                        ShadeGouraud4(cAddr0, vPx, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        ShadeGouraud4(cAddr0 + (nint)16, vPx1, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        ShadeGouraud4(cAddr0 + (nint)32, vPx2, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        ShadeGouraud4(cAddr0 + (nint)48, vPx3, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        written = written + 16L;
+                        CommitHiZ16AllPass(rowHiZ, c0, c1, triMin, triMax, prevAllPass16, prevMin, prevMax);
+                        prevAllPass16 = true;
+                        prevMin = triMin;
+                        prevMax = triMax;
+                        vz = vzNext;
+                        vPx = Vector128.AddFloat(vPx, vSixteen);
+                        x = x + 16;
+                        continue;
+                    }
+                    Vector128 vd0 = Vector128.Load(dAddr0);
+                    Vector128 vd1 = Vector128.Load(dAddr0 + (nint)16);
+                    Vector128 vd2 = Vector128.Load(dAddr0 + (nint)32);
+                    Vector128 vd3 = Vector128.Load(dAddr0 + (nint)48);
+                    int m0 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd0)) & 0x8888;
+                    int m1 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz1, vd1)) & 0x8888;
+                    int m2 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz2, vd2)) & 0x8888;
+                    int m3 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz3, vd3)) & 0x8888;
+                    if (m0 == 0x8888 && m1 == 0x8888 && m2 == 0x8888 && m3 == 0x8888) {
+                        Vector128.Store(dAddr0, vz);
+                        Vector128.Store(dAddr0 + (nint)16, vz1);
+                        Vector128.Store(dAddr0 + (nint)32, vz2);
+                        Vector128.Store(dAddr0 + (nint)48, vz3);
+                        ShadeGouraud4(cAddr0, vPx, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        ShadeGouraud4(cAddr0 + (nint)16, vPx1, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        ShadeGouraud4(cAddr0 + (nint)32, vPx2, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        ShadeGouraud4(cAddr0 + (nint)48, vPx3, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                        written = written + 16L;
+                        CommitHiZ16AllPass(rowHiZ, c0, c1, triMin, triMax, prevAllPass16, prevMin, prevMax);
+                        prevAllPass16 = true;
+                        prevMin = triMin;
+                        prevMax = triMax;
+                    } else {
+                        prevAllPass16 = false;
+                        if (m0 == 0x8888) {
+                            Vector128.Store(dAddr0, vz);
+                            ShadeGouraud4(cAddr0, vPx, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                            written = written + 4L;
+                        } else if (m0 != 0) {
+                            written = written + WriteMaskedGouraud4(colorPtr, depthPtr, off, m0, x, zBase, dzdx, constW, constRw, iwBase, diwdx, rBase, drdx, gBase, dgdx, bBase, dbdx);
+                        }
+                        if (m1 == 0x8888) {
+                            Vector128.Store(dAddr0 + (nint)16, vz1);
+                            ShadeGouraud4(cAddr0 + (nint)16, vPx1, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                            written = written + 4L;
+                        } else if (m1 != 0) {
+                            written = written + WriteMaskedGouraud4(colorPtr, depthPtr, off + 4L, m1, x + 4, zBase, dzdx, constW, constRw, iwBase, diwdx, rBase, drdx, gBase, dgdx, bBase, dbdx);
+                        }
+                        if (m2 == 0x8888) {
+                            Vector128.Store(dAddr0 + (nint)32, vz2);
+                            ShadeGouraud4(cAddr0 + (nint)32, vPx2, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                            written = written + 4L;
+                        } else if (m2 != 0) {
+                            written = written + WriteMaskedGouraud4(colorPtr, depthPtr, off + 8L, m2, x + 8, zBase, dzdx, constW, constRw, iwBase, diwdx, rBase, drdx, gBase, dgdx, bBase, dbdx);
+                        }
+                        if (m3 == 0x8888) {
+                            Vector128.Store(dAddr0 + (nint)48, vz3);
+                            ShadeGouraud4(cAddr0 + (nint)48, vPx3, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                            written = written + 4L;
+                        } else if (m3 != 0) {
+                            written = written + WriteMaskedGouraud4(colorPtr, depthPtr, off + 12L, m3, x + 12, zBase, dzdx, constW, constRw, iwBase, diwdx, rBase, drdx, gBase, dgdx, bBase, dbdx);
+                        }
+                        if ((m0 | m1 | m2 | m3) != 0) {
+                            LowerHiZMin(rowHiZ, c0, triMin);
+                            if (c1 != c0) { LowerHiZMin(rowHiZ, c1, triMin); }
+                        }
+                    }
+                    vz = vzNext;
+                    vPx = Vector128.AddFloat(vPx, vSixteen);
+                    x = x + 16;
+                }
+            }
+            int lim4 = inXe - 3;
+            while (x < lim4) {
+                long off = (long)(row + x);
+                nint dAddr = depthPtr + (nint)(off * 4L);
+                Vector128 vd = Vector128.Load(dAddr);
+                int zMask = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd)) & 0x8888;
+                if (zMask == 0) {
+                    vz = Vector128.AddFloat(vz, vDz4);
+                    vPx = Vector128.AddFloat(vPx, vFour);
+                    x = x + 4;
+                    continue;
+                }
+                if (zMask == 0x8888) {
+                    Vector128.Store(dAddr, vz);
+                    ShadeGouraud4(colorPtr + (nint)(off * 4L), vPx, constW, vConstRw, iwSafe, vIwBase, vDiwDx, vRBase, vDrDx, vGBase, vDgDx, vBBase, vDbDx);
+                    written = written + 4L;
+                } else {
+                    written = written + WriteMaskedGouraud4(colorPtr, depthPtr, off, zMask, x, zBase, dzdx, constW, constRw, iwBase, diwdx, rBase, drdx, gBase, dgdx, bBase, dbdx);
+                }
+                if (rowHiZ != 0) {
+                    float fZ = NativeMemory.AsF32((int)vz.Low);
+                    float lZ = NativeMemory.AsF32((int)(vz.High >> 32));
+                    float bMin = dzdx >= 0.0f ? fZ : lZ;
+                    int hc0 = x >> HiZShift;
+                    int hc1 = (x + 3) >> HiZShift;
+                    LowerHiZMin(rowHiZ, hc0, bMin);
+                    if (hc1 != hc0) { LowerHiZMin(rowHiZ, hc1, bMin); }
+                }
+                vz = Vector128.AddFloat(vz, vDz4);
+                vPx = Vector128.AddFloat(vPx, vFour);
+                x = x + 4;
+            }
+        }
+        for (; x < inXe; x = x + 1) {
+            float pxc = (float)x + 0.5f;
+            float z = zBase + dzdx * pxc;
+            long off = (long)(row + x);
+            if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
+                float rw = constW ? constRw : ((iwBase + diwdx * pxc) > 1e-30f ? 1.0f / (iwBase + diwdx * pxc) : 0.0f);
+                NativeMemory.At<uint>(colorPtr, off) = PackOpaque(
+                    (rBase + drdx * pxc) * rw,
+                    (gBase + dgdx * pxc) * rw,
+                    (bBase + dbdx * pxc) * rw);
+                NativeMemory.At<float>(depthPtr, off) = z;
+                if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); }
+                written = written + 1L;
+            }
+        }
+        return written;
+    }
+
+    // 边 (ux,uy)→(vx,vy) 的规范方向：端点按 (x, y) 字典序取小者为起点，反向时符号为 -1。
+    internal static void EdgeCanon(float ux, float uy, float vx, float vy,
+                                   out float sign, out float px, out float py, out float qx, out float qy) {
+        if (ux < vx || (ux == vx && uy <= vy)) {
+            sign = 1.0f; px = ux; py = uy; qx = vx; qy = vy;
+        } else {
+            sign = -1.0f; px = vx; py = vy; qx = ux; qy = uy;
+        }
+    }
+
+    // 颜色分量是否相同（按 8 位量化后不可区分即视为相同）。
+    internal static bool SameColor(float x, float y) {
+        float d = x - y;
+        return d < 0.0005f && d > -0.0005f;
+    }
+
+    // 收紧行区间 [xs, xe) 到边函数 w(x) = w + (x - x0) * dx >= 0 的部分（保守，留 1 像素余量）。
+    // 整行不覆盖返回 false。
+    static bool RowSpan(float w, float dx, int x0, ref int xs, ref int xe) {
+        if (dx > 0.0f) {
+            // w + t*dx >= 0  ⇔  t >= -w/dx
+            if (w < 0.0f) {
+                float t = -w / dx;
+                if (t > 1.0e9f) { return false; }
+                int lo = x0 + (int)t - 1;
+                if (lo > xs) { xs = lo; }
+            }
+        } else if (dx < 0.0f) {
+            // t <= w/(-dx)
+            if (w < 0.0f) { return false; }
+            float t = w / -dx;
+            if (t < 1.0e9f) {
+                int hi = x0 + (int)t + 2;
+                if (hi < xe) { xe = hi; }
+            }
+        } else if (w < 0.0f) {
+            return false;
+        }
+        return xs < xe;
+    }
+
+    [AlwaysInline]
+    internal static uint PackOpaque(float r, float g, float b) {
+        uint ri = (uint)(Clamp01(r) * 255.0f + 0.5f);
+        uint gi = (uint)(Clamp01(g) * 255.0f + 0.5f);
+        uint bi = (uint)(Clamp01(b) * 255.0f + 0.5f);
+        return 0xFF000000U | (ri << 16) | (gi << 8) | bi;
+    }
+
+    [AlwaysInline]
+    static long ShadePosAlphaAll4(nint cAddr, nint dAddr, nint rowHiZ, int x, float dzdx, Vector128 vz, Vector128 vPx,
+                                  Vector128 vC0, Vector128 vK0, Vector128 vC1, Vector128 vK1, Vector128 vC2, Vector128 vK2,
+                                  Vector128 vAwA, Vector128 vBwA, Vector128 vCwA,
+                                  Vector128 vArA, Vector128 vBrA, Vector128 vCrA,
+                                  Vector128 vAgA, Vector128 vBgA, Vector128 vCgA,
+                                  Vector128 vAbA, Vector128 vBbA, Vector128 vCbA) {
+        Vector128 vW0 = Vector128.SubtractFloat(vC0, Vector128.Multiply(vK0, vPx));
+        Vector128 vW1 = Vector128.SubtractFloat(vC1, Vector128.Multiply(vK1, vPx));
+        Vector128 vW2 = Vector128.SubtractFloat(vC2, Vector128.Multiply(vK2, vPx));
+        Vector128 vIw = Vector128.AddFloat(Vector128.AddFloat(Vector128.Multiply(vW0, vAwA), Vector128.Multiply(vW1, vBwA)), Vector128.Multiply(vW2, vCwA));
+        long iwLo = vIw.Low; long iwHi = vIw.High;
+        float iw0 = NativeMemory.AsF32((int)iwLo); float iw1 = NativeMemory.AsF32((int)(iwLo >> 32));
+        float iw2 = NativeMemory.AsF32((int)iwHi); float iw3 = NativeMemory.AsF32((int)(iwHi >> 32));
+        if (iw0 <= 1e-30f || iw1 <= 1e-30f || iw2 <= 1e-30f || iw3 <= 1e-30f) { return 0L; }
+        Vector128 vRw = Vector128.Create(1.0f / iw0, 1.0f / iw1, 1.0f / iw2, 1.0f / iw3);
+        Vector128 vR = Vector128.Multiply(Vector128.AddFloat(Vector128.AddFloat(Vector128.Multiply(vW0, vArA), Vector128.Multiply(vW1, vBrA)), Vector128.Multiply(vW2, vCrA)), vRw);
+        Vector128 vG = Vector128.Multiply(Vector128.AddFloat(Vector128.AddFloat(Vector128.Multiply(vW0, vAgA), Vector128.Multiply(vW1, vBgA)), Vector128.Multiply(vW2, vCgA)), vRw);
+        Vector128 vB = Vector128.Multiply(Vector128.AddFloat(Vector128.AddFloat(Vector128.Multiply(vW0, vAbA), Vector128.Multiply(vW1, vBbA)), Vector128.Multiply(vW2, vCbA)), vRw);
+        long rLo = vR.Low; long rHi = vR.High; long gLo = vG.Low; long gHi = vG.High; long bLo = vB.Low; long bHi = vB.High;
+        uint p0 = PackOpaque(NativeMemory.AsF32((int)rLo), NativeMemory.AsF32((int)gLo), NativeMemory.AsF32((int)bLo));
+        uint p1 = PackOpaque(NativeMemory.AsF32((int)(rLo >> 32)), NativeMemory.AsF32((int)(gLo >> 32)), NativeMemory.AsF32((int)(bLo >> 32)));
+        uint p2 = PackOpaque(NativeMemory.AsF32((int)rHi), NativeMemory.AsF32((int)gHi), NativeMemory.AsF32((int)bHi));
+        uint p3 = PackOpaque(NativeMemory.AsF32((int)(rHi >> 32)), NativeMemory.AsF32((int)(gHi >> 32)), NativeMemory.AsF32((int)(bHi >> 32)));
+        Vector128.Store(dAddr, vz);
+        NativeMemory.Write<ulong>(cAddr, (ulong)p0 | ((ulong)p1 << 32));
+        NativeMemory.Write<ulong>(cAddr + (nint)8, (ulong)p2 | ((ulong)p3 << 32));
+        if (rowHiZ != 0) {
+            float fZ = NativeMemory.AsF32((int)vz.Low);
+            float lZ = NativeMemory.AsF32((int)(vz.High >> 32));
+            float bMin = dzdx >= 0.0f ? fZ : lZ;
+            int hc0 = x >> HiZShift; int hc1 = (x + 3) >> HiZShift;
+            LowerHiZMin(rowHiZ, hc0, bMin);
+            if (hc1 != hc0) { LowerHiZMin(rowHiZ, hc1, bMin); }
+        }
+        return 4L;
+    }
+
+    static long ExecTriBlendInterior(nint colorPtr, nint depthPtr, nint rowHiZ, int row, int inXs, int inXe, bool depthWrite,
+                                     float zBase, float dzdx, float invArea,
+                                     float c0, float k0, float c1, float k1, float c2, float k2,
+                                     float az, float bz, float cz, float aw, float bw, float cw,
+                                     float ar, float br, float cr, float ag, float bg, float cg,
+                                     float ab, float bb, float cb, float aa, float ba, float ca) {
+        long written = 0L;
+        int x = inXs;
+        float zStart = zBase + dzdx * ((float)inXs + 0.5f) - 1e-5f;
+        Vector128 vz = Vector128.Create(zStart, zStart + dzdx, zStart + dzdx * 2.0f, zStart + dzdx * 3.0f);
+        Vector128 vDz4 = Vector128.Create(dzdx * 4.0f);
+        Vector128 vDz16 = Vector128.Create(dzdx * 16.0f);
+        int lim4 = inXe - 3;
+        while (x < lim4) {
+            if (rowHiZ != 0 && x <= inXe - 16) {
+                float firstZ = NativeMemory.AsF32((int)vz.Low);
+                float lastZ = firstZ + dzdx * 15.0f;
+                float triMin = dzdx >= 0.0f ? firstZ : lastZ;
+                int hc0 = x >> HiZShift; int hc1 = (x + 15) >> HiZShift;
+                float boundMax = NativeMemory.At<float>(rowHiZ, (long)(hc0 * 2 + 1));
+                if (hc1 != hc0) {
+                    float m1 = NativeMemory.At<float>(rowHiZ, (long)(hc1 * 2 + 1));
+                    if (m1 > boundMax) { boundMax = m1; }
+                }
+                if (triMin >= boundMax) {
+                    vz = Vector128.AddFloat(vz, vDz16);
+                    x = x + 16;
+                    continue;
+                }
+            }
+            long off4 = (long)(row + x);
+            Vector128 vd = Vector128.Load(depthPtr + (nint)(off4 * 4L));
+            int zMask = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd)) & 0x8888;
+            if (zMask != 0) {
+                for (int lane = 0; lane < 4; lane = lane + 1) {
+                    if ((zMask & (8 << (lane * 4))) == 0) { continue; }
+                    int px = x + lane;
+                    float pxc = (float)px + 0.5f;
+                    float l0 = (c0 - k0 * pxc) * invArea; float l1 = (c1 - k1 * pxc) * invArea; float l2 = (c2 - k2 * pxc) * invArea;
+                    float z = l0 * az + l1 * bz + l2 * cz;
+                    long off = off4 + (long)lane;
+                    if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
+                        float iw = l0 * aw + l1 * bw + l2 * cw;
+                        float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                        float fa = (l0 * aa + l1 * ba + l2 * ca) * rw;
+                        if (fa > 0.0f) {
+                            NativeMemory.At<uint>(colorPtr, off) = BlendOver(NativeMemory.At<uint>(colorPtr, off), (l0 * ar + l1 * br + l2 * cr) * rw, (l0 * ag + l1 * bg + l2 * cg) * rw, (l0 * ab + l1 * bb + l2 * cb) * rw, fa);
+                            if (depthWrite) { NativeMemory.At<float>(depthPtr, off) = z; if (rowHiZ != 0) { LowerHiZMin(rowHiZ, px >> HiZShift, z); } }
+                            written = written + 1L;
+                        }
+                    }
+                }
+            }
+            vz = Vector128.AddFloat(vz, vDz4);
+            x = x + 4;
+        }
+        for (; x < inXe; x = x + 1) {
+            float pxc = (float)x + 0.5f;
+            float l0 = (c0 - k0 * pxc) * invArea; float l1 = (c1 - k1 * pxc) * invArea; float l2 = (c2 - k2 * pxc) * invArea;
+            float z = l0 * az + l1 * bz + l2 * cz;
+            long off = (long)(row + x);
+            if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
+                float iw = l0 * aw + l1 * bw + l2 * cw;
+                float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                float fa = (l0 * aa + l1 * ba + l2 * ca) * rw;
+                if (fa > 0.0f) {
+                    NativeMemory.At<uint>(colorPtr, off) = BlendOver(NativeMemory.At<uint>(colorPtr, off), (l0 * ar + l1 * br + l2 * cr) * rw, (l0 * ag + l1 * bg + l2 * cg) * rw, (l0 * ab + l1 * bb + l2 * cb) * rw, fa);
+                    if (depthWrite) { NativeMemory.At<float>(depthPtr, off) = z; if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); } }
+                    written = written + 1L;
+                }
+            }
+        }
+        return written;
+    }
+
+    [AlwaysInline]
+    static uint BlendOver(uint dst, float r, float g, float b, float a) {
+        float al = Clamp01(a);
+        float ia = 1.0f - al;
+        float dr = (float)((dst >> 16) & 255U) / 255.0f;
+        float dg = (float)((dst >> 8) & 255U) / 255.0f;
+        float db = (float)(dst & 255U) / 255.0f;
+        uint daByte = (dst >> 24) & 255U;
+        uint ai = daByte == 255U ? 255U : (uint)(Clamp01(al + ((float)daByte / 255.0f) * ia) * 255.0f + 0.5f);
+        uint ri = (uint)(Clamp01(r * al + dr * ia) * 255.0f + 0.5f);
+        uint gi = (uint)(Clamp01(g * al + dg * ia) * 255.0f + 0.5f);
+        uint bi = (uint)(Clamp01(b * al + db * ia) * 255.0f + 0.5f);
+        return (ai << 24) | (ri << 16) | (gi << 8) | bi;
+    }
+
+}

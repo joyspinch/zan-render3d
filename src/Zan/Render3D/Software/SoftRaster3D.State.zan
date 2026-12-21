@@ -1,0 +1,586 @@
+using System;
+using System.Runtime.Intrinsics;
+using System.Threading;
+
+namespace Zan.Render3D.Software;
+
+public sealed partial class SoftRaster3D {
+    // ---- 矩阵 ----
+
+    public void SetMvp(float[] rowMajor16) { CopyMat(this.mvp, rowMajor16); this.MvpRev = this.MvpRev + 1; }
+    public void SetModel(float[] rowMajor16) { CopyMat(this.model, rowMajor16); this.ModelRev = this.ModelRev + 1; }
+    public void SetModelIdentity() { SetIdentity(this.model); this.ModelRev = this.ModelRev + 1; }
+
+    public void SetMvpColumnMajor(nint colMajor16) { LoadColumnMajor(this.mvp, colMajor16); this.MvpRev = this.MvpRev + 1; }
+
+    public void SetModelColumnMajor(nint colMajor16) {
+        if (colMajor16 == 0) { SetIdentity(this.model); this.ModelRev = this.ModelRev + 1; return; }
+        LoadColumnMajor(this.model, colMajor16);
+        this.ModelRev = this.ModelRev + 1;
+    }
+
+    static void CopyMat(float[] dst, float[] src) {
+        if (src == null || src.Length < 16) { SetIdentity(dst); return; }
+        for (int i = 0; i < 16; i = i + 1) { dst[i] = src[i]; }
+    }
+
+    static void LoadColumnMajor(float[] dst, nint p) {
+        if (p == 0) { SetIdentity(dst); return; }
+        Span<float> s = new Span<float>(p, 16);
+        for (int col = 0; col < 4; col = col + 1) {
+            for (int row = 0; row < 4; row = row + 1) {
+                dst[row * 4 + col] = s[col * 4 + row];
+            }
+        }
+    }
+
+    static void SetIdentity(float[] m) {
+        for (int i = 0; i < 16; i = i + 1) { m[i] = 0.0f; }
+        m[0] = 1.0f; m[5] = 1.0f; m[10] = 1.0f; m[15] = 1.0f;
+    }
+
+    // ---- 剖切面（世界空间 dot(n, p) + d >= 0 保留） ----
+
+    public void ClearClipPlanes() { this.planeCount = 0; this.EnvRev = this.EnvRev + 1; }
+
+    public void AddClipPlane(float nx, float ny, float nz, float d) {
+        if (this.planeCount >= MaxClipPlanes) { return; }
+        int o = this.planeCount * 4;
+        this.planes[o] = nx; this.planes[o + 1] = ny; this.planes[o + 2] = nz; this.planes[o + 3] = d;
+        this.planeCount = this.planeCount + 1;
+        this.EnvRev = this.EnvRev + 1;
+    }
+
+    public void SetClipPlanes(nint planes4f, int count) {
+        this.planeCount = 0;
+        this.EnvRev = this.EnvRev + 1;
+        if (planes4f == 0 || count <= 0) { return; }
+        if (count > MaxClipPlanes) { count = MaxClipPlanes; }
+        Span<float> p = new Span<float>(planes4f, count * 4);
+        for (int i = 0; i < count; i = i + 1) {
+            this.AddClipPlane(p[i * 4], p[i * 4 + 1], p[i * 4 + 2], p[i * 4 + 3]);
+        }
+    }
+
+    public int ClipPlaneCount { get { return this.planeCount; } }
+
+    // ---- 光照 ----
+
+    public void ClearLights() { this.lightCount = 0; this.EnvRev = this.EnvRev + 1; }
+
+    // 方向光（指向光源的方向，自动归一化）；wrap 为半 Lambert 包裹权重（(n·l)*0.5+0.5 项）。
+    public void AddDirectionalLight(float dx, float dy, float dz, float intensity, float wrap) {
+        if (this.lightCount >= 3) { return; }
+        float len = (float)Math.Sqrt((double)(dx * dx + dy * dy + dz * dz));
+        if (len < 1e-8f) { return; }
+        int o = this.lightCount * 3;
+        this.lightDir[o] = dx / len; this.lightDir[o + 1] = dy / len; this.lightDir[o + 2] = dz / len;
+        this.lightIntensity[this.lightCount] = intensity;
+        this.lightWrap[this.lightCount] = wrap;
+        this.lightCount = this.lightCount + 1;
+        this.EnvRev = this.EnvRev + 1;
+    }
+
+    public int LightCount { get { return this.lightCount; } }
+
+    // 单位法线的光照强度（已钳位到 [ShadeMin, ShadeMax]）。
+    public float ShadeNormal(float nx, float ny, float nz) {
+        float s = this.Ambient;
+        for (int i = 0; i < this.lightCount; i = i + 1) {
+            int o = i * 3;
+            float d = nx * this.lightDir[o] + ny * this.lightDir[o + 1] + nz * this.lightDir[o + 2];
+            if (d > 0.0f) { s = s + d * this.lightIntensity[i]; }
+            s = s + (d * 0.5f + 0.5f) * this.lightWrap[i];
+        }
+        if (s < this.ShadeMin) { s = this.ShadeMin; }
+        if (s > this.ShadeMax) { s = this.ShadeMax; }
+        return s;
+    }
+
+
+    // ---- 线段 ----
+
+    // 线段对（每两个顶点一条）；idx 为 0 时按顶点顺序成对。颜色为 RGBA 浮点（colOff=-1 用白色），乘 TintArgb。
+    public int DrawLines(nint verts, int vcount, int strideFloats, int posOff, int colOff, nint idx, int icount) {
+        if (this.colorPtr == 0 || verts == 0 || vcount <= 0 || strideFloats <= 0) { return 0; }
+        return this.Submit(SoftGeometry3D.KindLines, verts, vcount, strideFloats, posOff, -1, colOff, idx, icount);
+    }
+
+    // 按行区间 [ys, ye) 执行一条线段命令（DDA 逐步、线宽方块），返回写入像素数。
+    static long ExecLine(nint rec, nint colorPtr, nint depthPtr, nint idPtr, int W, int n, int ys, int ye,
+                         nint bandHiZ, int bandYs, int chunksPerRow) {
+        Span<int> hd = new Span<int>(rec, 10);
+        Span<float> f = new Span<float>(rec + (nint)32, 28);
+        int flags = hd[1]; int eid = hd[2]; int scX0 = hd[3]; int scX1 = hd[5]; int lw = hd[7];
+        bool depthTest = (flags & FlagDepthTest) != 0; bool depthWrite = (flags & FlagDepthWrite) != 0;
+        bool blend = (flags & FlagBlend) != 0; bool writeIds = (flags & FlagWriteIds) != 0 && idPtr != 0;
+        float tr = f[14]; float tg = f[15]; float tb = f[16]; float ta = f[17];
+        float hr = f[18]; float hg = f[19]; float hb = f[20];
+        float hAmount = f[21]; float alphaScale = f[22]; float bias = f[23];
+        float e0 = f[0]; float e1 = f[1]; float e2 = f[2];
+        float dx = f[7] - e0; float dy = f[8] - e1; float dz = f[9] - e2;
+        float adx = dx < 0.0f ? -dx : dx; float ady = dy < 0.0f ? -dy : dy;
+        int steps = (int)Math.Ceiling((double)(adx > ady ? adx : ady));
+        if (steps < 1) { steps = 1; } else if (steps > 65536) { steps = 65536; }
+        int s0 = 0; int s1 = steps;
+        if (ady > 1e-6f) {
+            float ta0 = ((float)(ys - lw - 1) - e1) / dy; float ta1 = ((float)(ye + lw + 1) - e1) / dy;
+            float tlo = ta0 < ta1 ? ta0 : ta1; float thi = ta0 > ta1 ? ta0 : ta1;
+            if (thi < 0.0f || tlo > 1.0f) { return 0L; }
+            if (tlo > 0.0f) { s0 = (int)(tlo * (float)steps) - 2; if (s0 < 0) { s0 = 0; } }
+            if (thi < 1.0f) { s1 = (int)(thi * (float)steps) + 2; if (s1 > steps) { s1 = steps; } }
+        }
+        if (adx > 1e-6f) {
+            float tx0 = ((float)(scX0 - lw - 1) - e0) / dx; float tx1 = ((float)(scX1 + lw + 1) - e0) / dx;
+            float xlo = tx0 < tx1 ? tx0 : tx1; float xhi = tx0 > tx1 ? tx0 : tx1;
+            if (xhi < 0.0f || xlo > 1.0f) { return 0L; }
+            if (xlo > 0.0f) { int xs0 = (int)(xlo * (float)steps) - 2; if (xs0 > s0) { s0 = xs0; } }
+            if (xhi < 1.0f) { int xs1 = (int)(xhi * (float)steps) + 2; if (xs1 < s1) { s1 = xs1; } }
+        }
+        if (s0 > s1) { return 0L; }
+        long written = 0L;
+        if (lw == 1 && !writeIds && f[3] == f[10] && f[4] == f[11] && f[5] == f[12] && f[6] == f[13]) {
+            float al = (f[6] + 0.0f) * ta * alphaScale;
+            if (al <= 0.0f) { return 0L; }
+            float r = (f[3] + 0.0f) * tr; float g = (f[4] + 0.0f) * tg; float bl = (f[5] + 0.0f) * tb;
+            if (hAmount > 0.0f) { r = r + (hr - r) * hAmount; g = g + (hg - g) * hAmount; bl = bl + (hb - bl) * hAmount; }
+            bool opaque = (!blend && al >= 0.999f) || al >= 1.0f;
+            uint constPacked = opaque ? PackOpaque(r, g, bl) : 0U;
+            float fys = (float)ys; float fye = (float)ye; float fx0 = (float)scX0; float fx1 = (float)scX1;
+            float invSteps = 1.0f / (float)steps; bool pow2Steps = (steps & (steps - 1)) == 0;
+            for (int s = s0; s <= s1; s = s + 1) {
+                float t = pow2Steps ? ((float)s * invSteps) : ((float)s / (float)steps);
+                float fy = e1 + dy * t; if (fy < fys || fy >= fye) { continue; }
+                float fx = e0 + dx * t; if (fx < fx0 || fx >= fx1) { continue; }
+                float z = e2 + dz * t - bias; if (z > 1.0f) { continue; }
+                int py = (int)fy; int px = (int)fx; long off = (long)(py * W + px);
+                if (depthTest && !(z <= NativeMemory.At<float>(depthPtr, off))) { continue; }
+                NativeMemory.At<uint>(colorPtr, off) = opaque ? constPacked : BlendOver(NativeMemory.At<uint>(colorPtr, off), r, g, bl, al);
+                if (depthWrite) {
+                    NativeMemory.At<float>(depthPtr, off) = z;
+                    if (bandHiZ != 0) { UpdateHiZScalar(bandHiZ + (nint)(((py - bandYs) * chunksPerRow) * 8), px >> HiZShift, z, depthTest); }
+                }
+                written = written + 1L;
+            }
+            return written;
+        }
+        int half = (lw - 1) / 2;
+        Span<uint> color = new Span<uint>(colorPtr, n);
+        Span<float> depth = new Span<float>(depthPtr, n);
+        Span<int> ids = idPtr != 0 ? new Span<int>(idPtr, n) : new Span<int>((nint)0, 0);
+        for (int s = s0; s <= s1; s = s + 1) {
+            float t = (float)s / (float)steps;
+            float fx = e0 + dx * t; float fy = e1 + dy * t; float z = e2 + dz * t - bias;
+            if (z > 1.0f) { continue; }
+            float r = (f[3] + (f[10] - f[3]) * t) * tr; float g = (f[4] + (f[11] - f[4]) * t) * tg;
+            float bl = (f[5] + (f[12] - f[5]) * t) * tb; float al = (f[6] + (f[13] - f[6]) * t) * ta * alphaScale;
+            if (hAmount > 0.0f) { r = r + (hr - r) * hAmount; g = g + (hg - g) * hAmount; bl = bl + (hb - bl) * hAmount; }
+            int bx = (int)Math.Floor((double)fx) - half; int by = (int)Math.Floor((double)fy) - half;
+            for (int oy = 0; oy < lw; oy = oy + 1) {
+                int py = by + oy; if (py < ys || py >= ye) { continue; }
+                nint rowHiZ = bandHiZ != 0 ? (bandHiZ + (nint)(((py - bandYs) * chunksPerRow) * 8)) : (nint)0;
+                for (int ox = 0; ox < lw; ox = ox + 1) {
+                    int px = bx + ox; if (px < scX0 || px >= scX1) { continue; }
+                    int o = py * W + px;
+                    if (depthTest && !(z <= depth[o])) { continue; }
+                    if (writeIds) {
+                        ids[o] = eid; depth[o] = z;
+                        if (rowHiZ != 0) { UpdateHiZScalar(rowHiZ, px >> HiZShift, z, depthTest); }
+                    } else {
+                        if (al <= 0.0f) { continue; }
+                        color[o] = (blend && al < 1.0f || al < 0.999f) ? BlendOver(color[o], r, g, bl, al) : PackOpaque(r, g, bl);
+                        if (depthWrite) {
+                            depth[o] = z;
+                            if (rowHiZ != 0) { UpdateHiZScalar(rowHiZ, px >> HiZShift, z, depthTest); }
+                        }
+                    }
+                    written = written + 1L;
+                }
+            }
+        }
+        return written;
+    }
+
+    // ---- 读回 ----
+    public int ReadPixel(int x, int y) {
+        this.Flush();
+        if (this.colorPtr == 0 || x < 0 || y < 0 || x >= this.width || y >= this.height) { return 0; }
+        return (int)new Span<uint>(this.colorPtr + (nint)((y * this.width + x) * 4), 1)[0];
+    }
+
+    public float ReadDepth(int x, int y) {
+        this.Flush();
+        if (this.depthPtr == 0 || x < 0 || y < 0 || x >= this.width || y >= this.height) { return 3.0e38f; }
+        return new Span<float>(this.depthPtr + (nint)((y * this.width + x) * 4), 1)[0];
+    }
+
+    public int ReadId(int x, int y) {
+        this.Flush();
+        if (this.idPtr == 0 || x < 0 || y < 0 || x >= this.width || y >= this.height) { return 0; }
+        return new Span<int>(this.idPtr + (nint)((y * this.width + x) * 4), 1)[0];
+    }
+
+    // 半径窗口内离 (px,py) 最近的非零实体 ID；没有命中返回 0。
+    public int PickNearest(int px, int py, int radius) {
+        this.Flush();
+        if (this.idPtr == 0) { return 0; }
+        if (radius < 0) { radius = 0; }
+        int best = 0; int bestD2 = 2147483647;
+        Span<int> ids = new Span<int>(this.idPtr, this.width * this.height);
+        for (int y = py - radius; y <= py + radius; y = y + 1) {
+            if (y < 0 || y >= this.height) { continue; }
+            for (int x = px - radius; x <= px + radius; x = x + 1) {
+                if (x < 0 || x >= this.width) { continue; }
+                int id = ids[y * this.width + x];
+                if (id == 0) { continue; }
+                int d2 = (x - px) * (x - px) + (y - py) * (y - py);
+                if (d2 < bestD2) { bestD2 = d2; best = id; }
+            }
+        }
+        return best;
+    }
+
+    // 与 GuiRuntime.BlitPixels 兼容的原生位图头（{pixels, w, h, stride, serial}）；每次调用递增 serial 使 GPU 纹理缓存失效。
+    public nint NativeBitmapPtr() {
+        this.Flush();
+        if (this.colorPtr == 0) { return 0; }
+        int ps = sizeof(nint);
+        int sz = ps == 8 ? 32 : 24;
+        if (this.bitmapPtr == 0) {
+            this.bitmapPtr = NativeMemory.Alloc((nint)sz);
+            if (this.bitmapPtr == 0) { return 0; }
+            NativeMemory.Fill(this.bitmapPtr, 0, (nint)sz);
+        }
+        this.serial = this.serial + 1UL;
+        new Span<nint>(this.bitmapPtr, 1)[0] = this.colorPtr;
+        new Span<int>(this.bitmapPtr + (nint)ps, 1)[0] = this.width;
+        new Span<int>(this.bitmapPtr + (nint)(ps + 4), 1)[0] = this.height;
+        new Span<int>(this.bitmapPtr + (nint)(ps + 8), 1)[0] = this.width;
+        new Span<ulong>(this.bitmapPtr + (nint)(ps == 8 ? 24 : 16), 1)[0] = this.serial;
+        return this.bitmapPtr;
+    }
+
+    bool EnsureUpscaleScratch(int sw, int numUpBands, int dw) {
+        long needBytes = (long)numUpBands * (long)sw * 16L;
+        if (needBytes > this.upScratchBytes) {
+            if (this.upScratch != 0) { NativeMemory.Free(this.upScratch); }
+            this.upScratch = NativeMemory.Alloc((nint)needBytes);
+            this.upScratchBytes = this.upScratch != 0 ? needBytes : 0L;
+            if (this.upScratch == 0) { return false; }
+        }
+        if (dw != sw * 2) {
+            if (this.upMapPtr == 0 || this.upMapCap < dw) {
+                if (this.upMapPtr != 0) { NativeMemory.Free(this.upMapPtr); }
+                this.upMapPtr = NativeMemory.Alloc((nint)((long)dw * 4L));
+                this.upMapCap = this.upMapPtr != 0 ? dw : 0;
+                this.upMapSw = 0;
+                this.upMapDw = 0;
+                if (this.upMapPtr == 0) { return false; }
+            }
+            if (this.upMapSw != sw || this.upMapDw != dw) {
+                long stepX = ((long)sw << 16) / (long)dw;
+                long maxX = (long)(sw - 1) << 16;
+                long fx = (stepX >> 1) - 32768L;
+                nint mp = this.upMapPtr;
+                for (int x = 0; x < dw; x = x + 1) {
+                    long fxc = fx;
+                    if (fxc < 0L) { fxc = 0L; }
+                    else if (fxc > maxX) { fxc = maxX; }
+                    int sx0 = (int)(fxc >> 16);
+                    int delta = sx0 + 1 < sw ? 1 : 0;
+                    uint wx = (uint)((fxc >> 8) & 255L);
+                    NativeMemory.At<uint>(mp, (long)x) = (uint)sx0 | ((uint)delta << 15) | (wx << 16);
+                    fx = fx + stepX;
+                }
+                this.upMapSw = sw;
+                this.upMapDw = dw;
+            }
+        }
+        return true;
+    }
+
+    // 上屏用位图：目标尺寸与渲染尺寸相同直接给 NativeBitmapPtr()；内部比例 < 1（渲染尺寸小于 dw x dh）时
+    // 在本对象的输出缓冲里做双线性放大（多核按行并行，零闭包堆分配），返回其位图头，调用方照常 1:1 BlitPixels。
+    public nint PresentScaled(int dw, int dh) {
+        if (dw == this.width && dh == this.height) { return this.NativeBitmapPtr(); }
+        this.Flush();
+        if (this.colorPtr == 0 || dw <= 0 || dh <= 0 || dw > 16384 || dh > 16384) { return 0; }
+        long need = (long)dw * (long)dh;
+        if (need > (long)this.outCapacity) {
+            if (this.outPtr != 0) { NativeMemory.Free(this.outPtr); }
+            this.outPtr = NativeMemory.Alloc((nint)(need * 4L));
+            this.outCapacity = this.outPtr != 0 ? (int)need : 0;
+            if (this.outPtr == 0) { return 0; }
+        }
+        nint src = this.colorPtr;
+        nint dst = this.outPtr;
+        int sw = this.width;
+        int sh = this.height;
+        bool usePar = this.UseParallel(dh);
+        int numUpBands = usePar ? ((dh + UpBandH - 1) >> UpBandShift) : 1;
+        int upWorkers = usePar ? CalcStealWorkers(numUpBands) : 1;
+        if (this.EnsureUpscaleScratch(sw, upWorkers, dw)) {
+            if (usePar) {
+                this.parUpSw = sw;
+                this.parUpSh = sh;
+                this.parUpDw = dw;
+                this.parUpDh = dh;
+                this.parCursor = 0;
+                this.parTotalUnits = numUpBands;
+                this.parWorkerSlots = upWorkers;
+                this.DispatchPar(0, upWorkers << 6, ParOpUpscale);
+            } else {
+                UpscaleRowsSeparable(src, sw, sh, dst, dw, dh, 0, dh, this.upScratch, this.upMapPtr);
+            }
+        } else {
+            UpscaleRows(src, sw, sh, dst, dw, dh, 0, dh);
+        }
+        int ps = sizeof(nint);
+        int sz = ps == 8 ? 32 : 24;
+        if (this.outBitmapPtr == 0) {
+            this.outBitmapPtr = NativeMemory.Alloc((nint)sz);
+            if (this.outBitmapPtr == 0) { return 0; }
+            NativeMemory.Fill(this.outBitmapPtr, 0, (nint)sz);
+        }
+        this.outSerial = this.outSerial + 1UL;
+        new Span<nint>(this.outBitmapPtr, 1)[0] = dst;
+        new Span<int>(this.outBitmapPtr + (nint)ps, 1)[0] = dw;
+        new Span<int>(this.outBitmapPtr + (nint)(ps + 4), 1)[0] = dh;
+        new Span<int>(this.outBitmapPtr + (nint)(ps + 8), 1)[0] = dw;
+        new Span<ulong>(this.outBitmapPtr + (nint)(ps == 8 ? 24 : 16), 1)[0] = this.outSerial;
+        return this.outBitmapPtr;
+    }
+
+    // 与 Lerp2 逐位严格等价的可分离无中间舍入双线性放大（纵向先判整行纯色直通或按 sw 求和，横向支持纯色游程直通、2x 无分支双像素写与缓存采样表）。
+    static void UpscaleRowsSeparable(nint src, int sw, int sh, nint dst, int dw, int dh,
+                                     int ys, int ye, nint scratch, nint xMap) {
+        nint vRb = scratch;
+        nint vAg = scratch + (nint)((long)sw * 8L);
+        long stepY = ((long)sh << 16) / (long)dh;
+        long maxY = (long)(sh - 1) << 16;
+        int cachedSy0 = -1;
+        int cachedSy1 = -1;
+        uint cachedWy = 0xFFFFFFFFU;
+        bool rowUniform = false;
+        uint uniformPx = 0U;
+        int dw8 = dw & ~7;
+        bool exact2x = (dw == sw * 2);
+        for (int y = ys; y < ye; y = y + 1) {
+            long fy = (((long)y * 2L + 1L) * stepY >> 1) - 32768L;
+            if (fy < 0L) { fy = 0L; }
+            if (fy > maxY) { fy = maxY; }
+            int sy0 = (int)(fy >> 16);
+            int sy1 = sy0 + 1 < sh ? sy0 + 1 : sy0;
+            uint wy = (uint)((fy >> 8) & 255L);
+            if (sy0 != cachedSy0 || sy1 != cachedSy1 || wy != cachedWy) {
+                nint r0 = src + (nint)((long)sy0 * (long)sw * 4L);
+                uint p00 = NativeMemory.At<uint>(r0, 0L);
+                bool unif = true;
+                if (wy == 0U || sy0 == sy1) {
+                    for (int s = 1; s < sw; s = s + 1) {
+                        if (NativeMemory.At<uint>(r0, (long)s) != p00) { unif = false; break; }
+                    }
+                    if (!unif) {
+                        for (int s = 0; s < sw; s = s + 1) {
+                            uint a = NativeMemory.At<uint>(r0, (long)s);
+                            NativeMemory.At<ulong>(vRb, (long)s) = Spread(a) << 8;
+                            NativeMemory.At<ulong>(vAg, (long)s) = Spread(a >> 8) << 8;
+                        }
+                    }
+                } else {
+                    nint r1 = src + (nint)((long)sy1 * (long)sw * 4L);
+                    for (int s = 0; s < sw; s = s + 1) {
+                        if (NativeMemory.At<uint>(r0, (long)s) != p00 || NativeMemory.At<uint>(r1, (long)s) != p00) {
+                            unif = false;
+                            break;
+                        }
+                    }
+                    if (!unif) {
+                        uint iy = 256U - wy;
+                        for (int s = 0; s < sw; s = s + 1) {
+                            uint a = NativeMemory.At<uint>(r0, (long)s);
+                            uint c = NativeMemory.At<uint>(r1, (long)s);
+                            if (a == c) {
+                                NativeMemory.At<ulong>(vRb, (long)s) = Spread(a) << 8;
+                                NativeMemory.At<ulong>(vAg, (long)s) = Spread(a >> 8) << 8;
+                            } else {
+                                NativeMemory.At<ulong>(vRb, (long)s) = Spread(a) * iy + Spread(c) * wy;
+                                NativeMemory.At<ulong>(vAg, (long)s) = Spread(a >> 8) * iy + Spread(c >> 8) * wy;
+                            }
+                        }
+                    }
+                }
+                rowUniform = unif;
+                uniformPx = p00;
+                cachedSy0 = sy0;
+                cachedSy1 = sy1;
+                cachedWy = wy;
+            }
+            nint dRow = dst + (nint)((long)y * (long)dw * 4L);
+            if (rowUniform) {
+                Vector256 vu = Vector256.Create((int)uniformPx);
+                for (int x = 0; x < dw8; x = x + 8) {
+                    Vector256.Store(dRow + (nint)(x * 4), vu);
+                }
+                for (int x = dw8; x < dw; x = x + 1) {
+                    NativeMemory.At<uint>(dRow, (long)x) = uniformPx;
+                }
+                continue;
+            }
+            if (exact2x) {
+                ulong rb0 = NativeMemory.At<ulong>(vRb, 0L);
+                ulong ag0 = NativeMemory.At<ulong>(vAg, 0L);
+                uint firstOut = PackLerp64(rb0 << 8, ag0 << 8);
+                NativeMemory.At<uint>(dRow, 0L) = firstOut;
+                ulong lastRb = rb0;
+                ulong lastAg = ag0;
+                ulong lastPair = (ulong)firstOut | ((ulong)firstOut << 32);
+                for (int i = 0; i < sw - 1; i = i + 1) {
+                    ulong rb1 = NativeMemory.At<ulong>(vRb, (long)(i + 1));
+                    ulong ag1 = NativeMemory.At<ulong>(vAg, (long)(i + 1));
+                    if (rb0 == rb1 && ag0 == ag1) {
+                        if (rb0 != lastRb || ag0 != lastAg) {
+                            uint so = PackLerp64(rb0 << 8, ag0 << 8);
+                            lastRb = rb0;
+                            lastAg = ag0;
+                            lastPair = (ulong)so | ((ulong)so << 32);
+                        }
+                        NativeMemory.Write<ulong>(dRow + (nint)((2 * i + 1) * 4), lastPair);
+                    } else {
+                        uint p0 = PackLerp64((rb0 * 3UL + rb1) << 6, (ag0 * 3UL + ag1) << 6);
+                        uint p1 = PackLerp64((rb0 + rb1 * 3UL) << 6, (ag0 + ag1 * 3UL) << 6);
+                        NativeMemory.Write<ulong>(dRow + (nint)((2 * i + 1) * 4), (ulong)p0 | ((ulong)p1 << 32));
+                        rb0 = rb1;
+                        ag0 = ag1;
+                    }
+                }
+                NativeMemory.At<uint>(dRow, (long)(dw - 1)) = (rb0 == lastRb && ag0 == lastAg)
+                    ? (uint)lastPair
+                    : PackLerp64(rb0 << 8, ag0 << 8);
+            } else {
+                ulong lastRb = NativeMemory.At<ulong>(vRb, 0L);
+                ulong lastAg = NativeMemory.At<ulong>(vAg, 0L);
+                uint lastOut = PackLerp64(lastRb << 8, lastAg << 8);
+                int x = 0;
+                int lim2 = dw - 1;
+                while (x < lim2) {
+                    uint e0 = NativeMemory.At<uint>(xMap, (long)x);
+                    int s00 = (int)(e0 & 0x7FFFU);
+                    int s01 = s00 + (int)((e0 >> 15) & 1U);
+                    ulong rb00 = NativeMemory.At<ulong>(vRb, (long)s00);
+                    ulong rb01 = NativeMemory.At<ulong>(vRb, (long)s01);
+                    ulong ag00 = NativeMemory.At<ulong>(vAg, (long)s00);
+                    ulong ag01 = NativeMemory.At<ulong>(vAg, (long)s01);
+                    uint p0;
+                    if (rb00 == rb01 && ag00 == ag01) {
+                        if (rb00 != lastRb || ag00 != lastAg) {
+                            lastRb = rb00;
+                            lastAg = ag00;
+                            lastOut = PackLerp64(rb00 << 8, ag00 << 8);
+                        }
+                        p0 = lastOut;
+                    } else {
+                        uint wx0 = e0 >> 16;
+                        uint ix0 = 256U - wx0;
+                        p0 = PackLerp64(rb00 * ix0 + rb01 * wx0, ag00 * ix0 + ag01 * wx0);
+                    }
+
+                    uint e1 = NativeMemory.At<uint>(xMap, (long)(x + 1));
+                    int s10 = (int)(e1 & 0x7FFFU);
+                    int s11 = s10 + (int)((e1 >> 15) & 1U);
+                    ulong rb10 = NativeMemory.At<ulong>(vRb, (long)s10);
+                    ulong rb11 = NativeMemory.At<ulong>(vRb, (long)s11);
+                    ulong ag10 = NativeMemory.At<ulong>(vAg, (long)s10);
+                    ulong ag11 = NativeMemory.At<ulong>(vAg, (long)s11);
+                    uint p1;
+                    if (rb10 == rb11 && ag10 == ag11) {
+                        if (rb10 != lastRb || ag10 != lastAg) {
+                            lastRb = rb10;
+                            lastAg = ag10;
+                            lastOut = PackLerp64(rb10 << 8, ag10 << 8);
+                        }
+                        p1 = lastOut;
+                    } else {
+                        uint wx1 = e1 >> 16;
+                        uint ix1 = 256U - wx1;
+                        p1 = PackLerp64(rb10 * ix1 + rb11 * wx1, ag10 * ix1 + ag11 * wx1);
+                    }
+
+                    NativeMemory.Write<ulong>(dRow + (nint)(x * 4), (ulong)p0 | ((ulong)p1 << 32));
+                    x = x + 2;
+                }
+                if (x < dw) {
+                    uint e = NativeMemory.At<uint>(xMap, (long)x);
+                    int sx0 = (int)(e & 0x7FFFU);
+                    int sx1 = sx0 + (int)((e >> 15) & 1U);
+                    uint wx = e >> 16;
+                    uint ix = 256U - wx;
+                    NativeMemory.At<uint>(dRow, (long)x) = PackLerp64(
+                        NativeMemory.At<ulong>(vRb, (long)sx0) * ix + NativeMemory.At<ulong>(vRb, (long)sx1) * wx,
+                        NativeMemory.At<ulong>(vAg, (long)sx0) * ix + NativeMemory.At<ulong>(vAg, (long)sx1) * wx);
+                }
+            }
+        }
+    }
+
+    [AlwaysInline]
+    static uint PackLerp64(ulong rb, ulong ag) {
+        ulong rbSum = rb + 0x0000800000008000UL;
+        ulong agSum = ag + 0x0000800000008000UL;
+        uint orb = ((uint)(rbSum >> 16) & 0x000000FFU) | ((uint)(rbSum >> 32) & 0x00FF0000U);
+        uint oag = ((uint)(agSum >> 8) & 0x0000FF00U) | ((uint)(agSum >> 24) & 0xFF000000U);
+        return orb | oag;
+    }
+
+    // 双线性放大 [ys, ye) 行（像素中心对齐，16.16 定点权重，逐通道含 alpha）。
+    static void UpscaleRows(nint src, int sw, int sh, nint dst, int dw, int dh, int ys, int ye) {
+        Span<uint> s = new Span<uint>(src, sw * sh);
+        Span<uint> d = new Span<uint>(dst, dw * dh);
+        long stepX = ((long)sw << 16) / (long)dw;
+        long stepY = ((long)sh << 16) / (long)dh;
+        long maxX = (long)(sw - 1) << 16;
+        long maxY = (long)(sh - 1) << 16;
+        long fxStart = (stepX >> 1) - 32768L;
+        for (int y = ys; y < ye; y = y + 1) {
+            long fy = (((long)y * 2L + 1L) * stepY >> 1) - 32768L;
+            if (fy < 0L) { fy = 0L; }
+            if (fy > maxY) { fy = maxY; }
+            int sy0 = (int)(fy >> 16);
+            int sy1 = sy0 + 1 < sh ? sy0 + 1 : sy0;
+            uint wy = (uint)((fy >> 8) & 255L);
+            int r0 = sy0 * sw;
+            int r1 = sy1 * sw;
+            int drow = y * dw;
+            long fx = fxStart;
+            for (int x = 0; x < dw; x = x + 1) {
+                long fxc = fx;
+                if (fxc < 0L) { fxc = 0L; }
+                else if (fxc > maxX) { fxc = maxX; }
+                int sx0 = (int)(fxc >> 16);
+                int sx1 = sx0 + 1 < sw ? sx0 + 1 : sx0;
+                uint wx = (uint)((fxc >> 8) & 255L);
+                d[drow + x] = Lerp2(s[r0 + sx0], s[r0 + sx1], s[r1 + sx0], s[r1 + sx1], wx, wy);
+                fx = fx + stepX;
+            }
+        }
+    }
+
+    static uint Lerp2(uint a, uint b, uint c, uint e, uint wx, uint wy) {
+        if (a == b && a == c && a == e) { return a; }
+        uint ix = 256U - wx;
+        uint iy = 256U - wy;
+        uint w00 = ix * iy;
+        uint w10 = wx * iy;
+        uint w01 = ix * wy;
+        uint w11 = wx * wy;
+        // 两通道一组摊到 64 位的低 / 高 32 位里同时乘加（权重和 = 65536，单通道积 < 2^24 不串位）
+        ulong rb = Spread(a) * w00 + Spread(b) * w10 + Spread(c) * w01 + Spread(e) * w11;
+        ulong ag = Spread(a >> 8) * w00 + Spread(b >> 8) * w10 + Spread(c >> 8) * w01 + Spread(e >> 8) * w11;
+        return PackLerp64(rb, ag);
+    }
+
+    // 取 v 的第 0 / 第 2 字节，分别放到 64 位的 bit 0 与 bit 32。
+    static ulong Spread(uint v) {
+        return (ulong)(v & 0xFFU) | ((ulong)(v & 0x00FF0000U) << 16);
+    }
+}

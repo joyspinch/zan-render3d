@@ -1,0 +1,632 @@
+using System;
+using System.Runtime.Intrinsics;
+using System.Threading;
+
+namespace Zan.Render3D.Software;
+
+public sealed partial class SoftRaster3D {
+    // ---- 命令缓冲 ----
+
+    // 立即模式的命令区按需翻倍扩容至 CmdMaxImmediate，避免单帧拆分成多次多核屏障并丢失 Hi-Z。
+    internal bool TryGrowImmediate() {
+        int curCap = this.main.Cap;
+        if (this.main.Out == 0 || this.immY == 0 || curCap <= 0 || curCap >= CmdMaxImmediate) { return false; }
+        int newCap = curCap * 2;
+        if (newCap > CmdMaxImmediate) { newCap = CmdMaxImmediate; }
+        nint nOut = NativeMemory.Alloc((nint)((long)newCap * (long)CmdBytes));
+        nint nY = NativeMemory.Alloc((nint)((long)newCap * 4L));
+        if (nOut == 0 || nY == 0) {
+            if (nOut != 0) { NativeMemory.Free(nOut); }
+            if (nY != 0) { NativeMemory.Free(nY); }
+            return false;
+        }
+        int cnt = this.main.Count;
+        if (cnt > 0) {
+            NativeMemory.Copy(nOut, this.main.Out, (nint)((long)cnt * (long)CmdBytes));
+            NativeMemory.Copy(nY, this.immY, (nint)((long)cnt * 4L));
+        }
+        NativeMemory.Free(this.main.Out);
+        NativeMemory.Free(this.immY);
+        this.main.Out = nOut;
+        this.immY = nY;
+        this.main.OutY = nY;
+        this.main.Cap = newCap;
+        return true;
+    }
+
+    // 立即模式的命令区与快照（惰性分配）。
+    bool EnsureImmediate() {
+        if (this.main.Out == 0) {
+            this.main.Out = NativeMemory.Alloc((nint)(CmdFlushAt * CmdBytes));
+            this.immY = NativeMemory.Alloc((nint)(CmdFlushAt * 4));
+            if (this.main.Out == 0 || this.immY == 0) {
+                if (this.main.Out != 0) { NativeMemory.Free(this.main.Out); this.main.Out = 0; }
+                if (this.immY != 0) { NativeMemory.Free(this.immY); this.immY = 0; }
+                return false;
+            }
+            this.main.OutY = this.immY;
+            this.main.Cap = CmdFlushAt;
+            this.main.Count = 0;
+        }
+        if (this.snap == 0) {
+            this.snap = NativeMemory.Alloc((nint)(SoftGeometry3D.SnapSlots * 4));
+            if (this.snap == 0) { return false; }
+        }
+        return true;
+    }
+
+    void EnsureBandArrays(int numBands) {
+        if (this.bandOffsets == null || this.bandOffsets.Length < numBands + 1) {
+            int cap = numBands + 65;
+            this.bandOffsets = new int[cap];
+            this.bandCursor = new int[cap];
+        }
+    }
+
+    bool EnsureBinRefs(long need) {
+        if (need <= this.binRefsCap) { return true; }
+        if (this.binRefs != 0) { NativeMemory.Free(this.binRefs); }
+        long cap = need + need / 4L + 256L;
+        this.binRefs = NativeMemory.Alloc((nint)(cap * (long)sizeof(nint)));
+        this.binRefsCap = this.binRefs != 0 ? cap : 0L;
+        return this.binRefs != 0;
+    }
+
+    bool BuildImmediateBins(nint cmds, nint yArr, int count, int numBands) {
+        this.EnsureBandArrays(numBands);
+        int[] cur = this.bandCursor;
+        int[] off = this.bandOffsets;
+        for (int b = 0; b < numBands; b = b + 1) { cur[b] = 0; }
+        int maxBand = numBands - 1;
+        for (int i = 0; i < count; i = i + 1) {
+            uint yp = NativeMemory.At<uint>(yArr, (long)i);
+            int b0 = (int)(yp & 0xFFFFU) >> BandShift;
+            int b1 = ((int)(yp >> 16) - 1) >> BandShift;
+            if (b0 < 0) { b0 = 0; }
+            if (b1 > maxBand) { b1 = maxBand; }
+            for (int b = b0; b <= b1; b = b + 1) { cur[b] = cur[b] + 1; }
+        }
+        int sum = 0;
+        for (int b = 0; b < numBands; b = b + 1) {
+            off[b] = sum;
+            int c = cur[b];
+            cur[b] = sum;
+            sum = sum + c;
+        }
+        off[numBands] = sum;
+        if (sum == 0) { return true; }
+        if (!this.EnsureBinRefs((long)sum)) { return false; }
+        nint refs = this.binRefs;
+        for (int i = 0; i < count; i = i + 1) {
+            uint yp = NativeMemory.At<uint>(yArr, (long)i);
+            int b0 = (int)(yp & 0xFFFFU) >> BandShift;
+            int b1 = ((int)(yp >> 16) - 1) >> BandShift;
+            if (b0 < 0) { b0 = 0; }
+            if (b1 > maxBand) { b1 = maxBand; }
+            nint rec = cmds + (nint)(i * CmdBytes);
+            for (int b = b0; b <= b1; b = b + 1) {
+                int dst = cur[b];
+                cur[b] = dst + 1;
+                NativeMemory.At<nint>(refs, (long)dst) = rec;
+            }
+        }
+        return true;
+    }
+
+    bool BuildDeferredBins(Span<int> jt, int jobCount, int numBands) {
+        this.EnsureBandArrays(numBands);
+        int[] cur = this.bandCursor;
+        int[] off = this.bandOffsets;
+        for (int b = 0; b < numBands; b = b + 1) { cur[b] = 0; }
+        int maxBand = numBands - 1;
+        nint arY = this.arenaY;
+        nint spY = this.spillY;
+        for (int k = 0; k < jobCount; k = k + 1) {
+            int o = k * JobSlots;
+            int cnt = jt[o + 5];
+            if (cnt <= 0) { continue; }
+            nint yBase = (jt[o + 7] != 0 ? spY : arY) + (nint)((long)jt[o + 3] * 4L);
+            for (int i = 0; i < cnt; i = i + 1) {
+                uint yp = NativeMemory.At<uint>(yBase, (long)i);
+                int b0 = (int)(yp & 0xFFFFU) >> BandShift;
+                int b1 = ((int)(yp >> 16) - 1) >> BandShift;
+                if (b0 < 0) { b0 = 0; }
+                if (b1 > maxBand) { b1 = maxBand; }
+                for (int b = b0; b <= b1; b = b + 1) { cur[b] = cur[b] + 1; }
+            }
+        }
+        long sumL = 0L;
+        for (int b = 0; b < numBands; b = b + 1) {
+            off[b] = (int)sumL;
+            int c = cur[b];
+            cur[b] = (int)sumL;
+            sumL = sumL + (long)c;
+        }
+        if (sumL > 2000000000L) { return false; }
+        off[numBands] = (int)sumL;
+        if (sumL == 0L) { return true; }
+        if (!this.EnsureBinRefs(sumL)) { return false; }
+        nint refs = this.binRefs;
+        nint ar = this.arena;
+        nint sp = this.spill;
+        for (int k = 0; k < jobCount; k = k + 1) {
+            int o = k * JobSlots;
+            int cnt = jt[o + 5];
+            if (cnt <= 0) { continue; }
+            bool inSpill = jt[o + 7] != 0;
+            long startCmd = (long)jt[o + 3];
+            nint yBase = (inSpill ? spY : arY) + (nint)(startCmd * 4L);
+            nint cBase = (inSpill ? sp : ar) + (nint)(startCmd * (long)CmdBytes);
+            for (int i = 0; i < cnt; i = i + 1) {
+                uint yp = NativeMemory.At<uint>(yBase, (long)i);
+                int b0 = (int)(yp & 0xFFFFU) >> BandShift;
+                int b1 = ((int)(yp >> 16) - 1) >> BandShift;
+                if (b0 < 0) { b0 = 0; }
+                if (b1 > maxBand) { b1 = maxBand; }
+                nint rec = cBase + (nint)(i * CmdBytes);
+                for (int b = b0; b <= b1; b = b + 1) {
+                    int dst = cur[b];
+                    cur[b] = dst + 1;
+                    NativeMemory.At<nint>(refs, (long)dst) = rec;
+                }
+            }
+        }
+        return true;
+    }
+
+    // 执行所有已录命令 / 延迟绘制（多核时并行）。读像素 / 清屏 / 取位图 / 调尺寸前自动调用。
+    public void Flush() {
+        this.FlushDeferred();
+        this.FlushImmediate();
+        if (this.pendClear) {
+            this.ExecutePendingClearNow();
+        }
+    }
+
+    // 执行立即模式已录命令（命令区满时由几何前端回调）；若存在待定全屏清屏则在同一行带内融合执行（单次多核屏障 + L1 热缓存）。
+    internal void FlushImmediate() {
+        int count = this.main.Count;
+        if (count == 0) { return; }
+        this.main.Count = 0;
+        if (this.colorPtr == 0) { this.pendClear = false; return; }
+        bool doClear = this.pendClear;
+        this.pendClear = false;
+        nint cmds = this.main.Out;
+        nint cp = this.colorPtr;
+        nint dp = this.depthPtr;
+        nint ip = this.idPtr;
+        nint clrCp = doClear && this.pendClearColor ? cp : 0;
+        nint clrDp = doClear && this.pendClearDepth ? dp : 0;
+        nint clrIp = doClear && this.pendClearIds ? ip : 0;
+        uint clrCv = this.pendClearCv;
+        int W = this.width;
+        int H = this.height;
+        int n = W * H;
+        int numBands = (H + BandH - 1) >> BandShift;
+        if (this.UseParallel(H) && this.immY != 0 && this.BuildImmediateBins(cmds, this.immY, count, numBands)) {
+            nint cell = this.WrittenCell();
+            if (cell == 0) { return; }
+            int workers = CalcStealWorkers(numBands);
+            this.parBandClear = doClear;
+            if (doClear) {
+                this.parClearCp = clrCp;
+                this.parClearDp = clrDp;
+                this.parClearIp = clrIp;
+                this.parClearCv = clrCv;
+            }
+            if (doClear && clrDp != 0) {
+                this.EnsureHiZScratch(W, workers);
+            } else {
+                this.parHiZSlotStrideBytes = 0;
+            }
+            this.parCursor = 0;
+            this.parTotalUnits = numBands;
+            this.parWorkerSlots = workers;
+            this.parCell = cell;
+            this.DispatchPar(0, workers << 6, ParOpBinnedBand);
+            this.parBandClear = false;
+            this.pixelsWritten = this.pixelsWritten + AtomicInt.NativeLoad(cell);
+        } else {
+            if (doClear) {
+                ClearRows(clrCp, clrDp, clrIp, W, n, clrCv, 0, W, 0, H);
+            }
+            this.pixelsWritten = this.pixelsWritten + ExecRange(cmds, count, cp, dp, ip, W, n, 0, H);
+        }
+    }
+
+    nint WrittenCell() {
+        if (this.writtenCell == 0) {
+            this.writtenCell = NativeMemory.Alloc((nint)8);
+            if (this.writtenCell == 0) { return 0; }
+        }
+        new Span<long>(this.writtenCell, 1)[0] = 0L;
+        return this.writtenCell;
+    }
+
+    // 当前状态写成快照（布局见 SoftGeometry3D.S*），附带本次绘制的网格参数。
+    void WriteSnapshot(nint dst, int kind, nint verts, int vcount, int strideFloats, int posOff, int normOff, int colOff,
+                       nint idx, int icount) {
+        Span<float> f = new Span<float>(dst, SoftGeometry3D.SnapSlots);
+        Span<int> n = new Span<int>(dst, SoftGeometry3D.SnapSlots);
+        int pCount = this.planeCount; bool needModel = pCount > 0 || kind != SoftGeometry3D.KindLines;
+        for (int i = 0; i < 16; i = i + 1) {
+            f[SoftGeometry3D.SMvp + i] = this.mvp[i];
+            if (needModel) { f[SoftGeometry3D.SModel + i] = this.model[i]; }
+        }
+        n[SoftGeometry3D.SPlaneCount] = pCount;
+        for (int i = 0; i < pCount * 4; i = i + 1) { f[SoftGeometry3D.SPlanes + i] = this.planes[i]; }
+        int lc = this.lightCount; n[SoftGeometry3D.SLightCount] = lc;
+        if (kind != SoftGeometry3D.KindLines && this.ShadeMode != ShadeUnlit && lc > 0) {
+            for (int i = 0; i < lc * 3; i = i + 1) { f[SoftGeometry3D.SLightDir + i] = this.lightDir[i]; }
+            for (int i = 0; i < lc; i = i + 1) { f[SoftGeometry3D.SLightInt + i] = this.lightIntensity[i]; f[SoftGeometry3D.SLightWrap + i] = this.lightWrap[i]; }
+        }
+        f[SoftGeometry3D.SAmbient] = this.Ambient;
+        f[SoftGeometry3D.SShadeMin] = this.ShadeMin;
+        f[SoftGeometry3D.SShadeMax] = this.ShadeMax;
+        n[SoftGeometry3D.SShadeMode] = this.ShadeMode;
+        n[SoftGeometry3D.SDoubleSided] = this.DoubleSidedLighting ? 1 : 0;
+        n[SoftGeometry3D.SZeroToOne] = this.ZeroToOneDepth ? 1 : 0;
+        n[SoftGeometry3D.SCull] = this.CullMode;
+        n[SoftGeometry3D.STint] = this.TintArgb;
+        n[SoftGeometry3D.SHighlight] = this.HighlightArgb;
+        f[SoftGeometry3D.SHighlightAmount] = this.HighlightAmount;
+        f[SoftGeometry3D.SAlphaScale] = this.AlphaScale;
+        f[SoftGeometry3D.SLineBias] = this.LineDepthBias;
+        n[SoftGeometry3D.SLineWidth] = this.LineWidth;
+        n[SoftGeometry3D.SFlags] = (this.DepthTest ? FlagDepthTest : 0) | (this.DepthWrite ? FlagDepthWrite : 0)
+            | (this.Blend ? FlagBlend : 0) | (this.WriteIds ? FlagWriteIds : 0);
+        n[SoftGeometry3D.SEntity] = this.EntityId;
+        n[SoftGeometry3D.SScissor] = this.scX0;
+        n[SoftGeometry3D.SScissor + 1] = this.scY0;
+        n[SoftGeometry3D.SScissor + 2] = this.scX1;
+        n[SoftGeometry3D.SScissor + 3] = this.scY1;
+        n[SoftGeometry3D.SWidth] = this.width;
+        n[SoftGeometry3D.SHeight] = this.height;
+        n[SoftGeometry3D.SKind] = kind;
+        n[SoftGeometry3D.SVcount] = vcount;
+        n[SoftGeometry3D.SStride] = strideFloats;
+        n[SoftGeometry3D.SPosOff] = posOff;
+        n[SoftGeometry3D.SNormOff] = normOff;
+        n[SoftGeometry3D.SColOff] = colOff;
+        n[SoftGeometry3D.SIcount] = icount;
+        new Span<nint>(dst + (nint)(SoftGeometry3D.SVerts * 4), 1)[0] = verts;
+        new Span<nint>(dst + (nint)(SoftGeometry3D.SIdx * 4), 1)[0] = idx;
+    }
+
+    // 提交一次绘制：立即模式当场跑几何前端；延迟模式只录快照。返回通过（延迟：提交）的图元数。
+    int Submit(int kind, nint verts, int vcount, int strideFloats, int posOff, int normOff, int colOff,
+               nint idx, int icount) {
+        int prims = SoftGeometry3D.PrimCount(kind, vcount, idx, icount);
+        if (prims <= 0) { return 0; }
+        if (this.WriteIds && !this.EnsureIdBuffer()) { return 0; }
+        if (this.DeferGeometry) {
+            this.FlushImmediate();
+            if (this.drawCount >= this.drawCap) {
+                int cap = this.drawCap < 256 ? 256 : this.drawCap * 2;
+                nint nr = NativeMemory.Alloc((nint)((long)cap * (long)(SoftGeometry3D.SnapSlots * 4)));
+                if (nr == 0) { return 0; }
+                if (this.drawRecs != 0) {
+                    NativeMemory.Copy(nr, this.drawRecs, (nint)((long)this.drawCount * (long)(SoftGeometry3D.SnapSlots * 4)));
+                    NativeMemory.Free(this.drawRecs);
+                }
+                this.drawRecs = nr;
+                this.drawCap = cap;
+            }
+            nint rec = this.drawRecs + (nint)((long)this.drawCount * (long)(SoftGeometry3D.SnapSlots * 4));
+            this.WriteSnapshot(rec, kind, verts, vcount, strideFloats, posOff, normOff, colOff, idx, icount);
+            this.drawCount = this.drawCount + 1;
+            return prims;
+        }
+        this.FlushDeferred();
+        if (this.main.Out == 0) {
+            this.main.Out = NativeMemory.Alloc((nint)(CmdFlushAt * CmdBytes));
+            this.immY = NativeMemory.Alloc((nint)(CmdFlushAt * 4));
+            if (this.main.Out == 0 || this.immY == 0) {
+                if (this.main.Out != 0) { NativeMemory.Free(this.main.Out); this.main.Out = 0; }
+                if (this.immY != 0) { NativeMemory.Free(this.immY); this.immY = 0; }
+                return 0;
+            }
+            this.main.OutY = this.immY;
+            this.main.Cap = CmdFlushAt;
+            this.main.Count = 0;
+        }
+        this.main.SyncImmediate(this, this.mvp, this.model, this.planes, this.planeCount,
+            this.lightDir, this.lightIntensity, this.lightWrap, this.lightCount,
+            this.scX0, this.scY0, this.scX1, this.scY1, this.width, this.height);
+        int drawn = kind == SoftGeometry3D.KindLines
+            ? this.main.ProcessLines(verts, vcount, strideFloats, posOff, colOff, idx, icount, 0, prims)
+            : this.main.ProcessTriangles(verts, vcount, strideFloats, posOff, normOff, colOff, idx, icount, 0, prims);
+        if (kind == SoftGeometry3D.KindLines) {
+            this.linesDrawn = this.linesDrawn + drawn;
+        } else {
+            this.trianglesDrawn = this.trianglesDrawn + drawn;
+        }
+        if (drawn > 0) { this.drawsWithOutput = this.drawsWithOutput + 1; }
+        return drawn;
+    }
+
+    // 延迟几何的两阶段执行：
+    // 1) 绘制按 JobPrims 拆成作业，按估计条数前缀和划出各自的命令区，多核并行跑几何前端（每个工作块一份前端）；
+    //    估计不足的作业在调用线程上按最坏容量重做进溢出区；
+    // 2) 按行带并行光栅化，每条带按作业（= 提交）顺序执行全部命令，与立即模式逐位一致。
+    void FlushDeferred() {
+        int dc = this.drawCount;
+        if (dc == 0) { return; }
+        this.drawCount = 0;
+        if (this.colorPtr == 0) { return; }
+        int rs = SoftGeometry3D.SnapSlots * 4;
+        // 作业数
+        long jc = 0L;
+        for (int d = 0; d < dc; d = d + 1) {
+            Span<int> r = new Span<int>(this.drawRecs + (nint)((long)d * (long)rs), SoftGeometry3D.SnapSlots);
+            nint idx = new Span<nint>(this.drawRecs + (nint)((long)d * (long)rs + (long)(SoftGeometry3D.SIdx * 4)), 1)[0];
+            int prims = SoftGeometry3D.PrimCount(r[SoftGeometry3D.SKind], r[SoftGeometry3D.SVcount], idx, r[SoftGeometry3D.SIcount]);
+            jc = jc + (long)((prims + JobPrims - 1) / JobPrims);
+        }
+        if (jc <= 0L || jc > 100000000L) { return; }
+        int jobCount = (int)jc;
+        if (jobCount > this.jobCap) {
+            if (this.jobs != 0) { NativeMemory.Free(this.jobs); }
+            int cap = jobCount < 1024 ? 1024 : jobCount + jobCount / 2;
+            this.jobs = NativeMemory.Alloc((nint)((long)cap * (long)(JobSlots * 4)));
+            this.jobCap = this.jobs != 0 ? cap : 0;
+            if (this.jobs == 0) { return; }
+        }
+        Span<int> jt = new Span<int>(this.jobs, jobCount * JobSlots);
+        long total = 0L;
+        int j = 0;
+        for (int d = 0; d < dc; d = d + 1) {
+            Span<int> r = new Span<int>(this.drawRecs + (nint)((long)d * (long)rs), SoftGeometry3D.SnapSlots);
+            nint idx = new Span<nint>(this.drawRecs + (nint)((long)d * (long)rs + (long)(SoftGeometry3D.SIdx * 4)), 1)[0];
+            int kind = r[SoftGeometry3D.SKind];
+            int prims = SoftGeometry3D.PrimCount(kind, r[SoftGeometry3D.SVcount], idx, r[SoftGeometry3D.SIcount]);
+            for (int p0 = 0; p0 < prims; p0 = p0 + JobPrims) {
+                int p1 = p0 + JobPrims < prims ? p0 + JobPrims : prims;
+                int np = p1 - p0;
+                // 三角形：多数一进一出，留 1/8 余量给裁剪扇出；线段一进一出
+                int est = kind == SoftGeometry3D.KindLines ? np + 4 : np + np / 8 + 16;
+                int o = j * JobSlots;
+                jt[o] = d; jt[o + 1] = p0; jt[o + 2] = p1;
+                jt[o + 3] = (int)total; jt[o + 4] = est; jt[o + 5] = 0; jt[o + 6] = 0; jt[o + 7] = 0;
+                total = total + (long)est;
+                j = j + 1;
+            }
+        }
+        if (total > 2000000000L / (long)CmdBytes) { total = 2000000000L / (long)CmdBytes; }
+        if (total > this.arenaCap) {
+            if (this.arena != 0) { NativeMemory.Free(this.arena); }
+            if (this.arenaY != 0) { NativeMemory.Free(this.arenaY); }
+            long cap = total + total / 4;
+            this.arena = NativeMemory.Alloc((nint)(cap * (long)CmdBytes));
+            this.arenaY = NativeMemory.Alloc((nint)(cap * 4L));
+            if (this.arena == 0 || this.arenaY == 0) {
+                if (this.arena != 0) { NativeMemory.Free(this.arena); this.arena = 0; }
+                if (this.arenaY != 0) { NativeMemory.Free(this.arenaY); this.arenaY = 0; }
+                this.arenaCap = 0L;
+                return;
+            }
+            this.arenaCap = cap;
+        }
+        nint recs = this.drawRecs;
+        nint jobsP = this.jobs;
+        nint ar = this.arena;
+        nint arY = this.arenaY;
+        if (this.ParallelRaster && jobCount > 1 && Parallel.ProcessorCount > 1) {
+            int geomWorkers = CalcStealWorkers(jobCount);
+            this.parCursor = 0;
+            this.parTotalUnits = jobCount;
+            this.parWorkerSlots = geomWorkers;
+            this.DispatchPar(0, geomWorkers << 6, ParOpGeom);
+        } else {
+            GeometryJobs(recs, jobsP, ar, arY, 0, jobCount);
+        }
+        // 估计不足的作业：按最坏容量串行重做进溢出区
+        long spillUsed = 0L;
+        SoftGeometry3D redo = this.redoGeo;
+        for (int k = 0; k < jobCount; k = k + 1) {
+            int o = k * JobSlots;
+            if (jt[o + 5] >= 0) { continue; }
+            long need = (long)(jt[o + 2] - jt[o + 1]) * (long)MaxFan + 16L;
+            if (spillUsed + need > this.spillCap) {
+                long cap = (spillUsed + need) * 2L;
+                nint ns = NativeMemory.Alloc((nint)(cap * (long)CmdBytes));
+                nint nsY = NativeMemory.Alloc((nint)(cap * 4L));
+                if (ns == 0 || nsY == 0) {
+                    if (ns != 0) { NativeMemory.Free(ns); }
+                    if (nsY != 0) { NativeMemory.Free(nsY); }
+                    jt[o + 5] = 0;
+                    continue;
+                }
+                if (this.spill != 0) {
+                    if (spillUsed > 0L) { NativeMemory.Copy(ns, this.spill, (nint)(spillUsed * (long)CmdBytes)); }
+                    NativeMemory.Free(this.spill);
+                }
+                if (this.spillY != 0) {
+                    if (spillUsed > 0L) { NativeMemory.Copy(nsY, this.spillY, (nint)(spillUsed * 4L)); }
+                    NativeMemory.Free(this.spillY);
+                }
+                this.spill = ns;
+                this.spillY = nsY;
+                this.spillCap = cap;
+            }
+            if (redo == null) { redo = new SoftGeometry3D(); this.redoGeo = redo; }
+            nint rec = recs + (nint)((long)jt[o] * (long)rs);
+            redo.Load(rec);
+            redo.Out = this.spill + (nint)(spillUsed * (long)CmdBytes);
+            redo.OutY = this.spillY + (nint)(spillUsed * 4L);
+            redo.Count = 0;
+            redo.Cap = (int)need;
+            redo.Overflow = false;
+            int drawn = redo.ProcessDraw(rec, jt[o + 1], jt[o + 2]);
+            jt[o + 3] = (int)spillUsed;
+            jt[o + 5] = redo.Overflow ? 0 : redo.Count;
+            jt[o + 6] = drawn;
+            jt[o + 7] = 1;
+            spillUsed = spillUsed + need;
+        }
+        // 统计（每个绘制：通过图元数之和 > 0 记一次）
+        int lastDraw = -1;
+        int drawDrawn = 0;
+        for (int k = 0; k < jobCount; k = k + 1) {
+            int o = k * JobSlots;
+            int d = jt[o];
+            if (d != lastDraw) {
+                if (drawDrawn > 0) { this.drawsWithOutput = this.drawsWithOutput + 1; }
+                lastDraw = d;
+                drawDrawn = 0;
+            }
+            drawDrawn = drawDrawn + jt[o + 6];
+            int kind = new Span<int>(recs + (nint)((long)d * (long)rs), SoftGeometry3D.SnapSlots)[SoftGeometry3D.SKind];
+            if (kind == SoftGeometry3D.KindLines) {
+                this.linesDrawn = this.linesDrawn + jt[o + 6];
+            } else {
+                this.trianglesDrawn = this.trianglesDrawn + jt[o + 6];
+            }
+        }
+        if (drawDrawn > 0) { this.drawsWithOutput = this.drawsWithOutput + 1; }
+        // 2) 按 16 行命令分桶并行光栅化（融合待定全屏清屏）
+        bool doClear = this.pendClear;
+        this.pendClear = false;
+        nint sp = this.spill;
+        nint cp = this.colorPtr;
+        nint dp = this.depthPtr;
+        nint ip = this.idPtr;
+        nint clrCp = doClear && this.pendClearColor ? cp : 0;
+        nint clrDp = doClear && this.pendClearDepth ? dp : 0;
+        nint clrIp = doClear && this.pendClearIds ? ip : 0;
+        uint clrCv = this.pendClearCv;
+        int W = this.width;
+        int H = this.height;
+        int n = W * H;
+        int numBands = (H + BandH - 1) >> BandShift;
+        if (this.UseParallel(H) && this.BuildDeferredBins(jt, jobCount, numBands)) {
+            nint cell = this.WrittenCell();
+            if (cell == 0) { return; }
+            int workers = CalcStealWorkers(numBands);
+            this.parBandClear = doClear;
+            if (doClear) {
+                this.parClearCp = clrCp;
+                this.parClearDp = clrDp;
+                this.parClearIp = clrIp;
+                this.parClearCv = clrCv;
+            }
+            if (doClear && clrDp != 0) {
+                this.EnsureHiZScratch(W, workers);
+            } else {
+                this.parHiZSlotStrideBytes = 0;
+            }
+            this.parCursor = 0;
+            this.parTotalUnits = numBands;
+            this.parWorkerSlots = workers;
+            this.parCell = cell;
+            this.DispatchPar(0, workers << 6, ParOpBinnedBand);
+            this.parBandClear = false;
+            this.pixelsWritten = this.pixelsWritten + AtomicInt.NativeLoad(cell);
+        } else {
+            if (doClear) {
+                ClearRows(clrCp, clrDp, clrIp, W, n, clrCv, 0, W, 0, H);
+            }
+            this.pixelsWritten = this.pixelsWritten + ExecJobs(jobsP, jobCount, ar, sp, cp, dp, ip, W, n, 0, H);
+        }
+    }
+
+    static SoftGeometry3D RentGeometryWorker(int hint, out int rentedSlot) {
+        if (SoftRaster3D.geoPool == null) {
+            SoftGeometry3D[] pool = new SoftGeometry3D[GeoPoolSlots];
+            int[] locks = new int[GeoPoolSlots];
+            SoftRaster3D.geoPoolLocks = locks;
+            SoftRaster3D.geoPool = pool;
+        }
+        SoftGeometry3D[] gp = SoftRaster3D.geoPool;
+        int[] gl = SoftRaster3D.geoPoolLocks;
+        if (gp != null && gl != null) {
+            int start = (hint & 0x7FFFFFFF) % GeoPoolSlots;
+            for (int i = 0; i < GeoPoolSlots; i = i + 1) {
+                int s = (start + i) % GeoPoolSlots;
+                if (Atomic.Load(ref gl[s], MemoryOrder.Relaxed) == 0 &&
+                    Atomic.CompareExchangeBool(ref gl[s], 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                    SoftGeometry3D inst = gp[s];
+                    if (inst == null) {
+                        inst = new SoftGeometry3D();
+                        gp[s] = inst;
+                    }
+                    rentedSlot = s;
+                    return inst;
+                }
+            }
+        }
+        rentedSlot = -1;
+        return new SoftGeometry3D();
+    }
+
+    static void ReturnGeometryWorker(int rentedSlot) {
+        int[] gl = SoftRaster3D.geoPoolLocks;
+        if (rentedSlot >= 0 && gl != null && rentedSlot < gl.Length) {
+            Atomic.Store(ref gl[rentedSlot], 0, MemoryOrder.Release);
+        }
+    }
+
+    // 跑作业 [j0, j1) 的几何前端（一个工作块租用一份前端；快照相同的相邻作业不重复 Load）。
+    static void GeometryJobs(nint recs, nint jobsP, nint ar, nint arY, int j0, int j1) {
+        int slot = -1;
+        SoftGeometry3D g = RentGeometryWorker(j0, out slot);
+        try {
+            int rs = SoftGeometry3D.SnapSlots * 4;
+            Span<int> jt = new Span<int>(jobsP + (nint)((long)j0 * (long)(JobSlots * 4)), (j1 - j0) * JobSlots);
+            int loaded = -1;
+            for (int k = 0; k < j1 - j0; k = k + 1) {
+                int o = k * JobSlots;
+                int d = jt[o];
+                nint rec = recs + (nint)((long)d * (long)rs);
+                if (d != loaded) {
+                    g.Load(rec);
+                    loaded = d;
+                }
+                long outStart = (long)jt[o + 3];
+                g.Out = ar + (nint)(outStart * (long)CmdBytes);
+                g.OutY = arY + (nint)(outStart * 4L);
+                g.Count = 0;
+                g.Cap = jt[o + 4];
+                g.Overflow = false;
+                int drawn = g.ProcessDraw(rec, jt[o + 1], jt[o + 2]);
+                jt[o + 5] = g.Overflow ? -1 : g.Count;
+                jt[o + 6] = drawn;
+            }
+        } finally {
+            ReturnGeometryWorker(slot);
+        }
+    }
+
+    static long ExecJobs(nint jobsP, int jobCount, nint ar, nint sp, nint cp, nint dp, nint ip, int W, int n,
+                         int ys, int ye) {
+        Span<int> jt = new Span<int>(jobsP, jobCount * JobSlots);
+        long written = 0L;
+        for (int k = 0; k < jobCount; k = k + 1) {
+            int o = k * JobSlots;
+            int cnt = jt[o + 5];
+            if (cnt <= 0) { continue; }
+            nint basePtr = jt[o + 7] != 0 ? sp : ar;
+            written = written + ExecRange(basePtr + (nint)((long)jt[o + 3] * (long)CmdBytes), cnt, cp, dp, ip, W, n, ys, ye);
+        }
+        return written;
+    }
+
+    static long ExecRange(nint cmds, int count, nint cp, nint dp, nint ip, int W, int n, int ys, int ye) {
+        long written = 0L;
+        for (int i = 0; i < count; i = i + 1) {
+            nint rec = cmds + (nint)(i * CmdBytes);
+            int y0 = NativeMemory.At<int>(rec, 4L);
+            int y1 = NativeMemory.At<int>(rec, 6L);
+            if (y1 <= ys || y0 >= ye) { continue; }
+            if (y0 < ys) { y0 = ys; }
+            if (y1 > ye) { y1 = ye; }
+            if (NativeMemory.At<int>(rec, 0L) == CmdTri) {
+                written = written + ExecTri(rec, cp, dp, ip, W, n, y0, y1, (nint)0, 0, 0);
+            } else {
+                written = written + ExecLine(rec, cp, dp, ip, W, n, y0, y1, (nint)0, 0, 0);
+            }
+        }
+        return written;
+    }
+
+}

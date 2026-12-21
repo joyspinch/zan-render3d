@@ -1,0 +1,532 @@
+using System;
+using System.Runtime.Intrinsics;
+using System.Threading;
+
+namespace Zan.Render3D.Software;
+
+public sealed partial class SoftRaster3D {
+    // ---- 三角形 ----
+
+    // verts：float 交错顶点流（每顶点 strideFloats 个 float），posOff 为位置偏移，
+    // normOff/colOff 为法线 / RGBA 颜色偏移（-1 表示无）。idx 为 32 位索引（0 表示非索引按三个一组）。
+    // 返回实际光栅化的三角形数。
+    public int DrawTriangles(nint verts, int vcount, int strideFloats, int posOff, int normOff, int colOff,
+                             nint idx, int icount) {
+        if (this.colorPtr == 0 || verts == 0 || vcount <= 0 || strideFloats <= 0) { return 0; }
+        return this.Submit(SoftGeometry3D.KindTriangles, verts, vcount, strideFloats, posOff, normOff, colOff, idx, icount);
+    }
+
+    // 托管数组版本（同布局）。
+    public int DrawTrianglesArray(float[] verts, int strideFloats, int posOff, int normOff, int colOff, int[] idx) {
+        if (verts == null || verts.Length == 0) { return 0; }
+        nint vp = NativeMemory.Alloc((nint)(verts.Length * 4));
+        Span<float> vs = new Span<float>(vp, verts.Length);
+        for (int i = 0; i < verts.Length; i = i + 1) { vs[i] = verts[i]; }
+        nint ip = 0;
+        int ic = 0;
+        if (idx != null && idx.Length > 0) {
+            ic = idx.Length;
+            ip = NativeMemory.Alloc((nint)(ic * 4));
+            Span<int> is2 = new Span<int>(ip, ic);
+            for (int i = 0; i < ic; i = i + 1) { is2[i] = idx[i]; }
+        }
+        int r = this.DrawTriangles(vp, verts.Length / strideFloats, strideFloats, posOff, normOff, colOff, ip, ic);
+        // 延迟几何下记录引用的是临时缓冲：释放前先执行
+        this.FlushDeferred();
+        NativeMemory.Free(vp);
+        if (ip != 0) { NativeMemory.Free(ip); }
+        return r;
+    }
+
+    [AlwaysInline]
+    internal static float Clamp01(float x) {
+        if (x < 0.0f) { return 0.0f; }
+        if (x > 1.0f) { return 1.0f; }
+        return x;
+    }
+
+    [AlwaysInline]
+    static void LowerHiZMin(nint rowHiZ, int chunk, float z) {
+        long idx = (long)(chunk * 2);
+        if (z < NativeMemory.At<float>(rowHiZ, idx)) {
+            NativeMemory.At<float>(rowHiZ, idx) = z;
+        }
+    }
+
+    [AlwaysInline]
+    static void UpdateHiZScalar(nint rowHiZ, int chunk, float z, bool depthTested) {
+        long idx = (long)(chunk * 2);
+        if (z < NativeMemory.At<float>(rowHiZ, idx)) {
+            NativeMemory.At<float>(rowHiZ, idx) = z;
+        }
+        if (!depthTested && z > NativeMemory.At<float>(rowHiZ, idx + 1L)) {
+            NativeMemory.At<float>(rowHiZ, idx + 1L) = z;
+        }
+    }
+
+    [AlwaysInline]
+    static void CommitHiZ16AllPass(nint rowHiZ, int c0, int c1, float triMin, float triMax,
+                                   bool prevAllPass16, float prevMin, float prevMax) {
+        if (c0 == c1) {
+            long idx = (long)(c0 * 2);
+            NativeMemory.At<float>(rowHiZ, idx) = triMin;
+            NativeMemory.At<float>(rowHiZ, idx + 1L) = triMax;
+        } else {
+            LowerHiZMin(rowHiZ, c0, triMin);
+            LowerHiZMin(rowHiZ, c1, triMin);
+            if (prevAllPass16) {
+                float combMin = prevMin < triMin ? prevMin : triMin;
+                float combMax = prevMax > triMax ? prevMax : triMax;
+                long idx = (long)(c0 * 2);
+                NativeMemory.At<float>(rowHiZ, idx) = combMin;
+                NativeMemory.At<float>(rowHiZ, idx + 1L) = combMax;
+            }
+        }
+    }
+
+    // 按行区间 [ys, ye) 光栅化一条三角形命令，返回写入像素数。
+    static long ExecTriFastConst(nint rec, nint colorPtr, nint depthPtr, int W, int ys, int ye,
+                                 nint bandHiZ, int bandYs, int chunksPerRow) {
+        int x0 = NativeMemory.At<int>(rec, 3L);
+        int x1 = NativeMemory.At<int>(rec, 5L);
+        float k0 = NativeMemory.At<float>(rec, 10L); float h0 = NativeMemory.At<float>(rec, 11L);
+        float p0x = NativeMemory.At<float>(rec, 12L); float p0y = NativeMemory.At<float>(rec, 13L); float azA = NativeMemory.At<float>(rec, 14L);
+        float k1 = NativeMemory.At<float>(rec, 18L); float h1 = NativeMemory.At<float>(rec, 19L);
+        float p1x = NativeMemory.At<float>(rec, 20L); float p1y = NativeMemory.At<float>(rec, 21L); float bzA = NativeMemory.At<float>(rec, 22L);
+        float k2 = NativeMemory.At<float>(rec, 26L); float h2 = NativeMemory.At<float>(rec, 27L);
+        float p2x = NativeMemory.At<float>(rec, 28L); float p2y = NativeMemory.At<float>(rec, 29L); float czA = NativeMemory.At<float>(rec, 30L);
+        uint constPacked = NativeMemory.At<uint>(rec, 31L);
+        float dzdx = NativeMemory.At<float>(rec, 32L);
+        bool narrowRows = NativeMemory.At<int>(rec, 33L) != 0;
+        float e0dx = -k0; float e1dx = -k1; float e2dx = -k2;
+        float px0 = (float)x0 + 0.5f;
+        Vector128 vConstColor = Vector128.Create((int)constPacked);
+        long written = 0L;
+        for (int y = ys; y < ye; y = y + 1) {
+            float py = (float)y + 0.5f;
+            float c0 = h0 * (py - p0y) + k0 * p0x;
+            float c1 = h1 * (py - p1y) + k1 * p1x;
+            float c2 = h2 * (py - p2y) + k2 * p2x;
+            float w0 = c0 - k0 * px0;
+            float w1 = c1 - k1 * px0;
+            float w2 = c2 - k2 * px0;
+            int xs = x0;
+            int xe = x1;
+            if (narrowRows && (!RowSpan(w0, e0dx, x0, ref xs, ref xe) || !RowSpan(w1, e1dx, x0, ref xs, ref xe)
+                || !RowSpan(w2, e2dx, x0, ref xs, ref xe))) {
+                continue;
+            }
+            int row = y * W;
+            nint rowHiZ = bandHiZ != 0 ? (bandHiZ + (nint)(((y - bandYs) * chunksPerRow) * 8)) : (nint)0;
+            float zBase = c0 * azA + c1 * bzA + c2 * czA;
+            int inXs = xe;
+            int inXe = xe;
+            if (narrowRows && xe - xs >= 8) {
+                int candL = xs + 2;
+                int candR = xe - 2;
+                float fxL = (float)candL + 0.5f;
+                float fxR = (float)(candR - 1) + 0.5f;
+                if (c0 - k0 * fxL >= 0.0f && c1 - k1 * fxL >= 0.0f && c2 - k2 * fxL >= 0.0f
+                    && c0 - k0 * fxR >= 0.0f && c1 - k1 * fxR >= 0.0f && c2 - k2 * fxR >= 0.0f) {
+                    inXs = candL;
+                    inXe = candR;
+                }
+            }
+            int leftEnd = inXs < xe ? inXs : xe;
+            for (int x = xs; x < leftEnd; x = x + 1) {
+                float pxc = (float)x + 0.5f;
+                if (c0 - k0 * pxc < 0.0f) { continue; }
+                if (c1 - k1 * pxc < 0.0f) { continue; }
+                if (c2 - k2 * pxc < 0.0f) { continue; }
+                float z = zBase + dzdx * pxc;
+                long off = (long)(row + x);
+                if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
+                    NativeMemory.At<uint>(colorPtr, off) = constPacked;
+                    NativeMemory.At<float>(depthPtr, off) = z;
+                    if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); }
+                    written = written + 1L;
+                }
+            }
+            if (inXs < inXe) {
+                written = written + ExecTriInteriorSimd(colorPtr, depthPtr, rowHiZ, row, inXs, inXe,
+                    zBase, dzdx, vConstColor, constPacked);
+                for (int rx = inXe; rx < xe; rx = rx + 1) {
+                    float pxc = (float)rx + 0.5f;
+                    if (c0 - k0 * pxc < 0.0f) { continue; }
+                    if (c1 - k1 * pxc < 0.0f) { continue; }
+                    if (c2 - k2 * pxc < 0.0f) { continue; }
+                    float z = zBase + dzdx * pxc;
+                    long off = (long)(row + rx);
+                    if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
+                        NativeMemory.At<uint>(colorPtr, off) = constPacked;
+                        NativeMemory.At<float>(depthPtr, off) = z;
+                        if (rowHiZ != 0) { LowerHiZMin(rowHiZ, rx >> HiZShift, z); }
+                        written = written + 1L;
+                    }
+                }
+            }
+        }
+        return written;
+    }
+
+    static long ExecTri(nint rec, nint colorPtr, nint depthPtr, nint idPtr, int W, int n, int ys, int ye,
+                        nint bandHiZ, int bandYs, int chunksPerRow) {
+        int flags = NativeMemory.At<int>(rec, 1L);
+        bool writeIds = (flags & FlagWriteIds) != 0 && idPtr != 0;
+        bool depthTest = (flags & FlagDepthTest) != 0;
+        bool depthWrite = (flags & FlagDepthWrite) != 0;
+        bool blend = (flags & FlagBlend) != 0;
+        if (!writeIds && !blend && (flags & FlagConstColor) != 0 && depthTest && depthWrite) {
+            return ExecTriFastConst(rec, colorPtr, depthPtr, W, ys, ye, bandHiZ, bandYs, chunksPerRow);
+        }
+        Span<int> hd = new Span<int>(rec, 7);
+        Span<float> f = new Span<float>(rec + (nint)28, 24);
+        int x0 = hd[3];
+        int x1 = hd[5];
+        int y0 = ys;
+        int y1 = ye;
+        float ax = f[0]; float ay = f[1]; float az = f[2];
+        float bx = f[8]; float by = f[9]; float bz = f[10];
+        float cx = f[16]; float cy = f[17]; float cz = f[18];
+        float invArea;
+        float k0; float h0; float p0x; float p0y; float azA;
+        float k1; float h1; float p1x; float p1y; float bzA;
+        float k2; float h2; float p2x; float p2y; float czA;
+        float dzdx = NativeMemory.At<float>(rec, 32L);
+        bool narrowRows = NativeMemory.At<int>(rec, 33L) != 0;
+        if ((flags & FlagPreEdges) != 0) {
+            invArea = 1.0f / ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax));
+            k0 = f[3]; h0 = f[4]; p0x = f[5]; p0y = f[6]; azA = f[7];
+            k1 = f[11]; h1 = f[12]; p1x = f[13]; p1y = f[14]; bzA = f[15];
+            k2 = f[19]; h2 = f[20]; p2x = f[21]; p2y = f[22]; czA = f[23];
+        } else {
+            invArea = NativeMemory.At<float>(rec, 31L);
+            float s0; float q0x; float q0y;
+            EdgeCanon(bx, by, cx, cy, out s0, out p0x, out p0y, out q0x, out q0y);
+            float s1; float q1x; float q1y;
+            EdgeCanon(cx, cy, ax, ay, out s1, out p1x, out p1y, out q1x, out q1y);
+            float s2; float q2x; float q2y;
+            EdgeCanon(ax, ay, bx, by, out s2, out p2x, out p2y, out q2x, out q2y);
+            k0 = s0 * (q0y - p0y); k1 = s1 * (q1y - p1y); k2 = s2 * (q2y - p2y);
+            h0 = s0 * (q0x - p0x); h1 = s1 * (q1x - p1x); h2 = s2 * (q2x - p2x);
+            azA = NativeMemory.At<float>(rec, 34L);
+            bzA = NativeMemory.At<float>(rec, 35L);
+            czA = cz * invArea;
+        }
+        float e0dx = -k0;
+        float e1dx = -k1;
+        float e2dx = -k2;
+
+        Span<uint> color = new Span<uint>(colorPtr, n);
+        Span<float> depth = new Span<float>(depthPtr, n);
+        Span<int> ids = idPtr != 0 ? new Span<int>(idPtr, n) : new Span<int>((nint)0, 0);
+        int eid = hd[2];
+        long written = 0L;
+        bool constColor = !writeIds && !blend && (flags & FlagConstColor) != 0;
+        uint constPacked = constColor ? NativeMemory.At<uint>(rec, 31L) : 0U;
+        float aw = 0.0f; float bw = 0.0f; float cw = 0.0f;
+        float ar = 0.0f; float ag = 0.0f; float ab = 0.0f; float aa = 0.0f;
+        float br = 0.0f; float bg = 0.0f; float bb = 0.0f; float ba = 0.0f;
+        float cr = 0.0f; float cg = 0.0f; float cb = 0.0f; float ca = 0.0f;
+        bool allOpaqueAlpha = false;
+        bool allPositiveAlpha = false;
+        float awA = 0.0f; float bwA = 0.0f; float cwA = 0.0f;
+        float arA = 0.0f; float brA = 0.0f; float crA = 0.0f;
+        float agA = 0.0f; float bgA = 0.0f; float cgA = 0.0f;
+        float abA = 0.0f; float bbA = 0.0f; float cbA = 0.0f;
+        float aaA = 0.0f; float baA = 0.0f; float caA = 0.0f;
+        float diwdx = 0.0f;
+        float drdx = 0.0f;
+        float dgdx = 0.0f;
+        float dbdx = 0.0f;
+        if (!constColor && !writeIds) {
+            aw = f[3]; bw = f[11]; cw = f[19];
+            ar = f[4]; ag = f[5]; ab = f[6]; aa = f[7];
+            br = f[12]; bg = f[13]; bb = f[14]; ba = f[15];
+            cr = f[20]; cg = f[21]; cb = f[22]; ca = f[23];
+            allOpaqueAlpha = (aa == aw && ba == bw && ca == cw);
+            allPositiveAlpha = allOpaqueAlpha || (aa > 0.0f && ba > 0.0f && ca > 0.0f);
+            if (!blend) {
+                awA = aw * invArea; bwA = bw * invArea; cwA = cw * invArea;
+                arA = ar * invArea; brA = br * invArea; crA = cr * invArea;
+                agA = ag * invArea; bgA = bg * invArea; cgA = cg * invArea;
+                abA = ab * invArea; bbA = bb * invArea; cbA = cb * invArea;
+                if (!allPositiveAlpha) {
+                    aaA = aa * invArea; baA = ba * invArea; caA = ca * invArea;
+                }
+                if (allOpaqueAlpha) {
+                    diwdx = -(k0 * awA + k1 * bwA + k2 * cwA);
+                    drdx = -(k0 * arA + k1 * brA + k2 * crA);
+                    dgdx = -(k0 * agA + k1 * bgA + k2 * cgA);
+                    dbdx = -(k0 * abA + k1 * bbA + k2 * cbA);
+                }
+            }
+        }
+        bool fastIds = writeIds && depthTest;
+        bool fastOpaqueGouraud = !writeIds && !constColor && !blend && depthTest && depthWrite;
+        bool fastBlend = !writeIds && !constColor && blend && depthTest;
+        float px0 = (float)x0 + 0.5f;
+        Vector128 vEid = fastIds ? Vector128.Create(eid) : default;
+
+        for (int y = y0; y < y1; y = y + 1) {
+            float py = (float)y + 0.5f;
+            float c0 = h0 * (py - p0y) + k0 * p0x;
+            float c1 = h1 * (py - p1y) + k1 * p1x;
+            float c2 = h2 * (py - p2y) + k2 * p2x;
+            float w0 = c0 - k0 * px0;
+            float w1 = c1 - k1 * px0;
+            float w2 = c2 - k2 * px0;
+            int xs = x0;
+            int xe = x1;
+            if (narrowRows && (!RowSpan(w0, e0dx, x0, ref xs, ref xe) || !RowSpan(w1, e1dx, x0, ref xs, ref xe)
+                || !RowSpan(w2, e2dx, x0, ref xs, ref xe))) {
+                continue;
+            }
+            int row = y * W;
+            nint rowHiZ = bandHiZ != 0 ? (bandHiZ + (nint)(((y - bandYs) * chunksPerRow) * 8)) : (nint)0;
+            float zBase = c0 * azA + c1 * bzA + c2 * czA;
+            int inXs = xe;
+            int inXe = xe;
+            if (narrowRows && xe - xs >= 8) {
+                int candL = xs + 2;
+                int candR = xe - 2;
+                float fxL = (float)candL + 0.5f;
+                float fxR = (float)(candR - 1) + 0.5f;
+                if (c0 - k0 * fxL >= 0.0f && c1 - k1 * fxL >= 0.0f && c2 - k2 * fxL >= 0.0f
+                    && c0 - k0 * fxR >= 0.0f && c1 - k1 * fxR >= 0.0f && c2 - k2 * fxR >= 0.0f) {
+                    inXs = candL;
+                    inXe = candR;
+                }
+            }
+            if (fastIds) {
+                int leftEnd = inXs < xe ? inXs : xe;
+                for (int side = 0; side < 2; side = side + 1) {
+                    if (side == 1) {
+                        if (inXs >= inXe) { break; }
+                        written = written + ExecTriInteriorSimd(idPtr, depthPtr, rowHiZ, row, inXs, inXe, zBase, dzdx, vEid, (uint)eid);
+                    }
+                    int sx = side == 0 ? xs : inXe; int ex = side == 0 ? leftEnd : xe;
+                    for (int x = sx; x < ex; x = x + 1) {
+                        float pxc = (float)x + 0.5f;
+                        w0 = c0 - k0 * pxc; if (w0 < 0.0f) { continue; }
+                        w1 = c1 - k1 * pxc; if (w1 < 0.0f) { continue; }
+                        w2 = c2 - k2 * pxc; if (w2 < 0.0f) { continue; }
+                        float z = zBase + dzdx * pxc; int o = row + x;
+                        if (z <= 1.0f && z < depth[o]) {
+                            ids[o] = eid; depth[o] = z;
+                            if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); }
+                            written = written + 1L;
+                        }
+                    }
+                }
+            } else if (fastOpaqueGouraud) {
+                int leftEnd = inXs < xe ? inXs : xe;
+                for (int side = 0; side < 2; side = side + 1) {
+                    if (side == 1) {
+                        if (inXs >= inXe) { break; }
+                        if (allOpaqueAlpha && inXe - inXs >= 4) {
+                            written = written + ExecTriGouraudSimd(colorPtr, depthPtr, rowHiZ, row, inXs, inXe, zBase, dzdx,
+                                c0 * awA + c1 * bwA + c2 * cwA, diwdx, c0 * arA + c1 * brA + c2 * crA, drdx,
+                                c0 * agA + c1 * bgA + c2 * cgA, dgdx, c0 * abA + c1 * bbA + c2 * cbA, dbdx);
+                        } else if (allPositiveAlpha && inXe - inXs >= 8) {
+                            int x = inXs;
+                            float zL = zBase + dzdx * ((float)inXs + 0.5f);
+                            float zR = zBase + dzdx * ((float)(inXe - 1) + 0.5f);
+                            if (zL <= 1.0f && zR <= 1.0f) {
+                                Vector128 vZBase = Vector128.Create(zBase); Vector128 vDzDx = Vector128.Create(dzdx);
+                                Vector128 vC0 = Vector128.Create(c0); Vector128 vC1 = Vector128.Create(c1); Vector128 vC2 = Vector128.Create(c2);
+                                Vector128 vK0 = Vector128.Create(k0); Vector128 vK1 = Vector128.Create(k1); Vector128 vK2 = Vector128.Create(k2);
+                                Vector128 vAwA = Vector128.Create(awA); Vector128 vBwA = Vector128.Create(bwA); Vector128 vCwA = Vector128.Create(cwA);
+                                Vector128 vArA = Vector128.Create(arA); Vector128 vBrA = Vector128.Create(brA); Vector128 vCrA = Vector128.Create(crA);
+                                Vector128 vAgA = Vector128.Create(agA); Vector128 vBgA = Vector128.Create(bgA); Vector128 vCgA = Vector128.Create(cgA);
+                                Vector128 vAbA = Vector128.Create(abA); Vector128 vBbA = Vector128.Create(bbA); Vector128 vCbA = Vector128.Create(cbA);
+                                float pxS = (float)inXs + 0.5f;
+                                Vector128 vPx = Vector128.Create(pxS, pxS + 1.0f, pxS + 2.0f, pxS + 3.0f);
+                                Vector128 vStep4 = Vector128.Create(4.0f);
+                                int lim4 = inXe - 3;
+                                while (x < lim4) {
+                                    if (rowHiZ != 0 && x <= inXe - 16) {
+                                        float z0 = zBase + dzdx * ((float)x + 0.5f);
+                                        float z15 = zBase + dzdx * ((float)(x + 15) + 0.5f);
+                                        float triMin = (dzdx >= 0.0f ? z0 : z15) - 1e-5f;
+                                        int hc0 = x >> HiZShift; int hc1 = (x + 15) >> HiZShift;
+                                        float bMax = NativeMemory.At<float>(rowHiZ, (long)(hc0 * 2 + 1));
+                                        if (hc1 != hc0) {
+                                            float m1 = NativeMemory.At<float>(rowHiZ, (long)(hc1 * 2 + 1));
+                                            if (m1 > bMax) { bMax = m1; }
+                                        }
+                                        if (triMin >= bMax) {
+                                            vPx = Vector128.AddFloat(vPx, Vector128.Create(16.0f));
+                                            x = x + 16; continue;
+                                        }
+                                    }
+                                    Vector128 vz = Vector128.AddFloat(vZBase, Vector128.Multiply(vDzDx, vPx));
+                                    long off4 = (long)(row + x);
+                                    nint dAddr = depthPtr + (nint)(off4 * 4L);
+                                    Vector128 vd = Vector128.Load(dAddr);
+                                    int zMask = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd)) & 0x8888;
+                                    if (zMask == 0x8888) {
+                                        written = written + ShadePosAlphaAll4(colorPtr + (nint)(off4 * 4L), dAddr, rowHiZ, x, dzdx, vz, vPx,
+                                            vC0, vK0, vC1, vK1, vC2, vK2, vAwA, vBwA, vCwA, vArA, vBrA, vCrA, vAgA, vBgA, vCgA, vAbA, vBbA, vCbA);
+                                    } else if (zMask != 0) {
+                                        for (int lane = 0; lane < 4; lane = lane + 1) {
+                                            if ((zMask & (8 << (lane * 4))) != 0) {
+                                                int px = x + lane; float pxc = (float)px + 0.5f;
+                                                float z = zBase + dzdx * pxc; long off = off4 + (long)lane;
+                                                w0 = c0 - k0 * pxc; w1 = c1 - k1 * pxc; w2 = c2 - k2 * pxc;
+                                                float iw = w0 * awA + w1 * bwA + w2 * cwA;
+                                                if (iw > 1e-30f) {
+                                                    float rw = 1.0f / iw;
+                                                    NativeMemory.At<uint>(colorPtr, off) = PackOpaque((w0 * arA + w1 * brA + w2 * crA) * rw, (w0 * agA + w1 * bgA + w2 * cgA) * rw, (w0 * abA + w1 * bbA + w2 * cbA) * rw);
+                                                    NativeMemory.At<float>(depthPtr, off) = z;
+                                                    if (rowHiZ != 0) { LowerHiZMin(rowHiZ, px >> HiZShift, z); }
+                                                    written = written + 1L;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    vPx = Vector128.AddFloat(vPx, vStep4);
+                                    x = x + 4;
+                                }
+                            }
+                            for (; x < inXe; x = x + 1) {
+                                float pxc = (float)x + 0.5f; float z = zBase + dzdx * pxc; int o = row + x;
+                                if (z <= 1.0f && z < depth[o]) {
+                                    w0 = c0 - k0 * pxc; w1 = c1 - k1 * pxc; w2 = c2 - k2 * pxc;
+                                    float iw = w0 * awA + w1 * bwA + w2 * cwA;
+                                    if (iw > 1e-30f) {
+                                        float rw = 1.0f / iw;
+                                        color[o] = PackOpaque((w0 * arA + w1 * brA + w2 * crA) * rw, (w0 * agA + w1 * bgA + w2 * cgA) * rw, (w0 * abA + w1 * bbA + w2 * cbA) * rw);
+                                        depth[o] = z; if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); }
+                                        written = written + 1L;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (int x = inXs; x < inXe; x = x + 1) {
+                                float pxc = (float)x + 0.5f; float z = zBase + dzdx * pxc; int o = row + x;
+                                if (z <= 1.0f && z < depth[o]) {
+                                    w0 = c0 - k0 * pxc; w1 = c1 - k1 * pxc; w2 = c2 - k2 * pxc;
+                                    float iw = w0 * awA + w1 * bwA + w2 * cwA; float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                                    if (allPositiveAlpha ? (rw > 0.0f) : ((w0 * aaA + w1 * baA + w2 * caA) * rw > 0.0f)) {
+                                        color[o] = PackOpaque((w0 * arA + w1 * brA + w2 * crA) * rw, (w0 * agA + w1 * bgA + w2 * cgA) * rw, (w0 * abA + w1 * bbA + w2 * cbA) * rw);
+                                        depth[o] = z; if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); }
+                                        written = written + 1L;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    int sx = side == 0 ? xs : inXe; int ex = side == 0 ? leftEnd : xe;
+                    for (int x = sx; x < ex; x = x + 1) {
+                        float pxc = (float)x + 0.5f;
+                        w0 = c0 - k0 * pxc; if (w0 < 0.0f) { continue; }
+                        w1 = c1 - k1 * pxc; if (w1 < 0.0f) { continue; }
+                        w2 = c2 - k2 * pxc; if (w2 < 0.0f) { continue; }
+                        float z = zBase + dzdx * pxc; int o = row + x;
+                        if (z <= 1.0f && z < depth[o]) {
+                            float iw = w0 * awA + w1 * bwA + w2 * cwA; float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                            if (allPositiveAlpha ? (rw > 0.0f) : ((w0 * aaA + w1 * baA + w2 * caA) * rw > 0.0f)) {
+                                color[o] = PackOpaque((w0 * arA + w1 * brA + w2 * crA) * rw, (w0 * agA + w1 * bgA + w2 * cgA) * rw, (w0 * abA + w1 * bbA + w2 * cbA) * rw);
+                                depth[o] = z; if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); }
+                                written = written + 1L;
+                            }
+                        }
+                    }
+                }
+            } else if (fastBlend) {
+                int leftEnd = inXs < xe ? inXs : xe;
+                for (int side = 0; side < 2; side = side + 1) {
+                    if (side == 1) {
+                        if (inXs >= inXe) { break; }
+                        if (inXe - inXs >= 8) {
+                            written = written + ExecTriBlendInterior(colorPtr, depthPtr, rowHiZ, row, inXs, inXe, depthWrite,
+                                zBase, dzdx, invArea, c0, k0, c1, k1, c2, k2, az, bz, cz, aw, bw, cw, ar, br, cr, ag, bg, cg, ab, bb, cb, aa, ba, ca);
+                        } else {
+                            for (int x = inXs; x < inXe; x = x + 1) {
+                                float pxc = (float)x + 0.5f;
+                                float l0 = (c0 - k0 * pxc) * invArea; float l1 = (c1 - k1 * pxc) * invArea; float l2 = (c2 - k2 * pxc) * invArea;
+                                float z = l0 * az + l1 * bz + l2 * cz; long off = (long)(row + x);
+                                if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
+                                    float iw = l0 * aw + l1 * bw + l2 * cw; float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                                    float fa = (l0 * aa + l1 * ba + l2 * ca) * rw;
+                                    if (fa > 0.0f) {
+                                        NativeMemory.At<uint>(colorPtr, off) = BlendOver(NativeMemory.At<uint>(colorPtr, off), (l0 * ar + l1 * br + l2 * cr) * rw, (l0 * ag + l1 * bg + l2 * cg) * rw, (l0 * ab + l1 * bb + l2 * cb) * rw, fa);
+                                        if (depthWrite) { NativeMemory.At<float>(depthPtr, off) = z; if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); } }
+                                        written = written + 1L;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    int sx = side == 0 ? xs : inXe; int ex = side == 0 ? leftEnd : xe;
+                    for (int x = sx; x < ex; x = x + 1) {
+                        float pxc = (float)x + 0.5f;
+                        w0 = c0 - k0 * pxc; if (w0 < 0.0f) { continue; }
+                        w1 = c1 - k1 * pxc; if (w1 < 0.0f) { continue; }
+                        w2 = c2 - k2 * pxc; if (w2 < 0.0f) { continue; }
+                        float l0 = w0 * invArea; float l1 = w1 * invArea; float l2 = w2 * invArea;
+                        float z = l0 * az + l1 * bz + l2 * cz; long off = (long)(row + x);
+                        if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
+                            float iw = l0 * aw + l1 * bw + l2 * cw; float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                            float fa = (l0 * aa + l1 * ba + l2 * ca) * rw;
+                            if (fa > 0.0f) {
+                                NativeMemory.At<uint>(colorPtr, off) = BlendOver(NativeMemory.At<uint>(colorPtr, off), (l0 * ar + l1 * br + l2 * cr) * rw, (l0 * ag + l1 * bg + l2 * cg) * rw, (l0 * ab + l1 * bb + l2 * cb) * rw, fa);
+                                if (depthWrite) { NativeMemory.At<float>(depthPtr, off) = z; if (rowHiZ != 0) { LowerHiZMin(rowHiZ, x >> HiZShift, z); } }
+                                written = written + 1L;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int x = xs; x < xe; x = x + 1) {
+                    float pxc = (float)x + 0.5f;
+                    w0 = c0 - k0 * pxc;
+                    if (w0 < 0.0f) { continue; }
+                    w1 = c1 - k1 * pxc;
+                    if (w1 < 0.0f) { continue; }
+                    w2 = c2 - k2 * pxc;
+                    if (w2 < 0.0f) { continue; }
+                    float l0 = w0 * invArea;
+                    float l1 = w1 * invArea;
+                    float l2 = w2 * invArea;
+                    float z = l0 * az + l1 * bz + l2 * cz;
+                    int o = row + x;
+                    if (z <= 1.0f && (!depthTest || z < depth[o])) {
+                        if (writeIds) {
+                            ids[o] = eid;
+                            depth[o] = z;
+                            if (rowHiZ != 0) { UpdateHiZScalar(rowHiZ, x >> HiZShift, z, depthTest); }
+                            written = written + 1L;
+                        } else if (constColor) {
+                            color[o] = constPacked;
+                            if (depthWrite) {
+                                depth[o] = z;
+                                if (rowHiZ != 0) { UpdateHiZScalar(rowHiZ, x >> HiZShift, z, depthTest); }
+                            }
+                            written = written + 1L;
+                        } else {
+                            float iw = l0 * aw + l1 * bw + l2 * cw;
+                            float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                            float fa = (l0 * aa + l1 * ba + l2 * ca) * rw;
+                            if (fa > 0.0f) {
+                                float fr = (l0 * ar + l1 * br + l2 * cr) * rw;
+                                float fg = (l0 * ag + l1 * bg + l2 * cg) * rw;
+                                float fb = (l0 * ab + l1 * bb + l2 * cb) * rw;
+                                color[o] = blend ? BlendOver(color[o], fr, fg, fb, fa) : PackOpaque(fr, fg, fb);
+                                if (depthWrite) {
+                                    depth[o] = z;
+                                    if (rowHiZ != 0) { UpdateHiZScalar(rowHiZ, x >> HiZShift, z, depthTest); }
+                                }
+                                written = written + 1L;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return written;
+    }
+
+    // 安全内区间 [inXs, inXe) 上的增量 SIMD 深度测试与常量写回（融合 16px L1 双极值 Hi-Z 早拒与零读快路径）。
+}
