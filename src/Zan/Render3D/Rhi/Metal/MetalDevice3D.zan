@@ -18,7 +18,7 @@ internal sealed class MtlBufferEntry {
     public bool Shared;
 }
 
-public sealed class MetalDevice3D : IGpuComputeDevice3D {
+public sealed class MetalDevice3D : IGpuComputeDevice3D, IDisposable {
     private const int FastBufCap = 4096;
     private GpuCapabilities3D caps;
     private bool ready;
@@ -54,9 +54,11 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D {
     private static nint RegSel(string name) {
         nint p = Marshal.StringToHGlobalUtf8(name);
         if (p == (nint)0) { return (nint)0; }
-        nint s = NativeMemory.Invoke<nint>(fnSelRegister, p);
-        Marshal.FreeHGlobal(p);
-        return s;
+        try {
+            return NativeMemory.Invoke<nint>(fnSelRegister, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
     }
 
     private static bool LoadMetal() {
@@ -137,35 +139,35 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D {
         if (!LoadMetal()) { return false; }
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
         nint dev = (nint)0;
-        if (sharedMtlDevice != (nint)0) {
-            dev = NativeMemory.Invoke<nint>(fnSend, sharedMtlDevice, selRetain);
-        } else {
-            dev = NativeMemory.Invoke<nint>(fnCreateDevice);
-        }
-        if (dev == (nint)0) {
-            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
-            return false;
-        }
-        nint q = NativeMemory.Invoke<nint>(fnSend, dev, selNewCmdQueue);
-        if (q == (nint)0) {
-            NativeMemory.InvokeVoid(fnSend, dev, selRelease);
-            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
-            return false;
-        }
-        this.mtlDevice = dev;
-        this.cmdQueue = q;
-
+        bool adopted = false;
         string gpuName = "Apple Metal GPU";
-        nint nsName = NativeMemory.Invoke<nint>(fnSend, dev, selName);
-        if (nsName != (nint)0) {
-            nint utf8 = NativeMemory.Invoke<nint>(fnSend, nsName, selUtf8String);
-            if (utf8 != (nint)0) {
-                string? s = Marshal.PtrToStringUtf8(utf8);
-                if (s != null && s.Length > 0) { gpuName = s; }
+        ulong vram = 0UL;
+        try {
+            if (sharedMtlDevice != (nint)0) {
+                dev = NativeMemory.Invoke<nint>(fnSend, sharedMtlDevice, selRetain);
+            } else {
+                dev = NativeMemory.Invoke<nint>(fnCreateDevice);
             }
+            if (dev == (nint)0) { return false; }
+            nint q = NativeMemory.Invoke<nint>(fnSend, dev, selNewCmdQueue);
+            if (q == (nint)0) { return false; }
+            this.mtlDevice = dev;
+            this.cmdQueue = q;
+            adopted = true;
+
+            nint nsName = NativeMemory.Invoke<nint>(fnSend, dev, selName);
+            if (nsName != (nint)0) {
+                nint utf8 = NativeMemory.Invoke<nint>(fnSend, nsName, selUtf8String);
+                if (utf8 != (nint)0) {
+                    string? s = Marshal.PtrToStringUtf8(utf8);
+                    if (s != null && s.Length > 0) { gpuName = s; }
+                }
+            }
+            vram = NativeMemory.Invoke<ulong>(fnSend, dev, selRecMaxWorkSet);
+        } finally {
+            if (!adopted && dev != (nint)0) { NativeMemory.InvokeVoid(fnSend, dev, selRelease); }
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
         }
-        ulong vram = NativeMemory.Invoke<ulong>(fnSend, dev, selRecMaxWorkSet);
-        if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
 
         this.caps.Backend = GpuBackendKind3D.Metal;
         this.caps.RendererName = gpuName;
@@ -269,21 +271,24 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D {
         }
         if (srcOffset > src.Size - sizeBytes || dstOffset > dst.Size - sizeBytes) { return false; }
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
-        nint cb = NativeMemory.Invoke<nint>(fnSend, this.cmdQueue, selCommandBuffer);
-        bool ok = false;
-        if (cb != (nint)0) {
-            nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selBlitCmdEncoder);
-            if (enc != (nint)0) {
-                NativeMemory.InvokeVoid(fnSend, enc, selCopyFromBuf,
-                    src.BufferObj, (ulong)srcOffset, dst.BufferObj, (ulong)dstOffset, (ulong)sizeBytes);
-                NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
-                NativeMemory.InvokeVoid(fnSend, cb, selCommit);
-                NativeMemory.InvokeVoid(fnSend, cb, selWaitUntilCompleted);
-                ok = true;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.cmdQueue, selCommandBuffer);
+            bool ok = false;
+            if (cb != (nint)0) {
+                nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selBlitCmdEncoder);
+                if (enc != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, enc, selCopyFromBuf,
+                        src.BufferObj, (ulong)srcOffset, dst.BufferObj, (ulong)dstOffset, (ulong)sizeBytes);
+                    NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    NativeMemory.InvokeVoid(fnSend, cb, selWaitUntilCompleted);
+                    ok = true;
+                }
             }
+            return ok;
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
         }
-        if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
-        return ok;
 #else
         return false;
 #endif

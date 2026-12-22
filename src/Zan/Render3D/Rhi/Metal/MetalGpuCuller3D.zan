@@ -7,7 +7,7 @@ using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Rhi.Metal;
 
-public sealed class MetalGpuCuller3D {
+public sealed class MetalGpuCuller3D : IDisposable {
     public const int InstanceStrideBytes = 80;
     public const int SphereStrideBytes = 16;
     public const int MaxInstances = 65536;
@@ -17,6 +17,8 @@ public sealed class MetalGpuCuller3D {
     private bool ready;
     private nint library;
     private nint computePso;
+    private nint fnSend;
+    private nint selRel;
     private long cbBuf;
     private long srcInstBuf;
     private long sphereBuf;
@@ -51,6 +53,28 @@ public sealed class MetalGpuCuller3D {
              + "}\n";
     }
 
+#if (MACOS || IOS) && ARM64
+    private static nint LookupSel(nint fnSelReg, string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnSelReg, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static nint MakeUtf8NsString(nint fnSend, nint clsStr, nint selStr, string text) {
+        nint p = Marshal.StringToHGlobalUtf8(text);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnSend, clsStr, selStr, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+#endif
+
     public bool Initialize(int maxInstanceCapacity) {
 #if (MACOS || IOS) && ARM64
         if (this.mtl == null || !this.mtl.IsReady) { return false; }
@@ -62,43 +86,60 @@ public sealed class MetalGpuCuller3D {
         nint fnSend = Interop.Symbol(objc, "objc_msgSend");
         nint fnGetCls = Interop.Symbol(objc, "objc_getClass");
         nint fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        nint fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        nint fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnSend == (nint)0 || fnGetCls == (nint)0 || fnSelReg == (nint)0) { return false; }
+
+        nint clsStr = (nint)0;
         nint pCls = Marshal.StringToHGlobalUtf8("NSString");
-        nint clsStr = NativeMemory.Invoke<nint>(fnGetCls, pCls); Marshal.FreeHGlobal(pCls);
-        nint pS1 = Marshal.StringToHGlobalUtf8("stringWithUTF8String:");
-        nint selStr = NativeMemory.Invoke<nint>(fnSelReg, pS1); Marshal.FreeHGlobal(pS1);
-        nint pS2 = Marshal.StringToHGlobalUtf8("newLibraryWithSource:options:error:");
-        nint selLib = NativeMemory.Invoke<nint>(fnSelReg, pS2); Marshal.FreeHGlobal(pS2);
-        nint pS3 = Marshal.StringToHGlobalUtf8("newFunctionWithName:");
-        nint selFn = NativeMemory.Invoke<nint>(fnSelReg, pS3); Marshal.FreeHGlobal(pS3);
-        nint pS4 = Marshal.StringToHGlobalUtf8("newComputePipelineStateWithFunction:error:");
-        nint selCpso = NativeMemory.Invoke<nint>(fnSelReg, pS4); Marshal.FreeHGlobal(pS4);
-        nint pS5 = Marshal.StringToHGlobalUtf8("release");
-        nint selRel = NativeMemory.Invoke<nint>(fnSelReg, pS5); Marshal.FreeHGlobal(pS5);
-
-        nint pSrc = Marshal.StringToHGlobalUtf8(BuildCullMsl());
-        nint nsSrc = NativeMemory.Invoke<nint>(fnSend, clsStr, selStr, pSrc); Marshal.FreeHGlobal(pSrc);
-        nint err = (nint)0;
-        this.library = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selLib, nsSrc, (nint)0, ref err);
-        if (this.library == (nint)0) { return false; }
-
-        nint pEnt = Marshal.StringToHGlobalUtf8("CullMain");
-        nint nsEnt = NativeMemory.Invoke<nint>(fnSend, clsStr, selStr, pEnt); Marshal.FreeHGlobal(pEnt);
-        nint fn = NativeMemory.Invoke<nint>(fnSend, this.library, selFn, nsEnt);
-        if (fn != (nint)0) {
-            nint pErr = (nint)0;
-            this.computePso = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selCpso, fn, ref pErr);
-            NativeMemory.InvokeVoid(fnSend, fn, selRel);
+        if (pCls == (nint)0) { return false; }
+        try {
+            clsStr = NativeMemory.Invoke<nint>(fnGetCls, pCls);
+        } finally {
+            Marshal.FreeHGlobal(pCls);
         }
-        this.cbBuf = this.mtl.CreateBuffer(256L, GpuBufferUsage3D.Upload);
-        this.srcInstBuf = this.mtl.CreateBuffer((long)this.maxCap * (long)InstanceStrideBytes, GpuBufferUsage3D.Upload);
-        this.sphereBuf = this.mtl.CreateBuffer((long)this.maxCap * (long)SphereStrideBytes, GpuBufferUsage3D.Upload);
-        this.visInstBuf = this.mtl.CreateBuffer((long)this.maxCap * (long)InstanceStrideBytes, GpuBufferUsage3D.Upload);
-        this.argsBuf = this.mtl.CreateBuffer(64L, GpuBufferUsage3D.Upload);
-        if (this.computePso == (nint)0 || this.cbBuf == 0L || this.srcInstBuf == 0L || this.sphereBuf == 0L || this.visInstBuf == 0L || this.argsBuf == 0L) {
-            this.Dispose(); return false;
+        nint selStr = LookupSel(fnSelReg, "stringWithUTF8String:");
+        nint selLib = LookupSel(fnSelReg, "newLibraryWithSource:options:error:");
+        nint selFn = LookupSel(fnSelReg, "newFunctionWithName:");
+        nint selCpso = LookupSel(fnSelReg, "newComputePipelineStateWithFunction:error:");
+        nint selRel = LookupSel(fnSelReg, "release");
+        if (clsStr == (nint)0 || selStr == (nint)0 || selLib == (nint)0 || selFn == (nint)0 || selCpso == (nint)0 || selRel == (nint)0) {
+            return false;
         }
-        this.ready = true;
-        return true;
+        this.fnSend = fnSend;
+        this.selRel = selRel;
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint fn = (nint)0;
+        bool adopted = false;
+        try {
+            nint nsSrc = MakeUtf8NsString(fnSend, clsStr, selStr, BuildCullMsl());
+            nint err = (nint)0;
+            this.library = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selLib, nsSrc, (nint)0, ref err);
+            if (this.library == (nint)0) { return false; }
+
+            nint nsEnt = MakeUtf8NsString(fnSend, clsStr, selStr, "CullMain");
+            fn = NativeMemory.Invoke<nint>(fnSend, this.library, selFn, nsEnt);
+            if (fn != (nint)0) {
+                nint pErr = (nint)0;
+                this.computePso = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selCpso, fn, ref pErr);
+            }
+            this.cbBuf = this.mtl.CreateBuffer(256L, GpuBufferUsage3D.Upload);
+            this.srcInstBuf = this.mtl.CreateBuffer((long)this.maxCap * (long)InstanceStrideBytes, GpuBufferUsage3D.Upload);
+            this.sphereBuf = this.mtl.CreateBuffer((long)this.maxCap * (long)SphereStrideBytes, GpuBufferUsage3D.Upload);
+            this.visInstBuf = this.mtl.CreateBuffer((long)this.maxCap * (long)InstanceStrideBytes, GpuBufferUsage3D.Upload);
+            this.argsBuf = this.mtl.CreateBuffer(64L, GpuBufferUsage3D.Upload);
+            if (this.computePso == (nint)0 || this.cbBuf == 0L || this.srcInstBuf == 0L || this.sphereBuf == 0L || this.visInstBuf == 0L || this.argsBuf == 0L) {
+                return false;
+            }
+            this.ready = true;
+            adopted = true;
+            return true;
+        } finally {
+            if (fn != (nint)0) { NativeMemory.InvokeVoid(fnSend, fn, selRel); }
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            if (!adopted) { this.Dispose(); }
+        }
 #else
         return false;
 #endif
@@ -112,6 +153,14 @@ public sealed class MetalGpuCuller3D {
             if (this.srcInstBuf != 0L) { this.mtl.DestroyBuffer(this.srcInstBuf); this.srcInstBuf = 0L; }
             if (this.cbBuf != 0L) { this.mtl.DestroyBuffer(this.cbBuf); this.cbBuf = 0L; }
         }
+#if (MACOS || IOS) && ARM64
+        if (this.computePso != (nint)0 && this.fnSend != (nint)0 && this.selRel != (nint)0) {
+            NativeMemory.InvokeVoid(this.fnSend, this.computePso, this.selRel);
+        }
+        if (this.library != (nint)0 && this.fnSend != (nint)0 && this.selRel != (nint)0) {
+            NativeMemory.InvokeVoid(this.fnSend, this.library, this.selRel);
+        }
+#endif
         this.computePso = (nint)0;
         this.library = (nint)0;
         this.ready = false;

@@ -1521,6 +1521,7 @@ public sealed class UniversalMasterRenderer3D {
         resourceState = 0u;
         flipY = false;
         if (!this.ready || this.width <= 0 || this.height <= 0) { return false; }
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null && this.mtlShadow != null) {
             nint tex = this.mtlShadow.ColorTextureObj;
             if (tex == (nint)0) { return false; }
@@ -1530,6 +1531,8 @@ public sealed class UniversalMasterRenderer3D {
             nativeTexture = tex;
             return true;
         }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null) {
             nint res = (nint)0;
             uint st = 0x8u;
@@ -1550,6 +1553,7 @@ public sealed class UniversalMasterRenderer3D {
             resourceState = st;
             return true;
         }
+#endif
         return false;
     }
 

@@ -20,7 +20,7 @@ public static class GpuBufferUsage3D {
     public const int DeviceLocal = 32;
 }
 
-public interface IGpuComputeDevice3D {
+public interface IGpuComputeDevice3D : IDisposable {
     GpuBackendKind3D BackendKind { get; }
     GpuCapabilities3D Capabilities { get; }
     bool IsReady { get; }

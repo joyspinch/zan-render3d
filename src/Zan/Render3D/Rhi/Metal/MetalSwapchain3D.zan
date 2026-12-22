@@ -11,7 +11,7 @@ using System.Runtime.InteropServices;
 
 namespace Zan.Render3D.Rhi.Metal;
 
-public sealed class MetalSwapchain3D {
+public sealed class MetalSwapchain3D : IDisposable {
     private MetalDevice3D mtl;
     private nint metalLayer;
     private int width;
@@ -41,9 +41,11 @@ public sealed class MetalSwapchain3D {
     private static nint RegSel(string name) {
         nint p = Marshal.StringToHGlobalUtf8(name);
         if (p == (nint)0) { return (nint)0; }
-        nint s = NativeMemory.Invoke<nint>(fnSelReg, p);
-        Marshal.FreeHGlobal(p);
-        return s;
+        try {
+            return NativeMemory.Invoke<nint>(fnSelReg, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
     }
 
     private static bool LoadSelectors() {
@@ -92,12 +94,15 @@ public sealed class MetalSwapchain3D {
         this.height = targetHeight;
 
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
-        NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetDevice, this.mtl.RawDevice);
-        NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetPixelFmt, 70UL); // MTLPixelFormatRGBA8Unorm
-        NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetFramebufferOnly, 0); // NO -> allow Blit dst
-        // CGSize = { double width, double height } -> ARM64 HFA in d0, d1
-        NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetDrawableSize, (double)this.width, (double)this.height);
-        if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        try {
+            NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetDevice, this.mtl.RawDevice);
+            NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetPixelFmt, 70UL); // MTLPixelFormatRGBA8Unorm
+            NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetFramebufferOnly, 0); // NO -> allow Blit dst
+            // CGSize = { double width, double height } -> ARM64 HFA in d0, d1
+            NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetDrawableSize, (double)this.width, (double)this.height);
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
 
         this.ready = true;
         return true;
@@ -112,8 +117,11 @@ public sealed class MetalSwapchain3D {
         this.width = newWidth;
         this.height = newHeight;
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
-        NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetDrawableSize, (double)this.width, (double)this.height);
-        if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        try {
+            NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetDrawableSize, (double)this.width, (double)this.height);
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
         return true;
 #else
         return false;
@@ -131,25 +139,28 @@ public sealed class MetalSwapchain3D {
             return false;
         }
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
-        nint drawable = NativeMemory.Invoke<nint>(fnSend, this.metalLayer, selNextDrawable);
-        bool ok = false;
-        if (drawable != (nint)0) {
-            nint dstTex = NativeMemory.Invoke<nint>(fnSend, drawable, selTexture);
-            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
-            if (dstTex != (nint)0 && cb != (nint)0) {
-                nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
-                if (enc != (nint)0) {
-                    NativeMemory.InvokeVoid(fnSend, enc, selCopyTex, srcTexObj, dstTex);
-                    NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
-                    NativeMemory.InvokeVoid(fnSend, cb, selPresentDrawable, drawable);
-                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
-                    this.presentCount = this.presentCount + 1L;
-                    ok = true;
+        try {
+            nint drawable = NativeMemory.Invoke<nint>(fnSend, this.metalLayer, selNextDrawable);
+            bool ok = false;
+            if (drawable != (nint)0) {
+                nint dstTex = NativeMemory.Invoke<nint>(fnSend, drawable, selTexture);
+                nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+                if (dstTex != (nint)0 && cb != (nint)0) {
+                    nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
+                    if (enc != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, enc, selCopyTex, srcTexObj, dstTex);
+                        NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+                        NativeMemory.InvokeVoid(fnSend, cb, selPresentDrawable, drawable);
+                        NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                        this.presentCount = this.presentCount + 1L;
+                        ok = true;
+                    }
                 }
             }
+            return ok;
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
         }
-        if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
-        return ok;
 #else
         return false;
 #endif

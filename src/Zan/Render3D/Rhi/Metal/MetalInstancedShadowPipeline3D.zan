@@ -42,7 +42,7 @@ public sealed class MetalShadowScene3D {
     }
 }
 
-public sealed class MetalInstancedShadowPipeline3D {
+public sealed class MetalInstancedShadowPipeline3D : IDisposable {
     public const int VertexStrideBytes = 48;
     public const int InstanceStrideBytes = 80;
     public const int MaxInstances = 65536;
@@ -138,25 +138,31 @@ public sealed class MetalInstancedShadowPipeline3D {
     private static nint RegSel(string name) {
         nint p = Marshal.StringToHGlobalUtf8(name);
         if (p == (nint)0) { return (nint)0; }
-        nint s = NativeMemory.Invoke<nint>(fnSelReg, p);
-        Marshal.FreeHGlobal(p);
-        return s;
+        try {
+            return NativeMemory.Invoke<nint>(fnSelReg, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
     }
 
     private static nint GetCls(string name) {
         nint p = Marshal.StringToHGlobalUtf8(name);
         if (p == (nint)0) { return (nint)0; }
-        nint c = NativeMemory.Invoke<nint>(fnGetClass, p);
-        Marshal.FreeHGlobal(p);
-        return c;
+        try {
+            return NativeMemory.Invoke<nint>(fnGetClass, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
     }
 
     private static nint MakeNsString(string text) {
         nint p = Marshal.StringToHGlobalUtf8(text);
         if (p == (nint)0) { return (nint)0; }
-        nint ns = NativeMemory.Invoke<nint>(fnSend, clsNsString, selStringUtf8, p);
-        Marshal.FreeHGlobal(p);
-        return ns;
+        try {
+            return NativeMemory.Invoke<nint>(fnSend, clsNsString, selStringUtf8, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
     }
 
     private static bool LoadSelectors() {
@@ -340,61 +346,68 @@ public sealed class MetalInstancedShadowPipeline3D {
 
         nint dev = this.mtl.RawDevice;
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint shVs = (nint)0;
+        nint ltVs = (nint)0;
+        nint ltPs = (nint)0;
+        nint shDesc = (nint)0;
+        nint ltDesc = (nint)0;
+        nint dsd = (nint)0;
+        try {
+            nint err = (nint)0;
+            nint lib = NativeMemory.Invoke<nint>(fnSend, dev, selNewLibSrc, MakeNsString(BuildInstancedShadowMsl()), (nint)0, ref err);
+            if (lib == (nint)0) { return false; }
+            this.library = lib;
 
-        nint err = (nint)0;
-        nint lib = NativeMemory.Invoke<nint>(fnSend, dev, selNewLibSrc, MakeNsString(BuildInstancedShadowMsl()), (nint)0, ref err);
-        if (lib == (nint)0) { if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); } return false; }
-        this.library = lib;
+            shVs = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("ShadowVS"));
+            ltVs = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("LitVS"));
+            ltPs = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("LitPS"));
 
-        nint shVs = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("ShadowVS"));
-        nint ltVs = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("LitVS"));
-        nint ltPs = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("LitPS"));
+            // Shadow Depth-Only PSO
+            shDesc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsRpd, selAlloc), selInit);
+            NativeMemory.InvokeVoid(fnSend, shDesc, selSetVertexFunc, shVs);
+            NativeMemory.InvokeVoid(fnSend, shDesc, selSetDepthFmt, 252UL);
+            nint shErr = (nint)0;
+            this.shadowPso = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, shDesc, ref shErr);
 
-        // Shadow Depth-Only PSO
-        nint shDesc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsRpd, selAlloc), selInit);
-        NativeMemory.InvokeVoid(fnSend, shDesc, selSetVertexFunc, shVs);
-        NativeMemory.InvokeVoid(fnSend, shDesc, selSetDepthFmt, 252UL);
-        nint shErr = (nint)0;
-        this.shadowPso = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, shDesc, ref shErr);
-        NativeMemory.InvokeVoid(fnSend, shDesc, selRelease);
+            // Lit PBR PSO
+            ltDesc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsRpd, selAlloc), selInit);
+            NativeMemory.InvokeVoid(fnSend, ltDesc, selSetVertexFunc, ltVs);
+            NativeMemory.InvokeVoid(fnSend, ltDesc, selSetFragFunc, ltPs);
+            nint ca0 = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, ltDesc, selColorAtts), selObjAtIdx, 0UL);
+            NativeMemory.InvokeVoid(fnSend, ca0, selSetPixelFmt, 70UL);
+            NativeMemory.InvokeVoid(fnSend, ltDesc, selSetDepthFmt, 252UL);
+            nint ltErr = (nint)0;
+            this.litPso = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, ltDesc, ref ltErr);
 
-        // Lit PBR PSO
-        nint ltDesc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsRpd, selAlloc), selInit);
-        NativeMemory.InvokeVoid(fnSend, ltDesc, selSetVertexFunc, ltVs);
-        NativeMemory.InvokeVoid(fnSend, ltDesc, selSetFragFunc, ltPs);
-        nint ca0 = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, ltDesc, selColorAtts), selObjAtIdx, 0UL);
-        NativeMemory.InvokeVoid(fnSend, ca0, selSetPixelFmt, 70UL);
-        NativeMemory.InvokeVoid(fnSend, ltDesc, selSetDepthFmt, 252UL);
-        nint ltErr = (nint)0;
-        this.litPso = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, ltDesc, ref ltErr);
-        NativeMemory.InvokeVoid(fnSend, ltDesc, selRelease);
-        if (shVs != (nint)0) { NativeMemory.InvokeVoid(fnSend, shVs, selRelease); }
-        if (ltVs != (nint)0) { NativeMemory.InvokeVoid(fnSend, ltVs, selRelease); }
-        if (ltPs != (nint)0) { NativeMemory.InvokeVoid(fnSend, ltPs, selRelease); }
+            dsd = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsDsd, selAlloc), selInit);
+            NativeMemory.InvokeVoid(fnSend, dsd, selSetDepthCmp, 3UL);
+            NativeMemory.InvokeVoid(fnSend, dsd, selSetDepthWrite, 1);
+            this.depthStencilState = NativeMemory.Invoke<nint>(fnSend, dev, selNewDss, dsd);
 
-        nint dsd = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsDsd, selAlloc), selInit);
-        NativeMemory.InvokeVoid(fnSend, dsd, selSetDepthCmp, 3UL);
-        NativeMemory.InvokeVoid(fnSend, dsd, selSetDepthWrite, 1);
-        this.depthStencilState = NativeMemory.Invoke<nint>(fnSend, dev, selNewDss, dsd);
-        NativeMemory.InvokeVoid(fnSend, dsd, selRelease);
+            // 主颜色附件使用 MTLStorageModePrivate (2UL) 启用 Apple GPU AFBC 无损帧缓冲压缩；CPU 回读按需走 Blit 暂存。
+            nint ctd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 70UL, (ulong)this.width, (ulong)this.height, 0);
+            NativeMemory.InvokeVoid(fnSend, ctd, selSetUsage, 5UL);
+            NativeMemory.InvokeVoid(fnSend, ctd, selSetStorageMode, 2UL);
+            this.colorTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, ctd);
 
-        // 主颜色附件使用 MTLStorageModePrivate (2UL) 启用 Apple GPU AFBC 无损帧缓冲压缩；CPU 回读按需走 Blit 暂存。
-        nint ctd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 70UL, (ulong)this.width, (ulong)this.height, 0);
-        NativeMemory.InvokeVoid(fnSend, ctd, selSetUsage, 5UL);
-        NativeMemory.InvokeVoid(fnSend, ctd, selSetStorageMode, 2UL);
-        this.colorTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, ctd);
+            nint dtd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 252UL, (ulong)this.width, (ulong)this.height, 0);
+            NativeMemory.InvokeVoid(fnSend, dtd, selSetUsage, 4UL);
+            NativeMemory.InvokeVoid(fnSend, dtd, selSetStorageMode, 2UL);
+            this.mainDepthTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, dtd);
 
-        nint dtd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 252UL, (ulong)this.width, (ulong)this.height, 0);
-        NativeMemory.InvokeVoid(fnSend, dtd, selSetUsage, 4UL);
-        NativeMemory.InvokeVoid(fnSend, dtd, selSetStorageMode, 2UL);
-        this.mainDepthTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, dtd);
-
-        nint std = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 252UL, (ulong)this.shadowSize, (ulong)this.shadowSize, 0);
-        NativeMemory.InvokeVoid(fnSend, std, selSetUsage, 5UL); // ShaderRead | RenderTarget
-        NativeMemory.InvokeVoid(fnSend, std, selSetStorageMode, 2UL);
-        this.shadowDepthTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, std);
-
-        if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            nint std = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 252UL, (ulong)this.shadowSize, (ulong)this.shadowSize, 0);
+            NativeMemory.InvokeVoid(fnSend, std, selSetUsage, 5UL); // ShaderRead | RenderTarget
+            NativeMemory.InvokeVoid(fnSend, std, selSetStorageMode, 2UL);
+            this.shadowDepthTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, std);
+        } finally {
+            if (dsd != (nint)0) { NativeMemory.InvokeVoid(fnSend, dsd, selRelease); }
+            if (ltDesc != (nint)0) { NativeMemory.InvokeVoid(fnSend, ltDesc, selRelease); }
+            if (shDesc != (nint)0) { NativeMemory.InvokeVoid(fnSend, shDesc, selRelease); }
+            if (ltPs != (nint)0) { NativeMemory.InvokeVoid(fnSend, ltPs, selRelease); }
+            if (ltVs != (nint)0) { NativeMemory.InvokeVoid(fnSend, ltVs, selRelease); }
+            if (shVs != (nint)0) { NativeMemory.InvokeVoid(fnSend, shVs, selRelease); }
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
 
         this.cbBuf = this.mtl.CreateBuffer(256L * (long)CbRing, GpuBufferUsage3D.Upload);
         this.instanceBuf = this.mtl.CreateBuffer((long)this.maxInstCap * (long)InstanceStrideBytes, GpuBufferUsage3D.Upload);
@@ -482,8 +495,9 @@ public sealed class MetalInstancedShadowPipeline3D {
             && SameMat16(this.lastLightVp, scene.LightViewProjColMajor);
 
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
-        nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
         bool ok = false;
+        try {
+        nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
         if (cb != (nint)0) {
             // Pass 1: Shadow Depth Pass（静态场景与光源下直接复用已落盘的 shadowDepthTex，省去 50% 几何与深度光栅负载）
             if (!reuseShadow) {
@@ -550,8 +564,10 @@ public sealed class MetalInstancedShadowPipeline3D {
                 ok = true;
             }
         }
-        if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
         return ok;
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
 #else
         return false;
 #endif
@@ -585,29 +601,34 @@ public sealed class MetalInstancedShadowPipeline3D {
         if (rbObj == (nint)0) { return false; }
 
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
-        nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+        nint originSize = (nint)0;
         bool copied = false;
-        if (cb != (nint)0) {
-            nint blit = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
-            if (blit != (nint)0) {
-                nint originSize = NativeMemory.Alloc(48);
-                NativeMemory.Write<ulong>(originSize + (nint)0,  0UL);
-                NativeMemory.Write<ulong>(originSize + (nint)8,  0UL);
-                NativeMemory.Write<ulong>(originSize + (nint)16, 0UL);
-                NativeMemory.Write<ulong>(originSize + (nint)24, (ulong)this.width);
-                NativeMemory.Write<ulong>(originSize + (nint)32, (ulong)this.height);
-                NativeMemory.Write<ulong>(originSize + (nint)40, 1UL);
-                NativeMemory.InvokeVoid(fnSend, blit, selCopyTexToBuf,
-                    this.colorTex, 0UL, 0UL, originSize, originSize + (nint)24,
-                    rbObj, 0UL, (ulong)(this.width * 4), (ulong)rbBytes);
-                NativeMemory.Free(originSize);
-                NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
-                NativeMemory.InvokeVoid(fnSend, cb, selCommit);
-                NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
-                copied = true;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                nint blit = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
+                if (blit != (nint)0) {
+                    originSize = NativeMemory.Alloc(48);
+                    if (originSize == (nint)0) { return false; }
+                    NativeMemory.Write<ulong>(originSize + (nint)0,  0UL);
+                    NativeMemory.Write<ulong>(originSize + (nint)8,  0UL);
+                    NativeMemory.Write<ulong>(originSize + (nint)16, 0UL);
+                    NativeMemory.Write<ulong>(originSize + (nint)24, (ulong)this.width);
+                    NativeMemory.Write<ulong>(originSize + (nint)32, (ulong)this.height);
+                    NativeMemory.Write<ulong>(originSize + (nint)40, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, blit, selCopyTexToBuf,
+                        this.colorTex, 0UL, 0UL, originSize, originSize + (nint)24,
+                        rbObj, 0UL, (ulong)(this.width * 4), (ulong)rbBytes);
+                    NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+                    copied = true;
+                }
             }
+        } finally {
+            if (originSize != (nint)0) { NativeMemory.Free(originSize); }
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
         }
-        if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
         if (!copied) { return false; }
         return this.mtl.ReadbackBuffer(this.readbackBuf, dstRgbaPtr, rbBytes, 0L);
 #else

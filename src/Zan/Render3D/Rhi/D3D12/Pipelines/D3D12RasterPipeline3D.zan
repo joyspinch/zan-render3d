@@ -326,7 +326,7 @@ public sealed class D3D12RasterPipeline3D {
     }
 
     // 单次 GPU 提交绘制多物体 PBR + 2D 纹理合批帧（按相邻的网格和纹理合并实例）。
-    public bool RenderFrame(List<D3D12DrawItem3D> items, float clearR, float clearG, float clearB, bool copyToReadback) {
+    public bool RenderFrame(List<D3D12DrawItem3D> items, float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
         if (!this.ready || items == null) { return false; }
         int drawCount = items.Count;
         RasterInstanceBuffer3D instances = this.AcquireInstances();
@@ -386,6 +386,7 @@ public sealed class D3D12RasterPipeline3D {
         NativeMemory.At<float>(clearCol, 0L) = clearR;
         NativeMemory.At<float>(clearCol, 1L) = clearG;
         NativeMemory.At<float>(clearCol, 2L) = clearB;
+        NativeMemory.At<float>(clearCol, 3L) = clearA;
         nint vp = this.frameScratch + (nint)16;
         nint sc = this.frameScratch + (nint)40;
         nint rtvArr = this.frameScratch + (nint)56;

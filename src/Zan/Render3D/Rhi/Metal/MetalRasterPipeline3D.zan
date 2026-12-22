@@ -594,7 +594,7 @@ public sealed class MetalRasterPipeline3D {
         return this.RenderFrame(list, clearR, clearG, clearB);
     }
 
-    public bool RenderFrame(List<MetalDrawItem3D> items, float clearR, float clearG, float clearB) {
+    public bool RenderFrame(List<MetalDrawItem3D> items, float clearR, float clearG, float clearB, float clearA = 1.0f) {
 #if (MACOS || IOS) && ARM64
         if (!this.ready || items == null) { return false; }
         int slot = this.cbIdx;
@@ -613,7 +613,7 @@ public sealed class MetalRasterPipeline3D {
             }
         }
 
-        NativeMemory.InvokeVoid(fnSend, this.passCa0, selSetClearColor, (double)clearR, (double)clearG, (double)clearB, 1.0);
+        NativeMemory.InvokeVoid(fnSend, this.passCa0, selSetClearColor, (double)clearR, (double)clearG, (double)clearB, (double)clearA);
 
         nint frameScratch = this.regionScratch + (nint)48;
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
