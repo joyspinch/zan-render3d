@@ -560,16 +560,24 @@ public sealed class UniversalInstancedShadowRenderer3D {
     }
 
     private void FreeMeshBuffers() {
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null && this.vkDev.IsReady) {
             if (this.gpuIb != 0L) { this.vkDev.DestroyBuffer(this.gpuIb); this.gpuIb = 0L; }
             if (this.gpuVb != 0L) { this.vkDev.DestroyBuffer(this.gpuVb); this.gpuVb = 0L; }
-        } else if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null && this.d3dDev.IsReady) {
+        }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null && this.d3dDev.IsReady) {
             if (this.gpuIb != 0L) { this.d3dDev.DestroyBuffer(this.gpuIb); this.gpuIb = 0L; }
             if (this.gpuVb != 0L) { this.d3dDev.DestroyBuffer(this.gpuVb); this.gpuVb = 0L; }
-        } else if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null && this.mtlDev.IsReady) {
+        }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null && this.mtlDev.IsReady) {
             if (this.gpuIb != 0L) { this.mtlDev.DestroyBuffer(this.gpuIb); this.gpuIb = 0L; }
             if (this.gpuVb != 0L) { this.mtlDev.DestroyBuffer(this.gpuVb); this.gpuVb = 0L; }
         }
+#endif
         if (this.cpuVerts != (nint)0) { NativeMemory.Free(this.cpuVerts); this.cpuVerts = (nint)0; }
         if (this.cpuIndices != (nint)0) { NativeMemory.Free(this.cpuIndices); this.cpuIndices = (nint)0; }
     }
@@ -577,12 +585,18 @@ public sealed class UniversalInstancedShadowRenderer3D {
     public void Dispose() {
         this.FreeMeshBuffers();
         if (this.cpuInstances != (nint)0) { NativeMemory.Free(this.cpuInstances); this.cpuInstances = (nint)0; }
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.vkPipe != null) { this.vkPipe.Dispose(); this.vkPipe = null; }
         if (this.vkDev != null) { this.vkDev.Dispose(); this.vkDev = null; }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.d3dPipe != null) { this.d3dPipe.Dispose(); this.d3dPipe = null; }
         if (this.d3dDev != null) { this.d3dDev.Dispose(); this.d3dDev = null; }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.mtlPipe != null) { this.mtlPipe.Dispose(); this.mtlPipe = null; }
         if (this.mtlDev != null) { this.mtlDev.Dispose(); this.mtlDev = null; }
+#endif
         if (this.softRaster != null) { this.softRaster.Dispose(); this.softRaster = null; }
         this.meshVertCount = 0; this.meshIdxCount = 0; this.uploadedInstCount = 0;
         this.ready = false;

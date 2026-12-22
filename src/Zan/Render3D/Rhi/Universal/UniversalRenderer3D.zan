@@ -242,12 +242,12 @@ public sealed class UniversalRenderer3D {
     private MetalRasterPipeline3D mtlPipe;
     // 逐帧绘制项池：各后端 RenderFrame 都在返回前把常量写进自己的缓冲，绘制项与光照对象可跨帧复用
     // （原先每物体每帧 new 2~3 个对象 + 一个 float[16]，1000 物体即每帧数千次 ARC 分配/释放）。
-    private List<MetalDrawItem3D> mtlFrameList = new List<MetalDrawItem3D>();
-    private List<MetalDrawItem3D> mtlItemPool = new List<MetalDrawItem3D>();
-    private List<D3D12DrawItem3D> d3dFrameList = new List<D3D12DrawItem3D>();
-    private List<D3D12DrawItem3D> d3dItemPool = new List<D3D12DrawItem3D>();
-    private List<VulkanDrawItem3D> vkFrameList = new List<VulkanDrawItem3D>();
-    private List<VulkanDrawItem3D> vkItemPool = new List<VulkanDrawItem3D>();
+    private List<MetalDrawItem3D> mtlFrameList;
+    private List<MetalDrawItem3D> mtlItemPool;
+    private List<D3D12DrawItem3D> d3dFrameList;
+    private List<D3D12DrawItem3D> d3dItemPool;
+    private List<VulkanDrawItem3D> vkFrameList;
+    private List<VulkanDrawItem3D> vkItemPool;
     private float[] clipPlanes = new float[28];
     private int culledMeshes;
     public bool FrustumCullingEnabled = true;
@@ -340,6 +340,7 @@ public sealed class UniversalRenderer3D {
         this.width = targetWidth;
         this.height = targetHeight;
 
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (backend == GpuBackendKind3D.Vulkan) {
             VulkanDevice3D vd = new VulkanDevice3D();
             bool ok = deviceIndex >= 0 ? vd.InitializeByDeviceIndex(deviceIndex, true) : vd.InitializeWithSurface();
@@ -359,7 +360,9 @@ public sealed class UniversalRenderer3D {
             this.ready = true;
             return true;
         }
+#endif
 
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (backend == GpuBackendKind3D.Direct3D12) {
             if (!this.InitializeBackend(GpuBackendKind3D.Direct3D12, targetWidth, targetHeight, deviceIndex)) { return false; }
             D3D12Swapchain3D ds = new D3D12Swapchain3D(this.d3dDev);
@@ -367,7 +370,9 @@ public sealed class UniversalRenderer3D {
             this.d3dSwap = ds;
             return true;
         }
+#endif
 
+#if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
         if (backend == GpuBackendKind3D.DesktopGl33 || backend == GpuBackendKind3D.Gles30) {
             OpenGlDevice3D gd = new OpenGlDevice3D();
             if (!gd.Initialize()) { gd.Dispose(); return false; }
@@ -383,6 +388,7 @@ public sealed class UniversalRenderer3D {
             this.ready = true;
             return true;
         }
+#endif
 
         if (backend == GpuBackendKind3D.Software) {
             if (!this.InitializeBackend(GpuBackendKind3D.Software, targetWidth, targetHeight, deviceIndex)) { return false; }
@@ -394,12 +400,16 @@ public sealed class UniversalRenderer3D {
 
     // Apple 平台（macOS / iOS arm64）绑定 CAMetalLayer 原生窗口直出。
     public bool InitializeForMetalLayer(nint caMetalLayer, int targetWidth, int targetHeight) {
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (caMetalLayer == (nint)0 || targetWidth <= 0 || targetHeight <= 0) { return false; }
         if (!this.InitializeBackend(GpuBackendKind3D.Metal, targetWidth, targetHeight, DeviceIndexAuto)) { return false; }
         MetalSwapchain3D ms = new MetalSwapchain3D(this.mtlDev);
         if (!ms.InitializeMetalLayer(caMetalLayer, targetWidth, targetHeight)) { ms.Dispose(); this.Dispose(); return false; }
         this.mtlSwap = ms;
         return true;
+#else
+        return false;
+#endif
     }
 
     // 统一将当前渲染结果零拷贝直出到绑定的原生窗口（Vulkan/D3D12/Metal 硬件交换链，或 Software Win32 GDI Blit）。
@@ -522,6 +532,7 @@ public sealed class UniversalRenderer3D {
         this.width = targetWidth;
         this.height = targetHeight;
 
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (backend == GpuBackendKind3D.Vulkan) {
             VulkanDevice3D vd = new VulkanDevice3D();
             bool ok = deviceIndex >= 0 ? vd.InitializeByDeviceIndex(deviceIndex, false) : vd.Initialize();
@@ -546,7 +557,9 @@ public sealed class UniversalRenderer3D {
             this.ready = true;
             return true;
         }
+#endif
 
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (backend == GpuBackendKind3D.Direct3D12) {
             D3D12Device3D dd = new D3D12Device3D();
             bool ok;
@@ -575,7 +588,9 @@ public sealed class UniversalRenderer3D {
             this.ready = true;
             return true;
         }
+#endif
 
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (backend == GpuBackendKind3D.Metal) {
             MetalDevice3D md = new MetalDevice3D();
             bool ok = this.sharedNativeDevice != (nint)0
@@ -595,7 +610,9 @@ public sealed class UniversalRenderer3D {
             this.ready = true;
             return true;
         }
+#endif
 
+#if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
         if (backend == GpuBackendKind3D.DesktopGl33 || backend == GpuBackendKind3D.Gles30) {
             OpenGlDevice3D gd = new OpenGlDevice3D();
             if (!gd.Initialize()) { gd.Dispose(); return false; }
@@ -611,6 +628,7 @@ public sealed class UniversalRenderer3D {
             this.ready = true;
             return true;
         }
+#endif
 
         if (backend == GpuBackendKind3D.Software) {
             SoftRaster3D sr = new SoftRaster3D();
@@ -772,18 +790,29 @@ public sealed class UniversalRenderer3D {
     }
 
     private void FreeMeshResources(UniversalMeshEntry3D entry) {
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null && this.vkDev.IsReady) {
             if (entry.GpuIb != 0L) { this.vkDev.DestroyBuffer(entry.GpuIb); entry.GpuIb = 0L; }
             if (entry.GpuVb != 0L) { this.vkDev.DestroyBuffer(entry.GpuVb); entry.GpuVb = 0L; }
-        } else if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null && this.d3dDev.IsReady) {
+        }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null && this.d3dDev.IsReady) {
             if (entry.GpuIb != 0L) { this.d3dDev.DestroyBuffer(entry.GpuIb); entry.GpuIb = 0L; }
             if (entry.GpuVb != 0L) { this.d3dDev.DestroyBuffer(entry.GpuVb); entry.GpuVb = 0L; }
-        } else if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null && this.mtlDev.IsReady) {
+        }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null && this.mtlDev.IsReady) {
             if (entry.GpuIb != 0L) { this.mtlDev.DestroyBuffer(entry.GpuIb); entry.GpuIb = 0L; }
             if (entry.GpuVb != 0L) { this.mtlDev.DestroyBuffer(entry.GpuVb); entry.GpuVb = 0L; }
-        } else if (this.activeBackend == GpuBackendKind3D.DesktopGl33 && this.glPipe != null && this.glPipe.IsReady) {
+        }
+#endif
+#if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.DesktopGl33 && this.glPipe != null && this.glPipe.IsReady) {
             if (entry.GpuVb != 0L) { this.glPipe.DestroyMesh(entry.GpuVb); entry.GpuVb = 0L; }
         }
+#endif
         if (entry.CpuVerts != (nint)0) { NativeMemory.Free(entry.CpuVerts); entry.CpuVerts = (nint)0; }
         if (entry.CpuIndices != (nint)0) { NativeMemory.Free(entry.CpuIndices); entry.CpuIndices = (nint)0; }
     }
@@ -848,18 +877,26 @@ public sealed class UniversalRenderer3D {
             return false;
         }
         if (this.FrustumCullingEnabled) { this.UpdateClipPlanes(l.ViewProjColMajor); }
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) {
             return this.RenderVulkanFrame(items, l, clearR, clearG, clearB, copyToReadback);
         }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) {
             return this.RenderD3D12Frame(items, l, clearR, clearG, clearB, copyToReadback);
         }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
             return this.RenderMetalFrame(items, l, clearR, clearG, clearB);
         }
+#endif
+#if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.DesktopGl33 && this.glPipe != null) {
             return this.RenderOpenGlFrame(items, l, clearR, clearG, clearB);
         }
+#endif
         if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null) {
             return this.RenderSoftwareFrame(items, l, clearR, clearG, clearB);
         }
@@ -871,6 +908,7 @@ public sealed class UniversalRenderer3D {
         if (vl < 1e-6f) { vl = 1.0f; }
         float vx = l.CamPosX / vl; float vy = l.CamPosY / vl; float vz = l.CamPosZ / vl;
 
+        if (this.vkFrameList == null) { this.vkFrameList = new List<VulkanDrawItem3D>(); this.vkItemPool = new List<VulkanDrawItem3D>(); }
         List<VulkanDrawItem3D> list = this.vkFrameList;
         list.Clear();
         UniversalMeshEntry3D e = null;
@@ -907,6 +945,7 @@ public sealed class UniversalRenderer3D {
     }
 
     private bool RenderD3D12Frame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb, bool copyRb) {
+        if (this.d3dFrameList == null) { this.d3dFrameList = new List<D3D12DrawItem3D>(); this.d3dItemPool = new List<D3D12DrawItem3D>(); }
         List<D3D12DrawItem3D> list = this.d3dFrameList;
         list.Clear();
         UniversalMeshEntry3D e = null;
@@ -947,6 +986,7 @@ public sealed class UniversalRenderer3D {
     }
 
     private bool RenderMetalFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb) {
+        if (this.mtlFrameList == null) { this.mtlFrameList = new List<MetalDrawItem3D>(); this.mtlItemPool = new List<MetalDrawItem3D>(); }
         List<MetalDrawItem3D> list = this.mtlFrameList;
         list.Clear();
         UniversalMeshEntry3D e = null;
@@ -1235,17 +1275,25 @@ public sealed class UniversalRenderer3D {
             }
         }
         if (this.cpuTextures != null) { this.cpuTextures.Clear(); }
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.vkSwap != null) { this.vkSwap.Dispose(); this.vkSwap = null; }
         if (this.vkPipe != null) { this.vkPipe.Dispose(); this.vkPipe = null; }
         if (this.vkDev != null) { this.vkDev.Dispose(); this.vkDev = null; }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.d3dSwap != null) { this.d3dSwap.Dispose(); this.d3dSwap = null; }
         if (this.d3dPipe != null) { this.d3dPipe.Dispose(); this.d3dPipe = null; }
         if (this.d3dDev != null) { this.d3dDev.Dispose(); this.d3dDev = null; }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.mtlSwap != null) { this.mtlSwap.Dispose(); this.mtlSwap = null; }
         if (this.mtlPipe != null) { this.mtlPipe.Dispose(); this.mtlPipe = null; }
         if (this.mtlDev != null) { this.mtlDev.Dispose(); this.mtlDev = null; }
+#endif
+#if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
         if (this.glPipe != null) { this.glPipe.Dispose(); this.glPipe = null; }
         if (this.glDev != null) { this.glDev.Dispose(); this.glDev = null; }
+#endif
         if (this.softRaster != null) { this.softRaster.Dispose(); this.softRaster = null; }
         if (this.nativeBitmapHdr != (nint)0) { NativeMemory.Free(this.nativeBitmapHdr); this.nativeBitmapHdr = (nint)0; }
         if (this.nativeArgbBuf != (nint)0) { NativeMemory.Free(this.nativeArgbBuf); this.nativeArgbBuf = (nint)0; this.nativeArgbCap = 0L; }
