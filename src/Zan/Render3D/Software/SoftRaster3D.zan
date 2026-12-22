@@ -45,8 +45,8 @@ public sealed partial class SoftRaster3D {
     const int BandH = 16;
     const int UpBandShift = 3;
     const int UpBandH = 8;
-    // 命令缓冲初始容量与立即模式自适应上限（条）；按需扩容至 CmdMaxImmediate 以保持整帧单次融合 Clear+Hi-Z
-    const int CmdFlushAt = 16384;
+    // 命令缓冲初始容量与立即模式自适应上限（条）；按需翻倍扩容至 CmdMaxImmediate 以保持整帧单次融合 Clear+Hi-Z，同时降低小视口常驻内存
+    const int CmdFlushAt = 4096;
     const int CmdMaxImmediate = 131072;
     // 延迟几何：每个作业最多处理的图元数（大网格拆成多个作业以均衡多核）
     const int JobPrims = 512;

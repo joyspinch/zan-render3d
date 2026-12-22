@@ -88,10 +88,21 @@ public sealed class UniversalInstancedShadowRenderer3D {
     private int meshVertCount;
     private int meshIdxCount;
     private int uploadedInstCount;
+    private float meshCx;
+    private float meshCy;
+    private float meshCz;
+    private float meshHx;
+    private float meshHy;
+    private float meshHz;
+
+    private VulkanFrameLighting3D cachedVkLighting;
+    private D3D12ShadowScene3D cachedD3dScene;
+    private MetalShadowScene3D cachedMtlScene;
     private float[] scratchMdlCol;
     private float[] scratchMvpCol;
     private float[] scratchMvpRow;
     private float[] scratchMdlRow;
+    private float[] scratchPlanes;
 
     public UniversalInstancedShadowRenderer3D() {
         this.activeBackend = GpuBackendKind3D.Software;
@@ -231,6 +242,28 @@ public sealed class UniversalInstancedShadowRenderer3D {
         return 1024;
     }
 
+    private void MeasureLocalBounds(nint verts48B, int vertexCount) {
+        float minX = NativeMemory.At<float>(verts48B, 0L);
+        float minY = NativeMemory.At<float>(verts48B, 1L);
+        float minZ = NativeMemory.At<float>(verts48B, 2L);
+        float maxX = minX; float maxY = minY; float maxZ = minZ;
+        for (int i = 1; i < vertexCount; i = i + 1) {
+            long o = (long)i * 12L;
+            float px = NativeMemory.At<float>(verts48B, o);
+            float py = NativeMemory.At<float>(verts48B, o + 1L);
+            float pz = NativeMemory.At<float>(verts48B, o + 2L);
+            if (px < minX) { minX = px; } else if (px > maxX) { maxX = px; }
+            if (py < minY) { minY = py; } else if (py > maxY) { maxY = py; }
+            if (pz < minZ) { minZ = pz; } else if (pz > maxZ) { maxZ = pz; }
+        }
+        this.meshCx = (minX + maxX) * 0.5f;
+        this.meshCy = (minY + maxY) * 0.5f;
+        this.meshCz = (minZ + maxZ) * 0.5f;
+        this.meshHx = (maxX - minX) * 0.5f;
+        this.meshHy = (maxY - minY) * 0.5f;
+        this.meshHz = (maxZ - minZ) * 0.5f;
+    }
+
     public bool UploadMesh(nint verts48B, int vertexCount, nint indicesU32, int indexCount) {
         if (!this.ready || verts48B == (nint)0 || indicesU32 == (nint)0 || vertexCount <= 0 || indexCount <= 0) { return false; }
         this.FreeMeshBuffers();
@@ -238,6 +271,7 @@ public sealed class UniversalInstancedShadowRenderer3D {
         long iBytes = (long)indexCount * 4L;
         this.meshVertCount = vertexCount;
         this.meshIdxCount = indexCount;
+        this.MeasureLocalBounds(verts48B, vertexCount);
 
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null) {
             this.gpuVb = this.vkDev.CreateBuffer(vBytes, GpuBufferUsage3D.Upload);
@@ -297,7 +331,8 @@ public sealed class UniversalInstancedShadowRenderer3D {
     public bool Render(UniversalShadowScene3D s, float clearR, float clearG, float clearB, bool copyToReadback) {
         if (!this.ready || s == null || this.meshIdxCount <= 0 || this.uploadedInstCount <= 0) { return false; }
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) {
-            VulkanFrameLighting3D fl = new VulkanFrameLighting3D();
+            if (this.cachedVkLighting == null) { this.cachedVkLighting = new VulkanFrameLighting3D(); }
+            VulkanFrameLighting3D fl = this.cachedVkLighting;
             fl.ViewProjColMajor = s.ViewProjColMajor;
             fl.LightVpColMajor = s.LightViewProjColMajor;
             fl.LightDirX = s.LightDirX; fl.LightDirY = s.LightDirY; fl.LightDirZ = s.LightDirZ;
@@ -309,7 +344,8 @@ public sealed class UniversalInstancedShadowRenderer3D {
                                                     fl, clearR, clearG, clearB, copyToReadback, false);
         }
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) {
-            D3D12ShadowScene3D ds = new D3D12ShadowScene3D();
+            if (this.cachedD3dScene == null) { this.cachedD3dScene = new D3D12ShadowScene3D(); }
+            D3D12ShadowScene3D ds = this.cachedD3dScene;
             ds.ViewProjColMajor = s.ViewProjColMajor;
             ds.LightViewProjColMajor = s.LightViewProjColMajor;
             ds.LightDirX = s.LightDirX; ds.LightDirY = s.LightDirY; ds.LightDirZ = s.LightDirZ;
@@ -322,7 +358,8 @@ public sealed class UniversalInstancedShadowRenderer3D {
                                                 this.uploadedInstCount, ds, clearR, clearG, clearB, copyToReadback);
         }
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
-            MetalShadowScene3D ms = new MetalShadowScene3D();
+            if (this.cachedMtlScene == null) { this.cachedMtlScene = new MetalShadowScene3D(); }
+            MetalShadowScene3D ms = this.cachedMtlScene;
             ms.ViewProjColMajor = s.ViewProjColMajor;
             ms.LightViewProjColMajor = s.LightViewProjColMajor;
             ms.LightDirX = s.LightDirX; ms.LightDirY = s.LightDirY; ms.LightDirZ = s.LightDirZ;
@@ -344,17 +381,68 @@ public sealed class UniversalInstancedShadowRenderer3D {
             if (this.scratchMvpCol == null) { this.scratchMvpCol = new float[16]; }
             if (this.scratchMvpRow == null) { this.scratchMvpRow = new float[16]; }
             if (this.scratchMdlRow == null) { this.scratchMdlRow = new float[16]; }
+            if (this.scratchPlanes == null) { this.scratchPlanes = new float[20]; }
             float[] mdlCol = this.scratchMdlCol;
             float[] mvpCol = this.scratchMvpCol;
             float[] mvpRow = this.scratchMvpRow;
             float[] mdlRow = this.scratchMdlRow;
+            float[] pl = this.scratchPlanes;
             float[] vpCol = s.ViewProjColMajor;
+            float yf = s.FlipYForVulkanViewProj ? -1.0f : 1.0f;
+            float r1x = vpCol[1] * yf; float r1y = vpCol[5] * yf; float r1z = vpCol[9] * yf; float r1w = vpCol[13] * yf;
+            // 5 个保守齐次视锥平面（Near z>=0 及 L/R/B/T 留 2% 亚像素保护带；Far 不剔除，与 SoftRaster3D 3.0e38 深度语义严格同构）。
+            pl[0]  = vpCol[2];               pl[1]  = vpCol[6];               pl[2]  = vpCol[10];               pl[3]  = vpCol[14];
+            pl[4]  = 1.02f * vpCol[3] + vpCol[0]; pl[5]  = 1.02f * vpCol[7] + vpCol[4]; pl[6]  = 1.02f * vpCol[11] + vpCol[8];  pl[7]  = 1.02f * vpCol[15] + vpCol[12];
+            pl[8]  = 1.02f * vpCol[3] - vpCol[0]; pl[9]  = 1.02f * vpCol[7] - vpCol[4]; pl[10] = 1.02f * vpCol[11] - vpCol[8];  pl[11] = 1.02f * vpCol[15] - vpCol[12];
+            pl[12] = 1.02f * vpCol[3] + r1x;      pl[13] = 1.02f * vpCol[7] + r1y;      pl[14] = 1.02f * vpCol[11] + r1z;       pl[15] = 1.02f * vpCol[15] + r1w;
+            pl[16] = 1.02f * vpCol[3] - r1x;      pl[17] = 1.02f * vpCol[7] - r1y;      pl[18] = 1.02f * vpCol[11] - r1z;       pl[19] = 1.02f * vpCol[15] - r1w;
+
+            float lcx = this.meshCx; float lcy = this.meshCy; float lcz = this.meshCz;
+            float lhx = this.meshHx; float lhy = this.meshHy; float lhz = this.meshHz;
+            nint instBase = this.cpuInstances;
             for (int i = 0; i < this.uploadedInstCount; i = i + 1) {
                 long f = (long)i * 20L;
-                for (int k = 0; k < 16; k = k + 1) { mdlCol[k] = NativeMemory.At<float>(this.cpuInstances, f + (long)k); }
-                float cr = NativeMemory.At<float>(this.cpuInstances, f + 16L);
-                float cg = NativeMemory.At<float>(this.cpuInstances, f + 17L);
-                float cb = NativeMemory.At<float>(this.cpuInstances, f + 18L);
+                float m0 = NativeMemory.At<float>(instBase, f);
+                float m1 = NativeMemory.At<float>(instBase, f + 1L);
+                float m2 = NativeMemory.At<float>(instBase, f + 2L);
+                float m3 = NativeMemory.At<float>(instBase, f + 3L);
+                float m4 = NativeMemory.At<float>(instBase, f + 4L);
+                float m5 = NativeMemory.At<float>(instBase, f + 5L);
+                float m6 = NativeMemory.At<float>(instBase, f + 6L);
+                float m7 = NativeMemory.At<float>(instBase, f + 7L);
+                float m8 = NativeMemory.At<float>(instBase, f + 8L);
+                float m9 = NativeMemory.At<float>(instBase, f + 9L);
+                float m10 = NativeMemory.At<float>(instBase, f + 10L);
+                float m11 = NativeMemory.At<float>(instBase, f + 11L);
+                float m12 = NativeMemory.At<float>(instBase, f + 12L);
+                float m13 = NativeMemory.At<float>(instBase, f + 13L);
+                float m14 = NativeMemory.At<float>(instBase, f + 14L);
+                float m15 = NativeMemory.At<float>(instBase, f + 15L);
+                if (m3 == 0.0f && m7 == 0.0f && m11 == 0.0f && m15 == 1.0f) {
+                    float wx = m0 * lcx + m4 * lcy + m8 * lcz + m12;
+                    float wy = m1 * lcx + m5 * lcy + m9 * lcz + m13;
+                    float wz = m2 * lcx + m6 * lcy + m10 * lcz + m14;
+                    bool culled = false;
+                    for (int pIdx = 0; pIdx < 20; pIdx = pIdx + 4) {
+                        float pa = pl[pIdx]; float pb = pl[pIdx + 1]; float pc = pl[pIdx + 2]; float pd = pl[pIdx + 3];
+                        float dist = pa * wx + pb * wy + pc * wz + pd;
+                        float ex = pa * m0 + pb * m1 + pc * m2;
+                        float ey = pa * m4 + pb * m5 + pc * m6;
+                        float ez = pa * m8 + pb * m9 + pc * m10;
+                        float rEff = (ex < 0.0f ? -ex : ex) * lhx
+                                   + (ey < 0.0f ? -ey : ey) * lhy
+                                   + (ez < 0.0f ? -ez : ez) * lhz;
+                        if (dist + rEff < -1e-3f) { culled = true; break; }
+                    }
+                    if (culled) { continue; }
+                }
+                mdlCol[0] = m0; mdlCol[1] = m1; mdlCol[2] = m2; mdlCol[3] = m3;
+                mdlCol[4] = m4; mdlCol[5] = m5; mdlCol[6] = m6; mdlCol[7] = m7;
+                mdlCol[8] = m8; mdlCol[9] = m9; mdlCol[10] = m10; mdlCol[11] = m11;
+                mdlCol[12] = m12; mdlCol[13] = m13; mdlCol[14] = m14; mdlCol[15] = m15;
+                float cr = NativeMemory.At<float>(instBase, f + 16L);
+                float cg = NativeMemory.At<float>(instBase, f + 17L);
+                float cb = NativeMemory.At<float>(instBase, f + 18L);
                 for (int c = 0; c < 4; c = c + 1) {
                     int c4 = c * 4;
                     for (int r = 0; r < 4; r = r + 1) {

@@ -379,12 +379,13 @@ public sealed partial class SoftRaster3D {
             Span<int> r = new Span<int>(this.drawRecs + (nint)((long)d * (long)rs), SoftGeometry3D.SnapSlots);
             nint idx = new Span<nint>(this.drawRecs + (nint)((long)d * (long)rs + (long)(SoftGeometry3D.SIdx * 4)), 1)[0];
             int kind = r[SoftGeometry3D.SKind];
+            int pCnt = r[SoftGeometry3D.SPlaneCount];
             int prims = SoftGeometry3D.PrimCount(kind, r[SoftGeometry3D.SVcount], idx, r[SoftGeometry3D.SIcount]);
             for (int p0 = 0; p0 < prims; p0 = p0 + JobPrims) {
                 int p1 = p0 + JobPrims < prims ? p0 + JobPrims : prims;
                 int np = p1 - p0;
-                // 三角形：多数一进一出，留 1/8 余量给裁剪扇出；线段一进一出
-                int est = kind == SoftGeometry3D.KindLines ? np + 4 : np + np / 8 + 16;
+                // 三角形：无用户剖切面时仅近平面裁剪（绝大多数 <=1 出，溢出走 spill 重做）；有剖切面留 1/8 余量
+                int est = kind == SoftGeometry3D.KindLines ? np + 4 : (pCnt > 0 ? np + np / 8 + 16 : np + np / 32 + 8);
                 int o = j * JobSlots;
                 jt[o] = d; jt[o + 1] = p0; jt[o + 2] = p1;
                 jt[o + 3] = (int)total; jt[o + 4] = est; jt[o + 5] = 0; jt[o + 6] = 0; jt[o + 7] = 0;
@@ -396,7 +397,7 @@ public sealed partial class SoftRaster3D {
         if (total > this.arenaCap) {
             if (this.arena != 0) { NativeMemory.Free(this.arena); }
             if (this.arenaY != 0) { NativeMemory.Free(this.arenaY); }
-            long cap = total + total / 4;
+            long cap = total + total / 16 + 64L;
             this.arena = NativeMemory.Alloc((nint)(cap * (long)CmdBytes));
             this.arenaY = NativeMemory.Alloc((nint)(cap * 4L));
             if (this.arena == 0 || this.arenaY == 0) {

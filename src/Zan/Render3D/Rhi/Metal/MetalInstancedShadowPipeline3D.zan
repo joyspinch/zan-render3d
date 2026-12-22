@@ -2,8 +2,8 @@
 //
 // 对齐 VulkanInstancedShadowPipeline3D 与 D3D12InstancedShadowPipeline3D：
 //   - 统一 48B 顶点布局与 80B 实例布局（float4x4 world + float4 baseColor，至多 65,536 实例单次 GPU Draw）；
-//   - Pass 1：2048² MTLPixelFormatDepth32Float 阴影深度通道（setDepthBias:slopeScale:clamp: 硬件防阴影痤疮）；
-//   - Pass 2：depth2d<float> + constexpr 硬件比较采样器 3×3 sample_compare 软阴影 + Cook-Torrance GGX PBR + ACES Filmic；
+//   - Pass 1：2048² MTLPixelFormatDepth32Float 阴影深度通道（setDepthBias:slopeScale:clamp: 硬件防阴影痤疮 + 静态场景/光源脏缓存复用）；
+//   - Pass 2：MTLStorageModePrivate AFBC 无损压缩目标 + depth2d<float> 硬件比较采样器 3×3 sample_compare 软阴影 + Cook-Torrance GGX PBR + ACES Filmic；
 //   - 在 Apple Silicon (macOS / iOS arm64) 全速原生运行，非 Apple 平台编译期安全降级并开放 MSL 源码契约检验。
 
 using System;
@@ -63,9 +63,20 @@ public sealed class MetalInstancedShadowPipeline3D {
     private nint shadowDepthTex;
     private long cbBuf;
     private long instanceBuf;
+    private long readbackBuf;
     private const int CbRing = 3;
     private nint[] cbFence;
     private int cbIdx;
+
+    private ulong instSerial;
+    private bool shadowCacheValid;
+    private long lastShadowVb;
+    private long lastShadowIb;
+    private int lastShadowIdxCount;
+    private int lastShadowInstCount;
+    private ulong lastShadowInstSerial;
+    private bool lastShadowFlipY;
+    private float[] lastLightVp;
 
 #if (MACOS || IOS) && ARM64
     private static bool selsLoaded;
@@ -109,6 +120,8 @@ public sealed class MetalInstancedShadowPipeline3D {
     private static nint selSetClearDepth;
     private static nint selCmdBuffer;
     private static nint selRenderEncoder;
+    private static nint selBlitEncoder;
+    private static nint selCopyTexToBuf;
     private static nint selSetPso;
     private static nint selSetDss;
     private static nint selSetCullMode;
@@ -121,7 +134,6 @@ public sealed class MetalInstancedShadowPipeline3D {
     private static nint selCommit;
     private static nint selRetain;
     private static nint selWaitCompleted;
-    private static nint selGetBytes;
 
     private static nint RegSel(string name) {
         nint p = Marshal.StringToHGlobalUtf8(name);
@@ -195,6 +207,8 @@ public sealed class MetalInstancedShadowPipeline3D {
         selSetClearDepth = RegSel("setClearDepth:");
         selCmdBuffer = RegSel("commandBuffer");
         selRenderEncoder = RegSel("renderCommandEncoderWithDescriptor:");
+        selBlitEncoder = RegSel("blitCommandEncoder");
+        selCopyTexToBuf = RegSel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:");
         selSetPso = RegSel("setRenderPipelineState:");
         selSetDss = RegSel("setDepthStencilState:");
         selSetCullMode = RegSel("setCullMode:");
@@ -207,7 +221,6 @@ public sealed class MetalInstancedShadowPipeline3D {
         selCommit = RegSel("commit");
         selRetain = RegSel("retain");
         selWaitCompleted = RegSel("waitUntilCompleted");
-        selGetBytes = RegSel("getBytes:bytesPerRow:fromRegion:mipmapLevel:");
         return true;
     }
 #endif
@@ -215,6 +228,7 @@ public sealed class MetalInstancedShadowPipeline3D {
     public MetalInstancedShadowPipeline3D(MetalDevice3D device) {
         this.mtl = device;
         this.cbFence = new nint[CbRing];
+        this.lastLightVp = new float[16];
     }
 
     public bool IsReady { get { return this.ready; } }
@@ -222,6 +236,10 @@ public sealed class MetalInstancedShadowPipeline3D {
     public int Height { get { return this.height; } }
     public int ShadowMapSize { get { return this.shadowSize; } }
     internal nint ColorTextureObj { get { return this.colorTex; } }
+
+    public void InvalidateShadowCache() {
+        this.shadowCacheValid = false;
+    }
 
     public static string BuildInstancedShadowMsl() {
         return "#include <metal_stdlib>\n"
@@ -360,9 +378,10 @@ public sealed class MetalInstancedShadowPipeline3D {
         this.depthStencilState = NativeMemory.Invoke<nint>(fnSend, dev, selNewDss, dsd);
         NativeMemory.InvokeVoid(fnSend, dsd, selRelease);
 
+        // 主颜色附件使用 MTLStorageModePrivate (2UL) 启用 Apple GPU AFBC 无损帧缓冲压缩；CPU 回读按需走 Blit 暂存。
         nint ctd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 70UL, (ulong)this.width, (ulong)this.height, 0);
         NativeMemory.InvokeVoid(fnSend, ctd, selSetUsage, 5UL);
-        NativeMemory.InvokeVoid(fnSend, ctd, selSetStorageMode, 0UL);
+        NativeMemory.InvokeVoid(fnSend, ctd, selSetStorageMode, 2UL);
         this.colorTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, ctd);
 
         nint dtd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 252UL, (ulong)this.width, (ulong)this.height, 0);
@@ -379,8 +398,10 @@ public sealed class MetalInstancedShadowPipeline3D {
 
         this.cbBuf = this.mtl.CreateBuffer(256L * (long)CbRing, GpuBufferUsage3D.Upload);
         this.instanceBuf = this.mtl.CreateBuffer((long)this.maxInstCap * (long)InstanceStrideBytes, GpuBufferUsage3D.Upload);
+        this.readbackBuf = 0L;
         this.cbFence = new nint[CbRing];
         this.cbIdx = 0;
+        this.shadowCacheValid = false;
         if (this.shadowPso == (nint)0 || this.litPso == (nint)0 || this.depthStencilState == (nint)0
             || this.colorTex == (nint)0 || this.mainDepthTex == (nint)0 || this.shadowDepthTex == (nint)0
             || this.cbBuf == 0L || this.instanceBuf == 0L) {
@@ -397,10 +418,23 @@ public sealed class MetalInstancedShadowPipeline3D {
     public bool UploadInstances(nint instancesPtr, int instanceCount) {
 #if (MACOS || IOS) && ARM64
         if (!this.ready || instancesPtr == (nint)0 || instanceCount <= 0 || instanceCount > this.maxInstCap) { return false; }
-        return this.mtl.UploadBuffer(this.instanceBuf, instancesPtr, (long)instanceCount * (long)InstanceStrideBytes, 0L);
+        bool ok = this.mtl.UploadBuffer(this.instanceBuf, instancesPtr, (long)instanceCount * (long)InstanceStrideBytes, 0L);
+        if (ok) {
+            this.instSerial = this.instSerial + 1UL;
+            this.shadowCacheValid = false;
+        }
+        return ok;
 #else
         return false;
 #endif
+    }
+
+    private static bool SameMat16(float[] a, float[] b) {
+        if (a == null || b == null || a.Length < 16 || b.Length < 16) { return false; }
+        for (int i = 0; i < 16; i = i + 1) {
+            if (a[i] != b[i]) { return false; }
+        }
+        return true;
     }
 
     public bool RenderInstanced(long vertexBuf, int vertexCount, long indexBuf, int indexCount,
@@ -438,28 +472,39 @@ public sealed class MetalInstancedShadowPipeline3D {
         NativeMemory.At<float>(p, 47L) = scene.FlipYForVulkanViewProj ? 1.0f : 0.0f;
         NativeMemory.At<float>(p, 48L) = scene.Exposure;
 
+        bool reuseShadow = this.shadowCacheValid
+            && this.lastShadowVb == vertexBuf
+            && this.lastShadowIb == indexBuf
+            && this.lastShadowIdxCount == indexCount
+            && this.lastShadowInstCount == instanceCount
+            && this.lastShadowInstSerial == this.instSerial
+            && this.lastShadowFlipY == scene.FlipYForVulkanViewProj
+            && SameMat16(this.lastLightVp, scene.LightViewProjColMajor);
+
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
         nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
         bool ok = false;
         if (cb != (nint)0) {
-            // Pass 1: Shadow Depth Pass
-            nint shPass = NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selRenderPassDesc);
-            nint sda = NativeMemory.Invoke<nint>(fnSend, shPass, selDepthAtt);
-            NativeMemory.InvokeVoid(fnSend, sda, selSetTexture, this.shadowDepthTex);
-            NativeMemory.InvokeVoid(fnSend, sda, selSetLoadAction, 2UL);
-            NativeMemory.InvokeVoid(fnSend, sda, selSetStoreAction, 1UL); // Store for Pass 2 sampling
-            NativeMemory.InvokeVoid(fnSend, sda, selSetClearDepth, 1.0);
-            nint shEnc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, shPass);
-            if (shEnc != (nint)0) {
-                NativeMemory.InvokeVoid(fnSend, shEnc, selSetPso, this.shadowPso);
-                NativeMemory.InvokeVoid(fnSend, shEnc, selSetDss, this.depthStencilState);
-                NativeMemory.InvokeVoid(fnSend, shEnc, selSetCullMode, 0UL);
-                NativeMemory.InvokeVoid(fnSend, shEnc, selSetDepthBias, 1.25f, 1.75f, 0.0f);
-                NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, vbObj, 0UL, 0UL);
-                NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, cbObj, cbOff, 1UL);
-                NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, instObj, 0UL, 2UL);
-                NativeMemory.InvokeVoid(fnSend, shEnc, selDrawIndexedInst, 3UL, (ulong)indexCount, 1UL, ibObj, 0UL, (ulong)instanceCount);
-                NativeMemory.InvokeVoid(fnSend, shEnc, selEndEncoding);
+            // Pass 1: Shadow Depth Pass（静态场景与光源下直接复用已落盘的 shadowDepthTex，省去 50% 几何与深度光栅负载）
+            if (!reuseShadow) {
+                nint shPass = NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selRenderPassDesc);
+                nint sda = NativeMemory.Invoke<nint>(fnSend, shPass, selDepthAtt);
+                NativeMemory.InvokeVoid(fnSend, sda, selSetTexture, this.shadowDepthTex);
+                NativeMemory.InvokeVoid(fnSend, sda, selSetLoadAction, 2UL);
+                NativeMemory.InvokeVoid(fnSend, sda, selSetStoreAction, 1UL); // Store for Pass 2 sampling
+                NativeMemory.InvokeVoid(fnSend, sda, selSetClearDepth, 1.0);
+                nint shEnc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, shPass);
+                if (shEnc != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetPso, this.shadowPso);
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetDss, this.depthStencilState);
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetCullMode, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetDepthBias, 1.25f, 1.75f, 0.0f);
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, vbObj, 0UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, cbObj, cbOff, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, instObj, 0UL, 2UL);
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selDrawIndexedInst, 3UL, (ulong)indexCount, 1UL, ibObj, 0UL, (ulong)instanceCount);
+                    NativeMemory.InvokeVoid(fnSend, shEnc, selEndEncoding);
+                }
             }
 
             // Pass 2: Main Lit PBR + 3x3 PCF Pass
@@ -492,6 +537,16 @@ public sealed class MetalInstancedShadowPipeline3D {
                 this.cbFence[slot] = cb;
                 this.mtl.NoteSubmitted(cb);
                 this.cbIdx = (slot + 1) % CbRing;
+                if (!reuseShadow) {
+                    this.lastShadowVb = vertexBuf;
+                    this.lastShadowIb = indexBuf;
+                    this.lastShadowIdxCount = indexCount;
+                    this.lastShadowInstCount = instanceCount;
+                    this.lastShadowInstSerial = this.instSerial;
+                    this.lastShadowFlipY = scene.FlipYForVulkanViewProj;
+                    for (int k = 0; k < 16; k = k + 1) { this.lastLightVp[k] = scene.LightViewProjColMajor[k]; }
+                    this.shadowCacheValid = true;
+                }
                 ok = true;
             }
         }
@@ -521,16 +576,40 @@ public sealed class MetalInstancedShadowPipeline3D {
 #if (MACOS || IOS) && ARM64
         if (!this.ready || dstRgbaPtr == (nint)0 || this.colorTex == (nint)0) { return false; }
         this.WaitAllSlots();
-        nint region = NativeMemory.Alloc(48);
-        NativeMemory.Write<ulong>(region + (nint)0,  0UL);
-        NativeMemory.Write<ulong>(region + (nint)8,  0UL);
-        NativeMemory.Write<ulong>(region + (nint)16, 0UL);
-        NativeMemory.Write<ulong>(region + (nint)24, (ulong)this.width);
-        NativeMemory.Write<ulong>(region + (nint)32, (ulong)this.height);
-        NativeMemory.Write<ulong>(region + (nint)40, 1UL);
-        NativeMemory.InvokeVoid(fnSend, this.colorTex, selGetBytes, dstRgbaPtr, (ulong)(this.width * 4), region, 0UL);
-        NativeMemory.Free(region);
-        return true;
+        long rbBytes = (long)this.width * (long)this.height * 4L;
+        if (this.readbackBuf == 0L) {
+            this.readbackBuf = this.mtl.CreateBuffer(rbBytes, GpuBufferUsage3D.Readback);
+            if (this.readbackBuf == 0L) { return false; }
+        }
+        nint rbObj = this.mtl.GetBufferObj(this.readbackBuf);
+        if (rbObj == (nint)0) { return false; }
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+        bool copied = false;
+        if (cb != (nint)0) {
+            nint blit = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
+            if (blit != (nint)0) {
+                nint originSize = NativeMemory.Alloc(48);
+                NativeMemory.Write<ulong>(originSize + (nint)0,  0UL);
+                NativeMemory.Write<ulong>(originSize + (nint)8,  0UL);
+                NativeMemory.Write<ulong>(originSize + (nint)16, 0UL);
+                NativeMemory.Write<ulong>(originSize + (nint)24, (ulong)this.width);
+                NativeMemory.Write<ulong>(originSize + (nint)32, (ulong)this.height);
+                NativeMemory.Write<ulong>(originSize + (nint)40, 1UL);
+                NativeMemory.InvokeVoid(fnSend, blit, selCopyTexToBuf,
+                    this.colorTex, 0UL, 0UL, originSize, originSize + (nint)24,
+                    rbObj, 0UL, (ulong)(this.width * 4), (ulong)rbBytes);
+                NativeMemory.Free(originSize);
+                NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
+                NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+                copied = true;
+            }
+        }
+        if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        if (!copied) { return false; }
+        return this.mtl.ReadbackBuffer(this.readbackBuf, dstRgbaPtr, rbBytes, 0L);
 #else
         return false;
 #endif
@@ -538,7 +617,9 @@ public sealed class MetalInstancedShadowPipeline3D {
 
     public void Dispose() {
         this.WaitAllSlots();
+        this.shadowCacheValid = false;
         if (this.mtl != null && this.mtl.IsReady) {
+            if (this.readbackBuf != 0L) { this.mtl.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
             if (this.instanceBuf != 0L) { this.mtl.DestroyBuffer(this.instanceBuf); this.instanceBuf = 0L; }
             if (this.cbBuf != 0L) { this.mtl.DestroyBuffer(this.cbBuf); this.cbBuf = 0L; }
         }

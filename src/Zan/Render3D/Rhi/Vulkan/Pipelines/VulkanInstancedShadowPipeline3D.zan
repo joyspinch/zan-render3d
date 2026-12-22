@@ -122,6 +122,17 @@ public sealed class VulkanInstancedShadowPipeline3D {
     private ulong shadowPipeline;
     private ulong mainPipeline;
 
+    private nint cmdScratch;
+    private ulong instSerial;
+    private bool shadowCacheValid;
+    private bool shadowClearedValid;
+    private ulong shadowCachedVb;
+    private ulong shadowCachedIb;
+    private int shadowCachedIdxCount;
+    private int shadowCachedInstCount;
+    private ulong shadowCachedInstSerial;
+    private float[] shadowCachedLightVp = new float[16];
+
     public VulkanInstancedShadowPipeline3D(VulkanDevice3D device) {
         this.vk = device;
     }
@@ -166,6 +177,8 @@ public sealed class VulkanInstancedShadowPipeline3D {
 
         // Readback 缓冲按需懒创建（纯 Swapchain 直呈零 CPU 暂存内存）
         this.readbackBuf = 0L;
+        this.shadowCacheValid = false;
+        this.shadowClearedValid = false;
 
         this.ready = true;
         return true;
@@ -265,14 +278,30 @@ public sealed class VulkanInstancedShadowPipeline3D {
         ulong dset = this.gpuDrivenDescSets[slot];
 
         return this.SubmitTwoPassFrame(culler, slot, totalInstances, indexCount, 0, vbuf, ibuf, indVk, dset,
-                                       lighting.EnableShadows, clearR, clearG, clearB, copyToReadback, pipelined);
+                                       lighting.EnableShadows, lighting.LightVpColMajor,
+                                       clearR, clearG, clearB, copyToReadback, pipelined);
     }
 
     // 上传实例矩阵与颜色数组至 Vulkan 持久化 SSBO（一次上传可供连续多帧零拷贝复用）。
     public bool UploadInstances(nint srcPtr, int instanceCount) {
         if (!this.ready || srcPtr == (nint)0 || instanceCount <= 0 || instanceCount > this.maxInstances) { return false; }
         long bytes = (long)instanceCount * (long)InstanceStrideBytes;
-        return this.vk.UploadBuffer(this.instanceSsbo, srcPtr, bytes, 0L);
+        bool ok = this.vk.UploadBuffer(this.instanceSsbo, srcPtr, bytes, 0L);
+        if (ok) {
+            this.instSerial = this.instSerial + 1UL;
+            this.shadowCacheValid = false;
+        }
+        return ok;
+    }
+
+    private nint EnsureCmdScratch() {
+        if (this.cmdScratch == (nint)0) {
+            this.cmdScratch = NativeMemory.Alloc(576);
+            if (this.cmdScratch != (nint)0) {
+                NativeMemory.Fill(this.cmdScratch, 0, 576);
+            }
+        }
+        return this.cmdScratch;
     }
 
     // 单次命令提交完成 Pass 1（2048² 硬件阴影贴图）+ Pass 2（硬件实例化 3x3 PCF PBR 主通道）。
@@ -294,20 +323,42 @@ public sealed class VulkanInstancedShadowPipeline3D {
         ulong dset = this.descSets[slot];
 
         return this.SubmitTwoPassFrame(null, slot, 0, indexCount, instanceCount, vbuf, ibuf, 0UL, dset,
-                                       lighting.EnableShadows, clearR, clearG, clearB, copyToReadback, pipelined);
+                                       lighting.EnableShadows, lighting.LightVpColMajor,
+                                       clearR, clearG, clearB, copyToReadback, pipelined);
     }
 
     private bool SubmitTwoPassFrame(VulkanGpuCuller3D culler, int slot, int totalInstances,
                                     int indexCount, int directInstanceCount,
                                     ulong vbuf, ulong ibuf, ulong indirectVk, ulong dset,
-                                    bool doShadow, float clearR, float clearG, float clearB,
+                                    bool doShadow, float[] lightVpColMajor,
+                                    float clearR, float clearG, float clearB,
                                     bool copyToReadback, bool pipelined) {
-        // 准备 Pass 1 + Pass 2 参数块
-        nint shClear = NativeMemory.Alloc(8);
+        nint scBase = this.EnsureCmdScratch();
+        if (scBase == (nint)0) { return false; }
+
+        ulong rbVkBuf = copyToReadback ? this.EnsureReadbackVkBuffer() : 0UL;
+        if (copyToReadback && rbVkBuf == 0UL) { return false; }
+
+        // 复用单块原生暂存区布局（消除每帧 13 次 NativeMemory.Alloc/Free）：
+        // [0..7] shClear(8), [8..71] shRpbi(64), [72..95] shVp(24), [96..111] shSc(16),
+        // [112..143] mainClear(32), [144..207] mainRpbi(64), [208..231] mainVp(24), [232..247] mainSc(16),
+        // [248..255] dsArr(8), [256..263] vbArr(8), [264..271] vbOff(8), [272..327] copyRegion(56)
+        nint shClear = scBase;
+        nint shRpbi = scBase + (nint)8;
+        nint shVp = scBase + (nint)72;
+        nint shSc = scBase + (nint)96;
+        nint mainClear = scBase + (nint)112;
+        nint mainRpbi = scBase + (nint)144;
+        nint mainVp = scBase + (nint)208;
+        nint mainSc = scBase + (nint)232;
+        nint dsArr = scBase + (nint)248;
+        nint vbArr = scBase + (nint)256;
+        nint vbOff = scBase + (nint)264;
+        nint copyRegion = scBase + (nint)272;
+
+        NativeMemory.Fill(scBase, 0, 328);
         NativeMemory.Write<float>(shClear + (nint)0, 1.0f);
         NativeMemory.Write<uint>(shClear + (nint)4, 0u);
-        nint shRpbi = NativeMemory.Alloc(64);
-        NativeMemory.Fill(shRpbi, 0, 64);
         NativeMemory.Write<uint>(shRpbi + (nint)0, 43u);
         NativeMemory.Write<ulong>(shRpbi + (nint)16, this.shadowRenderPass);
         NativeMemory.Write<ulong>(shRpbi + (nint)24, this.shadowFramebuffer);
@@ -316,27 +367,17 @@ public sealed class VulkanInstancedShadowPipeline3D {
         NativeMemory.Write<uint>(shRpbi + (nint)48, 1u);
         NativeMemory.Write<nint>(shRpbi + (nint)56, shClear);
 
-        nint shVp = NativeMemory.Alloc(24);
-        NativeMemory.Write<float>(shVp + (nint)0, 0.0f);
-        NativeMemory.Write<float>(shVp + (nint)4, 0.0f);
         NativeMemory.Write<float>(shVp + (nint)8, (float)this.shadowSize);
         NativeMemory.Write<float>(shVp + (nint)12, (float)this.shadowSize);
-        NativeMemory.Write<float>(shVp + (nint)16, 0.0f);
         NativeMemory.Write<float>(shVp + (nint)20, 1.0f);
-        nint shSc = NativeMemory.Alloc(16);
-        NativeMemory.Write<int>(shSc + (nint)0, 0); NativeMemory.Write<int>(shSc + (nint)4, 0);
         NativeMemory.Write<uint>(shSc + (nint)8, (uint)this.shadowSize);
         NativeMemory.Write<uint>(shSc + (nint)12, (uint)this.shadowSize);
 
-        nint mainClear = NativeMemory.Alloc(32);
         NativeMemory.Write<float>(mainClear + (nint)0, clearR);
         NativeMemory.Write<float>(mainClear + (nint)4, clearG);
         NativeMemory.Write<float>(mainClear + (nint)8, clearB);
         NativeMemory.Write<float>(mainClear + (nint)12, 1.0f);
         NativeMemory.Write<float>(mainClear + (nint)16, 1.0f);
-        NativeMemory.Write<uint>(mainClear + (nint)20, 0u);
-        nint mainRpbi = NativeMemory.Alloc(64);
-        NativeMemory.Fill(mainRpbi, 0, 64);
         NativeMemory.Write<uint>(mainRpbi + (nint)0, 43u);
         NativeMemory.Write<ulong>(mainRpbi + (nint)16, this.mainRenderPass);
         NativeMemory.Write<ulong>(mainRpbi + (nint)24, this.mainFramebuffer);
@@ -345,60 +386,59 @@ public sealed class VulkanInstancedShadowPipeline3D {
         NativeMemory.Write<uint>(mainRpbi + (nint)48, 2u);
         NativeMemory.Write<nint>(mainRpbi + (nint)56, mainClear);
 
-        nint mainVp = NativeMemory.Alloc(24);
-        NativeMemory.Write<float>(mainVp + (nint)0, 0.0f);
-        NativeMemory.Write<float>(mainVp + (nint)4, 0.0f);
         NativeMemory.Write<float>(mainVp + (nint)8, (float)this.width);
         NativeMemory.Write<float>(mainVp + (nint)12, (float)this.height);
-        NativeMemory.Write<float>(mainVp + (nint)16, 0.0f);
         NativeMemory.Write<float>(mainVp + (nint)20, 1.0f);
-        nint mainSc = NativeMemory.Alloc(16);
-        NativeMemory.Write<int>(mainSc + (nint)0, 0); NativeMemory.Write<int>(mainSc + (nint)4, 0);
         NativeMemory.Write<uint>(mainSc + (nint)8, (uint)this.width);
         NativeMemory.Write<uint>(mainSc + (nint)12, (uint)this.height);
 
-        nint dsArr = NativeMemory.Alloc(8); NativeMemory.Write<ulong>(dsArr, dset);
-        nint vbArr = NativeMemory.Alloc(8); NativeMemory.Write<ulong>(vbArr, vbuf);
-        nint vbOff = NativeMemory.Alloc(8); NativeMemory.Write<ulong>(vbOff, 0UL);
-        nint copyRegion = NativeMemory.Alloc(56);
-        NativeMemory.Fill(copyRegion, 0, 56);
+        NativeMemory.Write<ulong>(dsArr, dset);
+        NativeMemory.Write<ulong>(vbArr, vbuf);
+        NativeMemory.Write<ulong>(vbOff, 0UL);
         NativeMemory.Write<uint>(copyRegion + (nint)16, 1u);
         NativeMemory.Write<uint>(copyRegion + (nint)28, 1u);
         NativeMemory.Write<uint>(copyRegion + (nint)44, (uint)this.width);
         NativeMemory.Write<uint>(copyRegion + (nint)48, (uint)this.height);
         NativeMemory.Write<uint>(copyRegion + (nint)52, 1u);
 
-        ulong rbVkBuf = copyToReadback ? this.EnsureReadbackVkBuffer() : 0UL;
-        if (copyToReadback && rbVkBuf == 0UL) {
-            NativeMemory.Free(copyRegion); NativeMemory.Free(vbOff); NativeMemory.Free(vbArr); NativeMemory.Free(dsArr);
-            NativeMemory.Free(mainSc); NativeMemory.Free(mainVp); NativeMemory.Free(mainRpbi); NativeMemory.Free(mainClear);
-            NativeMemory.Free(shSc); NativeMemory.Free(shVp); NativeMemory.Free(shRpbi); NativeMemory.Free(shClear);
-            return false;
-        }
         uint uIdxCount = (uint)indexCount;
         uint uInstCount = (uint)directInstanceCount;
         bool useIndirect = culler != null && indirectVk != 0UL;
+
+        bool reuseShadow = false;
+        if (!useIndirect && doShadow && this.shadowCacheValid && lightVpColMajor != null
+            && this.shadowCachedVb == vbuf && this.shadowCachedIb == ibuf
+            && this.shadowCachedIdxCount == indexCount && this.shadowCachedInstCount == directInstanceCount
+            && this.shadowCachedInstSerial == this.instSerial) {
+            reuseShadow = true;
+            for (int k = 0; k < 16; k = k + 1) {
+                if (this.shadowCachedLightVp[k] != lightVpColMajor[k]) { reuseShadow = false; break; }
+            }
+        }
+        bool needClearShadowLayout = !doShadow && !this.shadowClearedValid && !this.shadowCacheValid;
 
         Action<nint> record = (nint cmd) => {
             if (useIndirect) {
                 culler.RecordCullPass(cmd, slot, totalInstances, indexCount);
             }
-            // Pass 1: 2048² 硬件深度阴影通道（支持 Direct 或 GPU-Driven Indirect）
+            // Pass 1: 2048² 硬件深度阴影通道（静态几何与主光源未变时直接复用已驻留的只读阴影图）
             if (doShadow) {
-                NativeMemory.InvokeVoid(this.fnCmdBeginRenderPass, cmd, shRpbi, 0u);
-                NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 0u, this.shadowPipeline);
-                NativeMemory.InvokeVoid(this.fnCmdSetViewport, cmd, 0u, 1u, shVp);
-                NativeMemory.InvokeVoid(this.fnCmdSetScissor, cmd, 0u, 1u, shSc);
-                NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 0u, this.pipeLayout, 0u, 1u, dsArr, 0u, (nint)0);
-                NativeMemory.InvokeVoid(this.fnCmdBindVertexBuffers, cmd, 0u, 1u, vbArr, vbOff);
-                NativeMemory.InvokeVoid(this.fnCmdBindIndexBuffer, cmd, ibuf, 0UL, 1u);
-                if (useIndirect) {
-                    NativeMemory.InvokeVoid(this.fnCmdDrawIndexedIndirect, cmd, indirectVk, 0UL, 1u, 20u);
-                } else {
-                    NativeMemory.InvokeVoid(this.fnCmdDrawIndexed, cmd, uIdxCount, uInstCount, 0u, 0, 0u);
+                if (!reuseShadow) {
+                    NativeMemory.InvokeVoid(this.fnCmdBeginRenderPass, cmd, shRpbi, 0u);
+                    NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 0u, this.shadowPipeline);
+                    NativeMemory.InvokeVoid(this.fnCmdSetViewport, cmd, 0u, 1u, shVp);
+                    NativeMemory.InvokeVoid(this.fnCmdSetScissor, cmd, 0u, 1u, shSc);
+                    NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 0u, this.pipeLayout, 0u, 1u, dsArr, 0u, (nint)0);
+                    NativeMemory.InvokeVoid(this.fnCmdBindVertexBuffers, cmd, 0u, 1u, vbArr, vbOff);
+                    NativeMemory.InvokeVoid(this.fnCmdBindIndexBuffer, cmd, ibuf, 0UL, 1u);
+                    if (useIndirect) {
+                        NativeMemory.InvokeVoid(this.fnCmdDrawIndexedIndirect, cmd, indirectVk, 0UL, 1u, 20u);
+                    } else {
+                        NativeMemory.InvokeVoid(this.fnCmdDrawIndexed, cmd, uIdxCount, uInstCount, 0u, 0, 0u);
+                    }
+                    NativeMemory.InvokeVoid(this.fnCmdEndRenderPass, cmd);
                 }
-                NativeMemory.InvokeVoid(this.fnCmdEndRenderPass, cmd);
-            } else {
+            } else if (needClearShadowLayout) {
                 NativeMemory.InvokeVoid(this.fnCmdBeginRenderPass, cmd, shRpbi, 0u);
                 NativeMemory.InvokeVoid(this.fnCmdEndRenderPass, cmd);
             }
@@ -431,10 +471,28 @@ public sealed class VulkanInstancedShadowPipeline3D {
             ok = this.vk.SubmitCommandInternal(() => { record(this.vk.RawCommandBuffer); });
         }
 
-        NativeMemory.Free(copyRegion);
-        NativeMemory.Free(vbOff); NativeMemory.Free(vbArr); NativeMemory.Free(dsArr);
-        NativeMemory.Free(mainSc); NativeMemory.Free(mainVp); NativeMemory.Free(mainRpbi); NativeMemory.Free(mainClear);
-        NativeMemory.Free(shSc); NativeMemory.Free(shVp); NativeMemory.Free(shRpbi); NativeMemory.Free(shClear);
+        if (ok) {
+            if (useIndirect) {
+                this.shadowCacheValid = false;
+                this.shadowClearedValid = true;
+            } else if (doShadow) {
+                if (!reuseShadow && lightVpColMajor != null) {
+                    this.shadowCacheValid = true;
+                    this.shadowClearedValid = true;
+                    this.shadowCachedVb = vbuf;
+                    this.shadowCachedIb = ibuf;
+                    this.shadowCachedIdxCount = indexCount;
+                    this.shadowCachedInstCount = directInstanceCount;
+                    this.shadowCachedInstSerial = this.instSerial;
+                    for (int k = 0; k < 16; k = k + 1) {
+                        this.shadowCachedLightVp[k] = lightVpColMajor[k];
+                    }
+                }
+            } else {
+                this.shadowCacheValid = false;
+                this.shadowClearedValid = true;
+            }
+        }
         return ok;
     }
 
@@ -450,7 +508,9 @@ public sealed class VulkanInstancedShadowPipeline3D {
     }
 
     private bool UploadFrameUbo(int slot, VulkanFrameLighting3D l) {
-        nint p = NativeMemory.Alloc(208);
+        nint scBase = this.EnsureCmdScratch();
+        if (scBase == (nint)0) { return false; }
+        nint p = scBase + (nint)328;
         for (int k = 0; k < 16; k = k + 1) {
             NativeMemory.At<float>(p, (long)k) = l.ViewProjColMajor[k];
             NativeMemory.At<float>(p, 16L + (long)k) = l.LightVpColMajor[k];
@@ -476,9 +536,7 @@ public sealed class VulkanInstancedShadowPipeline3D {
         NativeMemory.At<float>(p, 49L) = 0.0f;
         NativeMemory.At<float>(p, 50L) = 0.0f;
         NativeMemory.At<float>(p, 51L) = 0.0f;
-        bool ok = this.vk.UploadBuffer(this.uboBufs[slot], p, 208L, 0L);
-        NativeMemory.Free(p);
-        return ok;
+        return this.vk.UploadBuffer(this.uboBufs[slot], p, 208L, 0L);
     }
 
     private bool LoadProcs() {
@@ -1012,6 +1070,12 @@ public sealed class VulkanInstancedShadowPipeline3D {
             if (this.shadowImage != 0UL) { NativeMemory.InvokeVoid(this.fnDestroyImage, dev, this.shadowImage, (nint)0); this.shadowImage = 0UL; }
             if (this.shadowMem != 0UL) { NativeMemory.InvokeVoid(this.vk.FnFreeMemory, dev, this.shadowMem, (nint)0); this.shadowMem = 0UL; }
         }
+        if (this.cmdScratch != (nint)0) {
+            NativeMemory.Free(this.cmdScratch);
+            this.cmdScratch = (nint)0;
+        }
+        this.shadowCacheValid = false;
+        this.shadowClearedValid = false;
         this.ready = false;
     }
 }
