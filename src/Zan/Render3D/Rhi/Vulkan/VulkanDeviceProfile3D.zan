@@ -18,6 +18,17 @@ public enum VulkanHardwareTier3D {
     HighEndDesktop = 3
 }
 
+public enum VulkanRenderPath3D {
+    DeferredTiled1024 = 0,
+    ForwardCsm3Cascade = 1
+}
+public enum VulkanQualityPreset3D {
+    Low = 0,
+    Medium = 1,
+    High = 2,
+    Ultra = 3
+}
+
 public sealed class VulkanDeviceProfile3D {
     public VulkanHardwareTier3D HardwareTier;
     public VulkanQualityPreset3D RecommendedPreset;
@@ -143,20 +154,4 @@ public sealed class VulkanDeviceProfile3D {
         return p;
     }
 
-    public void ApplyToMasterConfig(VulkanMasterConfig3D cfg) {
-        if (cfg == null) { return; }
-        cfg.ApplyPreset(this.RecommendedPreset);
-        cfg.RenderPath = this.RecommendedRenderPath;
-        cfg.EnableGpuCulling = this.RecommendGpuCulling;
-        cfg.EnableSsao = this.RecommendSsao;
-        cfg.EnableSsr = this.RecommendSsr;
-        cfg.EnableTaa = this.RecommendTaa;
-        cfg.CsmTileSize = this.SafeCsmTileSize;
-        cfg.MaxInstances = this.SafeMaxInstances;
-        if (cfg.SsrTaaConfig != null) {
-            cfg.SsrTaaConfig.EnableSsr = this.RecommendSsr;
-            cfg.SsrTaaConfig.EnableTaa = this.RecommendTaa;
-            if (this.RecommendSsrSteps > 0) { cfg.SsrTaaConfig.SsrMaxSteps = this.RecommendSsrSteps; }
-        }
-    }
 }
