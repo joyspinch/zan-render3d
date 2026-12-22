@@ -95,7 +95,7 @@ public sealed class UniversalDeferredScene3D {
     }
 }
 
-public sealed class UniversalMasterRenderer3D {
+public sealed class UniversalMasterRenderer3D : IDisposable {
     public const int DeviceIndexAuto = -1;
     public const int DeviceIndexSoftwareWarp = -2;
     public const int MaxPointLights = 1024;
@@ -448,14 +448,20 @@ public sealed class UniversalMasterRenderer3D {
         if (fnGetDc == (nint)0 || fnRelDc == (nint)0 || fnStretch == (nint)0) { return false; }
         nint hdc = NativeMemory.Invoke<nint>(fnGetDc, hwnd);
         if (hdc == (nint)0) { return false; }
-        nint bmi = NativeMemory.Alloc(44); NativeMemory.Fill(bmi, 0, 44);
-        NativeMemory.Write<uint>(bmi + (nint)0, 40u);
-        NativeMemory.Write<int>(bmi + (nint)4, sr.Width); NativeMemory.Write<int>(bmi + (nint)8, -sr.Height);
-        NativeMemory.Write<ushort>(bmi + (nint)12, (ushort)1); NativeMemory.Write<ushort>(bmi + (nint)14, (ushort)32);
-        int drawn = NativeMemory.Invoke<int>(fnStretch, hdc, 0, 0, sr.Width, sr.Height, 0, 0, sr.Width, sr.Height, pixels, bmi, 0u, 0x00CC0020u);
-        NativeMemory.Free(bmi);
-        NativeMemory.Invoke<int>(fnRelDc, hwnd, hdc);
-        return drawn > 0;
+        nint bmi = (nint)0;
+        try {
+            bmi = NativeMemory.Alloc(44);
+            if (bmi == (nint)0) { return false; }
+            NativeMemory.Fill(bmi, 0, 44);
+            NativeMemory.Write<uint>(bmi + (nint)0, 40u);
+            NativeMemory.Write<int>(bmi + (nint)4, sr.Width); NativeMemory.Write<int>(bmi + (nint)8, -sr.Height);
+            NativeMemory.Write<ushort>(bmi + (nint)12, (ushort)1); NativeMemory.Write<ushort>(bmi + (nint)14, (ushort)32);
+            int drawn = NativeMemory.Invoke<int>(fnStretch, hdc, 0, 0, sr.Width, sr.Height, 0, 0, sr.Width, sr.Height, pixels, bmi, 0u, 0x00CC0020u);
+            return drawn > 0;
+        } finally {
+            if (bmi != (nint)0) { NativeMemory.Free(bmi); }
+            NativeMemory.Invoke<int>(fnRelDc, hwnd, hdc);
+        }
 #else
         return false;
 #endif

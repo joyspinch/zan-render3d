@@ -223,7 +223,7 @@ internal sealed class UniversalCpuTex3D {
     public int AvgB;
 }
 
-public sealed class UniversalRenderer3D {
+public sealed class UniversalRenderer3D : IDisposable {
     public const int VertexStrideBytes = 48; // pos(12) + normal(12) + uv(8) + color(16)
     public const int DeviceIndexAuto = -1;
     public const int DeviceIndexSoftwareWarp = -2;
@@ -512,19 +512,23 @@ public sealed class UniversalRenderer3D {
         if (fnGetDc == (nint)0 || fnRelDc == (nint)0 || fnStretch == (nint)0) { return false; }
         nint hdc = NativeMemory.Invoke<nint>(fnGetDc, hwnd);
         if (hdc == (nint)0) { return false; }
-        // BITMAPINFOHEADER (40B), top-down (-height) 32bpp BI_RGB matches SoftRaster3D 0xAARRGGBB!
-        nint bmi = NativeMemory.Alloc(44);
-        NativeMemory.Fill(bmi, 0, 44);
-        NativeMemory.Write<uint>(bmi + (nint)0, 40u);
-        NativeMemory.Write<int>(bmi + (nint)4, sr.Width);
-        NativeMemory.Write<int>(bmi + (nint)8, -sr.Height);
-        NativeMemory.Write<ushort>(bmi + (nint)12, (ushort)1);
-        NativeMemory.Write<ushort>(bmi + (nint)14, (ushort)32);
-        int drawn = NativeMemory.Invoke<int>(fnStretch, hdc, 0, 0, sr.Width, sr.Height,
-            0, 0, sr.Width, sr.Height, pixels, bmi, 0u, 0x00CC0020u);
-        NativeMemory.Free(bmi);
-        NativeMemory.Invoke<int>(fnRelDc, hwnd, hdc);
-        return drawn > 0;
+        nint bmi = (nint)0;
+        try {
+            bmi = NativeMemory.Alloc(44);
+            if (bmi == (nint)0) { return false; }
+            NativeMemory.Fill(bmi, 0, 44);
+            NativeMemory.Write<uint>(bmi + (nint)0, 40u);
+            NativeMemory.Write<int>(bmi + (nint)4, sr.Width);
+            NativeMemory.Write<int>(bmi + (nint)8, -sr.Height);
+            NativeMemory.Write<ushort>(bmi + (nint)12, (ushort)1);
+            NativeMemory.Write<ushort>(bmi + (nint)14, (ushort)32);
+            int drawn = NativeMemory.Invoke<int>(fnStretch, hdc, 0, 0, sr.Width, sr.Height,
+                0, 0, sr.Width, sr.Height, pixels, bmi, 0u, 0x00CC0020u);
+            return drawn > 0;
+        } finally {
+            if (bmi != (nint)0) { NativeMemory.Free(bmi); }
+            NativeMemory.Invoke<int>(fnRelDc, hwnd, hdc);
+        }
 #else
         return false;
 #endif
@@ -844,14 +848,22 @@ public sealed class UniversalRenderer3D {
             return 0L;
         }
 
-        entry.MeasureBounds(verts48B);
-        entry.Handle = this.nextMeshHandle;
-        this.nextMeshHandle = this.nextMeshHandle + 1L;
-        this.meshes[entry.Handle] = entry;
-        if (entry.Handle > 0L && entry.Handle < (long)FastMeshCap && this.fastMeshes != null) {
-            this.fastMeshes[(int)entry.Handle] = entry;
+        bool meshAdopted = false;
+        try {
+            entry.MeasureBounds(verts48B);
+            entry.Handle = this.nextMeshHandle;
+            this.nextMeshHandle = this.nextMeshHandle + 1L;
+            this.meshes[entry.Handle] = entry;
+            meshAdopted = true;
+            if (entry.Handle > 0L && entry.Handle < (long)FastMeshCap && this.fastMeshes != null) {
+                this.fastMeshes[(int)entry.Handle] = entry;
+            }
+            return entry.Handle;
+        } finally {
+            if (!meshAdopted) {
+                this.FreeMeshResources(entry);
+            }
         }
-        return entry.Handle;
     }
 
     public void DestroyMesh(long meshHandle) {
