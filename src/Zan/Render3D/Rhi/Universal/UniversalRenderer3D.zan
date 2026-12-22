@@ -1072,10 +1072,7 @@ public sealed class UniversalRenderer3D {
     }
 
     private static int ClampByte(float v) {
-        int n = (int)(v * 255.0f + 0.5f);
-        if (n < 0) { return 0; }
-        if (n > 255) { return 255; }
-        return n;
+        return DetMath.Clamp((int)(v * 255.0f + 0.5f), 0, 255);
     }
 
     // 统一紧凑 RGBA8（W*H*4）读回，全后端字节序完全一致。
