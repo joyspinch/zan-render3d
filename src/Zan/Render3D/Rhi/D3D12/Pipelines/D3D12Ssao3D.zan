@@ -117,13 +117,7 @@ public sealed class D3D12Ssao3D {
         return true;
     }
 
-    private nint EnsureReadbackResource() {
-        if (this.readbackBuf == 0L) {
-            this.readbackBuf = this.d3d.CreateBuffer((long)this.readbackRowPitch * (long)this.height, GpuBufferUsage3D.Readback);
-            if (this.readbackBuf == 0L) { return (nint)0; }
-        }
-        return this.d3d.GetResourcePtr(this.readbackBuf);
-    }
+    private nint EnsureReadbackResource() { return this.d3d.EnsureReadbackResource(ref this.readbackBuf, this.readbackRowPitch, this.height); }
 
     public bool ExecuteFromCsmPipeline(D3D12CsmPipeline3D pipe, D3D12SsaoConfig3D cfg, bool copyToReadback) {
         if (!this.ready || pipe == null || !pipe.IsReady || pipe.Width != this.width || pipe.Height != this.height) { return false; }
@@ -230,7 +224,7 @@ public sealed class D3D12Ssao3D {
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, hx, hy, 1u);
 
             // Pass 2a: Bilateral Blur Horizontal (t0=aoRaw -> u0=aoTmp)
-            EmitTransition(cl, bar, this.aoRawTex, StateUnorderedAccess, StateNonPixelShaderResource);
+            D3D12Helper.EmitTransition(cl, bar, this.aoRawTex, StateUnorderedAccess, StateNonPixelShaderResource);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoBlurH);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, gRawSrv);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gTmpUav);
@@ -246,7 +240,7 @@ public sealed class D3D12Ssao3D {
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, hx, hy, 1u);
 
             // Pass 3: Full-res Upsample & Multiply Apply (t0=srcColor, t1=aoRaw -> u0=outTex)
-            EmitTransition(cl, bar, this.aoRawTex, StateUnorderedAccess, StateNonPixelShaderResource);
+            D3D12Helper.EmitTransition(cl, bar, this.aoRawTex, StateUnorderedAccess, StateNonPixelShaderResource);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoApply);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, gColorSrv);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 2u, gRawSrv);
@@ -261,9 +255,9 @@ public sealed class D3D12Ssao3D {
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 4u, bars);
 
             if (copyToReadback) {
-                EmitTransition(cl, bar, this.outTex, StateUnorderedAccess, StateCopySource);
+                D3D12Helper.EmitTransition(cl, bar, this.outTex, StateUnorderedAccess, StateCopySource);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 16), cl, dstLoc, 0u, 0u, 0u, srcLoc, (nint)0);
-                EmitTransition(cl, bar, this.outTex, StateCopySource, StateUnorderedAccess);
+                D3D12Helper.EmitTransition(cl, bar, this.outTex, StateCopySource, StateUnorderedAccess);
             }
         });
 
@@ -284,11 +278,6 @@ public sealed class D3D12Ssao3D {
         NativeMemory.Write<uint>(srvDesc + (nint)8, 0x1688u);
         NativeMemory.Write<uint>(srvDesc + (nint)20, 1u);
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 18), dev, res, srvDesc, this.heapCpuBase + (ulong)slot * (ulong)this.heapInc);
-    }
-
-    private static void EmitTransition(nint cl, nint bar, nint res, uint before, uint after) {
-        D3D12Helper.WriteTransition(bar, res, before, after);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
     }
 
     public static string BuildSsaoHlsl() {
@@ -376,14 +365,6 @@ public sealed class D3D12Ssao3D {
              + "}\n";
     }
 
-    private nint CompileCsPso(string hlsl, string entry) {
-        nint blob = D3D12Helper.CompileHlsl(hlsl, entry, "cs_5_0");
-        if (blob == (nint)0) { return (nint)0; }
-        nint pso = D3D12Helper.CreateComputePso(this.d3d.RawDevice, this.rootSig, blob);
-        D3D12Com.Release(ref blob);
-        return pso;
-    }
-
     private bool CreateRootSigAndPsos() {
         nint dev = this.d3d.RawDevice;
         nint r0 = NativeMemory.Alloc(20); NativeMemory.Fill(r0, 0, 20);
@@ -425,10 +406,10 @@ public sealed class D3D12Ssao3D {
         this.rootSig = rsObj;
 
         string hlsl = BuildSsaoHlsl();
-        this.psoSsao  = this.CompileCsPso(hlsl, "CSSsaoHalf");
-        this.psoBlurH = this.CompileCsPso(hlsl, "CSBilateralH");
-        this.psoBlurV = this.CompileCsPso(hlsl, "CSBilateralV");
-        this.psoApply = this.CompileCsPso(hlsl, "CSApplySsao");
+        this.psoSsao  = D3D12Helper.CompileCsPso(this.d3d.RawDevice, this.rootSig, hlsl, "CSSsaoHalf");
+        this.psoBlurH = D3D12Helper.CompileCsPso(this.d3d.RawDevice, this.rootSig, hlsl, "CSBilateralH");
+        this.psoBlurV = D3D12Helper.CompileCsPso(this.d3d.RawDevice, this.rootSig, hlsl, "CSBilateralV");
+        this.psoApply = D3D12Helper.CompileCsPso(this.d3d.RawDevice, this.rootSig, hlsl, "CSApplySsao");
         return this.psoSsao != (nint)0 && this.psoBlurH != (nint)0 && this.psoBlurV != (nint)0 && this.psoApply != (nint)0;
     }
 

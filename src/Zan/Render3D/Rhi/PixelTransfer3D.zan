@@ -1,12 +1,14 @@
 using System;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Threading;
 
 namespace Zan.Render3D.Rhi;
 
 internal static class PixelTransfer3D {
+    private static long nextStreamSerial = 0L;
     // RGBA8 ↔ BGRA8。支持原地转换、非对齐目标和非整组尾部。
     public static void SwapRedBlue(nint src, nint dst, long pixels) {
-        // 低字节在前，每组四个像素按 2,1,0,3 / 6,5,4,7 / ... 读取；4 路展开饱和 128-bit SIMD 吞吐。
         Vector128 order = Vector128.Create(0x0704050603000102L, 0x0F0C0D0E0B08090AL);
         long i = 0L;
         for (; i + 16L <= pixels; i += 16L) {
@@ -33,5 +35,311 @@ internal static class PixelTransfer3D {
             NativeMemory.Write<byte>(q + 2, red);
             NativeMemory.Write<byte>(q + 3, NativeMemory.Read<byte>(p + 3));
         }
+    }
+
+    public static float[] BuildDirectionalLightOrthoColMajor(
+        float dirX, float dirY, float dirZ,
+        float targetX, float targetY, float targetZ,
+        float halfExtent, float dist, float zNear, float zFar, bool vulkanFlipY) {
+        float dl = (float)Math.Sqrt((double)(dirX * dirX + dirY * dirY + dirZ * dirZ));
+        if (dl < 1e-6f) { dl = 1.0f; }
+        float lx = dirX / dl; float ly = dirY / dl; float lz = dirZ / dl;
+        float eyeX = targetX + lx * dist;
+        float eyeY = targetY + ly * dist;
+        float eyeZ = targetZ + lz * dist;
+        float fx = -lx; float fy = -ly; float fz = -lz;
+        float upX = 0.0f; float upY = 1.0f; float upZ = 0.0f;
+        if (Math.Abs((double)fy) > 0.96) { upY = 0.0f; upZ = 1.0f; }
+        float rx = fy * upZ - fz * upY;
+        float ry = fz * upX - fx * upZ;
+        float rz = fx * upY - fy * upX;
+        float rl = (float)Math.Sqrt((double)(rx * rx + ry * ry + rz * rz));
+        if (rl < 1e-6f) { rx = 1.0f; ry = 0.0f; rz = 0.0f; rl = 1.0f; }
+        rx /= rl; ry /= rl; rz /= rl;
+        float ux = ry * fz - rz * fy;
+        float uy = rz * fx - rx * fz;
+        float uz = rx * fy - ry * fx;
+        float[] v = new float[16];
+        v[0] = rx;   v[4] = ry;   v[8]  = rz;   v[12] = -(rx * eyeX + ry * eyeY + rz * eyeZ);
+        v[1] = ux;   v[5] = uy;   v[9]  = uz;   v[13] = -(ux * eyeX + uy * eyeY + uz * eyeZ);
+        v[2] = -fx;  v[6] = -fy;  v[10] = -fz;  v[14] = fx * eyeX + fy * eyeY + fz * eyeZ;
+        v[15] = 1.0f;
+        float invE = 1.0f / (halfExtent > 0.001f ? halfExtent : 1.0f);
+        float invZ = 1.0f / (zNear - zFar);
+        float[] p = new float[16];
+        p[0] = invE;
+        p[5] = vulkanFlipY ? -invE : invE;
+        p[10] = invZ;
+        p[14] = zNear * invZ;
+        p[15] = 1.0f;
+        float[] r = new float[16];
+        for (int col = 0; col < 4; col++) {
+            for (int row = 0; row < 4; row++) {
+                float s = 0.0f;
+                for (int k = 0; k < 4; k++) { s += p[k * 4 + row] * v[col * 4 + k]; }
+                r[col * 4 + row] = s;
+            }
+        }
+        return r;
+    }
+
+    // Practical Log-Linear 3 级联切分深度与 Texel-Snapped 防闪烁正交光空间矩阵（Vulkan / D3D12 共用单一真源）。
+    public static void ComputeCascadeSplitsAndMatrices(
+        float lightDirX, float lightDirY, float lightDirZ,
+        float camPosX, float camPosY, float camPosZ,
+        float camFwdX, float camFwdY, float camFwdZ,
+        float fovYRad, float aspect, float nearPlane, float farPlane,
+        float lambda, int cascadeTileSize,
+        ref float[] vp0, ref float[] vp1, ref float[] vp2,
+        out float outFwdX, out float outFwdY, out float outFwdZ,
+        out float outSplit0, out float outSplit1, out float outSplit2) {
+        if (nearPlane < 0.01f) { nearPlane = 0.01f; }
+        if (farPlane <= nearPlane + 0.1f) { farPlane = nearPlane + 100.0f; }
+        if (lambda < 0.0f) { lambda = 0.0f; } else if (lambda > 1.0f) { lambda = 1.0f; }
+        if (cascadeTileSize < 64) { cascadeTileSize = 64; }
+
+        float fl = (float)Math.Sqrt((double)(camFwdX * camFwdX + camFwdY * camFwdY + camFwdZ * camFwdZ));
+        if (fl < 0.00001f) { camFwdX = 0.0f; camFwdY = 0.0f; camFwdZ = -1.0f; fl = 1.0f; }
+        float fx = camFwdX / fl; float fy = camFwdY / fl; float fz = camFwdZ / fl;
+        outFwdX = fx; outFwdY = fy; outFwdZ = fz;
+
+        float ll = (float)Math.Sqrt((double)(lightDirX * lightDirX + lightDirY * lightDirY + lightDirZ * lightDirZ));
+        float lx = ll > 0.00001f ? lightDirX / ll : 0.0f;
+        float ly = ll > 0.00001f ? lightDirY / ll : 1.0f;
+        float lz = ll > 0.00001f ? lightDirZ / ll : 0.0f;
+
+        float lfx = -lx; float lfy = -ly; float lfz = -lz;
+        float rux = 0.0f; float ruy = 1.0f; float ruz = 0.0f;
+        if (ly > 0.98f || ly < -0.98f) { ruy = 0.0f; ruz = 1.0f; }
+        float lrx = lfy * ruz - lfz * ruy;
+        float lry = lfz * rux - lfx * ruz;
+        float lrz = lfx * ruy - lfy * rux;
+        float lrl = (float)Math.Sqrt((double)(lrx * lrx + lry * lry + lrz * lrz));
+        if (lrl < 0.00001f) { lrx = 1.0f; lry = 0.0f; lrz = 0.0f; lrl = 1.0f; }
+        lrx /= lrl; lry /= lrl; lrz /= lrl;
+        float lux = lry * lfz - lrz * lfy;
+        float luy = lrz * lfx - lrx * lfz;
+        float luz = lrx * lfy - lry * lfx;
+
+        float ratio = farPlane / nearPlane;
+        float s0 = lambda * (nearPlane * (float)Math.Pow((double)ratio, 1.0 / 3.0))
+                 + (1.0f - lambda) * (nearPlane + (farPlane - nearPlane) * (1.0f / 3.0f));
+        float s1 = lambda * (nearPlane * (float)Math.Pow((double)ratio, 2.0 / 3.0))
+                 + (1.0f - lambda) * (nearPlane + (farPlane - nearPlane) * (2.0f / 3.0f));
+        outSplit0 = s0; outSplit1 = s1; outSplit2 = farPlane;
+
+        float tanHalfY = (float)Math.Tan((double)(fovYRad * 0.5f));
+        float tanHalfX = tanHalfY * (aspect > 0.01f ? aspect : 1.0f);
+        float k2 = tanHalfX * tanHalfX + tanHalfY * tanHalfY;
+
+        if (vp0 == null || vp0.Length < 16) { vp0 = new float[16]; }
+        if (vp1 == null || vp1.Length < 16) { vp1 = new float[16]; }
+        if (vp2 == null || vp2.Length < 16) { vp2 = new float[16]; }
+
+        for (int c = 0; c < 3; c++) {
+            float dn = c == 0 ? nearPlane : (c == 1 ? s0 : s1);
+            float df = c == 0 ? s0 : (c == 1 ? s1 : farPlane);
+            float zC = 0.5f * (dn + df) * (1.0f + k2);
+            if (zC > df) { zC = df; }
+            float rFar = (float)Math.Sqrt((double)((df - zC) * (df - zC) + df * df * k2));
+            float rNear = (float)Math.Sqrt((double)((zC - dn) * (zC - dn) + dn * dn * k2));
+            float rad = rFar > rNear ? rFar : rNear;
+            rad = (float)Math.Ceiling((double)(rad * 16.0f)) / 16.0f;
+            if (rad < 1.0f) { rad = 1.0f; }
+
+            float wcx = camPosX + fx * zC;
+            float wcy = camPosY + fy * zC;
+            float wcz = camPosZ + fz * zC;
+            float cx = wcx * lrx + wcy * lry + wcz * lrz;
+            float cy = wcx * lux + wcy * luy + wcz * luz;
+            float cz = wcx * lfx + wcy * lfy + wcz * lfz;
+
+            float texelSize = (2.0f * rad) / (float)cascadeTileSize;
+            cx = (float)Math.Floor((double)(cx / texelSize)) * texelSize;
+            cy = (float)Math.Floor((double)(cy / texelSize)) * texelSize;
+
+            float rSnap = rad + texelSize;
+            float backExtent = rSnap * 2.5f;
+            if (backExtent < 40.0f) { backExtent = 40.0f; }
+            float zMin = cz - (rSnap + backExtent);
+            float zMax = cz + rSnap;
+            float sx = 1.0f / rSnap;
+            float sy = 1.0f / rSnap;
+            float sz = 1.0f / (zMax - zMin);
+
+            float[] dst = c == 0 ? vp0 : (c == 1 ? vp1 : vp2);
+            dst[0]  = lrx * sx;  dst[1]  = -lux * sy; dst[2]  = lfx * sz;   dst[3]  = 0.0f;
+            dst[4]  = lry * sx;  dst[5]  = -luy * sy; dst[6]  = lfy * sz;   dst[7]  = 0.0f;
+            dst[8]  = lrz * sx;  dst[9]  = -luz * sy; dst[10] = lfz * sz;   dst[11] = 0.0f;
+            dst[12] = -cx * sx;  dst[13] = cy * sy;   dst[14] = -zMin * sz; dst[15] = 1.0f;
+        }
+    }
+
+    public static void WriteInstanceTransformColor(nint dstBase, int instIndex,
+                                                   float tx, float ty, float tz,
+                                                   float sx, float sy, float sz,
+                                                   float r, float g, float b, float a) {
+        nint p = dstBase + (nint)((long)instIndex * 80L);
+        NativeMemory.Fill(p, 0, 64);
+        NativeMemory.At<float>(p, 0L) = sx;
+        NativeMemory.At<float>(p, 5L) = sy;
+        NativeMemory.At<float>(p, 10L) = sz;
+        NativeMemory.At<float>(p, 12L) = tx;
+        NativeMemory.At<float>(p, 13L) = ty;
+        NativeMemory.At<float>(p, 14L) = tz;
+        NativeMemory.At<float>(p, 15L) = 1.0f;
+        NativeMemory.At<float>(p, 16L) = r;
+        NativeMemory.At<float>(p, 17L) = g;
+        NativeMemory.At<float>(p, 18L) = b;
+        NativeMemory.At<float>(p, 19L) = a;
+    }
+
+    public static void WriteInstanceMatColor(nint dstBase, int index, float[] modelColMajor,
+                                             float r, float g, float b, float a) {
+        if (dstBase == (nint)0 || modelColMajor == null || modelColMajor.Length < 16) { return; }
+        nint p = dstBase + (nint)((long)index * 80L);
+        for (int k = 0; k < 16; k++) { NativeMemory.At<float>(p, (long)k) = modelColMajor[k]; }
+        NativeMemory.At<float>(p, 16L) = r;
+        NativeMemory.At<float>(p, 17L) = g;
+        NativeMemory.At<float>(p, 18L) = b;
+        NativeMemory.At<float>(p, 19L) = a;
+    }
+
+    public static void WritePointLight(nint dstBase, int index,
+                                       float px, float py, float pz, float range,
+                                       float r, float g, float b, float intensity) {
+        if (dstBase == (nint)0 || index < 0) { return; }
+        long f = (long)index * 8L;
+        NativeMemory.At<float>(dstBase, f + 0L) = px;
+        NativeMemory.At<float>(dstBase, f + 1L) = py;
+        NativeMemory.At<float>(dstBase, f + 2L) = pz;
+        NativeMemory.At<float>(dstBase, f + 3L) = range;
+        NativeMemory.At<float>(dstBase, f + 4L) = r;
+        NativeMemory.At<float>(dstBase, f + 5L) = g;
+        NativeMemory.At<float>(dstBase, f + 6L) = b;
+        NativeMemory.At<float>(dstBase, f + 7L) = intensity;
+    }
+
+    public static void WriteSkinnedVertex(
+        nint dstBase, int vertIdx,
+        float px, float py, float pz, float nx, float ny, float nz,
+        float u, float v, float tx, float ty, float tz, float tw,
+        float r, float g, float b, float a,
+        uint j0, uint j1, uint j2, uint j3,
+        float w0, float w1, float w2, float w3) {
+        nint p = dstBase + (nint)((long)vertIdx * 96L);
+        NativeMemory.At<float>(p, 0L)  = px; NativeMemory.At<float>(p, 1L)  = py; NativeMemory.At<float>(p, 2L)  = pz;
+        NativeMemory.At<float>(p, 3L)  = nx; NativeMemory.At<float>(p, 4L)  = ny; NativeMemory.At<float>(p, 5L)  = nz;
+        NativeMemory.At<float>(p, 6L)  = u;  NativeMemory.At<float>(p, 7L)  = v;
+        NativeMemory.At<float>(p, 8L)  = tx; NativeMemory.At<float>(p, 9L)  = ty; NativeMemory.At<float>(p, 10L) = tz; NativeMemory.At<float>(p, 11L) = tw;
+        NativeMemory.At<float>(p, 12L) = r;  NativeMemory.At<float>(p, 13L) = g;  NativeMemory.At<float>(p, 14L) = b;  NativeMemory.At<float>(p, 15L) = a;
+        NativeMemory.Write<uint>(p + (nint)64, j0);
+        NativeMemory.Write<uint>(p + (nint)68, j1);
+        NativeMemory.Write<uint>(p + (nint)72, j2);
+        NativeMemory.Write<uint>(p + (nint)76, j3);
+        NativeMemory.At<float>(p, 20L) = w0; NativeMemory.At<float>(p, 21L) = w1; NativeMemory.At<float>(p, 22L) = w2; NativeMemory.At<float>(p, 23L) = w3;
+    }
+
+    public static void SetNormalizedPlane(float[] dst, int off, float a, float b, float c, float d) {
+        float len = (float)Math.Sqrt((double)(a * a + b * b + c * c));
+        float inv = len > 1e-8f ? (1.0f / len) : 1.0f;
+        dst[off + 0] = a * inv;
+        dst[off + 1] = b * inv;
+        dst[off + 2] = c * inv;
+        dst[off + 3] = d * inv;
+    }
+
+    public static void WriteNormalizedPlane(nint dst16B, float a, float b, float c, float d) {
+        float len = (float)Math.Sqrt((double)(a * a + b * b + c * c));
+        float inv = len > 1e-8f ? (1.0f / len) : 1.0f;
+        NativeMemory.At<float>(dst16B, 0L) = a * inv;
+        NativeMemory.At<float>(dst16B, 1L) = b * inv;
+        NativeMemory.At<float>(dst16B, 2L) = c * inv;
+        NativeMemory.At<float>(dst16B, 3L) = d * inv;
+    }
+
+    public static void ExtractFrustumPlanesRowMajor(float[] m, float[] outPlanes24) {
+        if (m == null || m.Length < 16 || outPlanes24 == null || outPlanes24.Length < 24) { return; }
+        SetNormalizedPlane(outPlanes24, 0,  m[12] + m[0], m[13] + m[1], m[14] + m[2],  m[15] + m[3]);
+        SetNormalizedPlane(outPlanes24, 4,  m[12] - m[0], m[13] - m[1], m[14] - m[2],  m[15] - m[3]);
+        SetNormalizedPlane(outPlanes24, 8,  m[12] + m[4], m[13] + m[5], m[14] + m[6],  m[15] + m[7]);
+        SetNormalizedPlane(outPlanes24, 12, m[12] - m[4], m[13] - m[5], m[14] - m[6],  m[15] - m[7]);
+        SetNormalizedPlane(outPlanes24, 16, m[8],         m[9],         m[10],         m[11]);
+        SetNormalizedPlane(outPlanes24, 20, m[12] - m[8], m[13] - m[9], m[14] - m[10], m[15] - m[11]);
+    }
+
+    public static void ExtractFrustumPlanesColMajor(float[] m, float[] outPlanes24) {
+        if (m == null || m.Length < 16 || outPlanes24 == null || outPlanes24.Length < 24) { return; }
+        SetNormalizedPlane(outPlanes24, 0,  m[3] + m[0], m[7] + m[4], m[11] + m[8],  m[15] + m[12]);
+        SetNormalizedPlane(outPlanes24, 4,  m[3] - m[0], m[7] - m[4], m[11] - m[8],  m[15] - m[12]);
+        SetNormalizedPlane(outPlanes24, 8,  m[3] + m[1], m[7] + m[5], m[11] + m[9],  m[15] + m[13]);
+        SetNormalizedPlane(outPlanes24, 12, m[3] - m[1], m[7] - m[5], m[11] - m[9],  m[15] - m[13]);
+        SetNormalizedPlane(outPlanes24, 16, m[2],        m[6],        m[10],         m[14]);
+        SetNormalizedPlane(outPlanes24, 20, m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]);
+    }
+
+    public static void WriteFrustumPlanesColMajor(nint dst96B, float[] m) {
+        WriteNormalizedPlane(dst96B + (nint)0,  m[3] + m[0], m[7] + m[4], m[11] + m[8],  m[15] + m[12]);
+        WriteNormalizedPlane(dst96B + (nint)16, m[3] - m[0], m[7] - m[4], m[11] - m[8],  m[15] - m[12]);
+        WriteNormalizedPlane(dst96B + (nint)32, m[3] + m[1], m[7] + m[5], m[11] + m[9],  m[15] + m[13]);
+        WriteNormalizedPlane(dst96B + (nint)48, m[3] - m[1], m[7] - m[5], m[11] - m[9],  m[15] - m[13]);
+        WriteNormalizedPlane(dst96B + (nint)64, m[2],        m[6],        m[10],         m[14]);
+        WriteNormalizedPlane(dst96B + (nint)80, m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]);
+    }
+
+    // 打包与 GuiRuntime.BlitPixels 对接的流式原生位图头：
+    // 高 32 位为每渲染器实例唯一流 ID，低 32 位从 0x80000001 严格 +1 递增（既满足 s2 == s1 + 1UL，又命中 GPU 32 槽流式纹理池）。
+    public static nint PackNativeBitmapHeader(ref nint hdrPtr, nint argbBuf, int width, int height, ref ulong serial) {
+        int ps = sizeof(nint);
+        int hdrSz = ps == 8 ? 32 : 24;
+        if (hdrPtr == (nint)0) {
+            hdrPtr = NativeMemory.Alloc((nint)hdrSz);
+            if (hdrPtr == (nint)0) { return (nint)0; }
+            NativeMemory.Fill(hdrPtr, 0, (nint)hdrSz);
+        }
+        if ((serial & 0x80000000UL) == 0UL || (serial & 0x7FFFFFFFUL) == 0x7FFFFFFFUL) {
+            ulong sid = ((ulong)Atomic.FetchAdd(ref PixelTransfer3D.nextStreamSerial, 1L, MemoryOrder.Relaxed) + 1UL) & 0x7FFFFFFFUL;
+            serial = (sid << 32) | 0x80000000UL;
+        }
+        serial = serial + 1UL;
+        NativeMemory.Write<nint>(hdrPtr, argbBuf);
+        NativeMemory.Write<int>(hdrPtr + (nint)ps, width);
+        NativeMemory.Write<int>(hdrPtr + (nint)(ps + 4), height);
+        NativeMemory.Write<int>(hdrPtr + (nint)(ps + 8), width);
+        NativeMemory.Write<ulong>(hdrPtr + (nint)(ps == 8 ? 24 : 16), serial);
+        return hdrPtr;
+    }
+
+    public static bool PresentBgraWin32(nint hwnd, nint pixels, int width, int height) {
+#if WINDOWS
+        if (hwnd == (nint)0 || pixels == (nint)0 || width <= 0 || height <= 0) { return false; }
+        nint u32 = Interop.Load("user32.dll");
+        nint g32 = Interop.Load("gdi32.dll");
+        if (u32 == (nint)0 || g32 == (nint)0) { return false; }
+        nint fnGetDc = Interop.Symbol(u32, "GetDC");
+        nint fnRelDc = Interop.Symbol(u32, "ReleaseDC");
+        nint fnStretch = Interop.Symbol(g32, "StretchDIBits");
+        if (fnGetDc == (nint)0 || fnRelDc == (nint)0 || fnStretch == (nint)0) { return false; }
+        nint hdc = NativeMemory.Invoke<nint>(fnGetDc, hwnd);
+        if (hdc == (nint)0) { return false; }
+        nint bmi = (nint)0;
+        try {
+            bmi = NativeMemory.Alloc(44);
+            if (bmi == (nint)0) { return false; }
+            NativeMemory.Fill(bmi, 0, 44);
+            NativeMemory.Write<uint>(bmi + (nint)0, 40u);
+            NativeMemory.Write<int>(bmi + (nint)4, width);
+            NativeMemory.Write<int>(bmi + (nint)8, -height);
+            NativeMemory.Write<ushort>(bmi + (nint)12, (ushort)1);
+            NativeMemory.Write<ushort>(bmi + (nint)14, (ushort)32);
+            return NativeMemory.Invoke<int>(fnStretch, hdc, 0, 0, width, height,
+                0, 0, width, height, pixels, bmi, 0u, 0x00CC0020u) > 0;
+        } finally {
+            if (bmi != (nint)0) { NativeMemory.Free(bmi); }
+            NativeMemory.Invoke<int>(fnRelDc, hwnd, hdc);
+        }
+#else
+        return false;
+#endif
     }
 }

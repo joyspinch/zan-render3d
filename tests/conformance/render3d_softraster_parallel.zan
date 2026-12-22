@@ -1,6 +1,7 @@
 using System;
 using System.Numerics;
 using Zan.Gui.Graphics;
+using Zan.Gui.Graphics.Cpu;
 using Zan.Game.Render3D;
 using Zan.Game.Render3D.Software;
 using Zan.Render3D.Quality;
@@ -211,7 +212,8 @@ class Program {
 
     static void RendererScale() {
         Check(new SoftRenderer3D().Scale.MaxPixels == 1920 * 1080, "soft-default-budget");
-        GuiRuntime.SetRenderBackend(0);
+        CpuGuiBackend cpuBe = new CpuGuiBackend();
+        if (cpuBe != null) { GuiRuntime.SetRenderBackend(0); }
         int sid = GuiRuntime.CreateSurface(320, 180);
         SoftRenderer3D soft = new SoftRenderer3D();
         int cube = soft.RegisterMesh(Cube());

@@ -476,6 +476,14 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D, IDisposable {
         return this.ReadbackRows(bufferHandle, dstPtr, srcOffset, sizeBytes, sizeBytes, 1);
     }
 
+    internal nint EnsureReadbackResource(ref long readbackBuf, int rowPitch, int height) {
+        if (readbackBuf == 0L) {
+            readbackBuf = this.CreateBuffer((long)rowPitch * (long)height, GpuBufferUsage3D.Readback);
+            if (readbackBuf == 0L) { return (nint)0; }
+        }
+        return this.GetResourcePtr(readbackBuf);
+    }
+
     // RGBA8 目标紧密排列。先用 long 校验行宽，再计算总字节数，避免尺寸乘法溢出。
     internal bool ReadbackRgba8(long handle, nint dst, int width, int height, int pitch) {
         long rowBytes = (long)width * 4L;

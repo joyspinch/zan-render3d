@@ -379,20 +379,9 @@ public sealed class D3D12VolumetricWboit3D {
         // 1) WBOIT RootSig: [0]=CBV b0
         nint gRps = NativeMemory.Alloc(32); NativeMemory.Fill(gRps, 0, 32);
         NativeMemory.Write<uint>(gRps + (nint)0, 2u); NativeMemory.Write<uint>(gRps + (nint)8, 0u);
-        nint gRsd = NativeMemory.Alloc(40); NativeMemory.Fill(gRsd, 0, 40);
-        NativeMemory.Write<uint>(gRsd + (nint)0, 1u); NativeMemory.Write<nint>(gRsd + (nint)8, gRps); NativeMemory.Write<uint>(gRsd + (nint)32, 1u);
-        nint blob = (nint)0; nint err = (nint)0;
-        int hr = NativeMemory.Invoke<int>(D3D12Com.FnD3D12SerializeRootSignature, gRsd, 1u, ref blob, ref err);
-        NativeMemory.Free(gRsd); NativeMemory.Free(gRps);
-        if (err != (nint)0) { D3D12Com.Release(ref err); }
-        if (hr < 0 || blob == (nint)0) { return false; }
-        nint wRs = (nint)0;
-        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 16), dev, 0u,
-            NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(blob, 3), blob),
-            NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(blob, 4), blob), D3D12Com.IidD3D12RootSignature, ref wRs);
-        D3D12Com.Release(ref blob);
-        if (hr < 0 || wRs == (nint)0) { return false; }
-        this.wboitRootSig = wRs;
+        this.wboitRootSig = D3D12Helper.CreateRootSignature(dev, 1u, gRps, 0u, (nint)0, 1u);
+        NativeMemory.Free(gRps);
+        if (this.wboitRootSig == (nint)0) { return false; }
 
         // 2) Compute RootSig: [0]=CBV b0, [1]=UAV u1 (FroxelScatter), [2]=UAV u2 (FroxelAccum), [3]=Table(t0..t1), [4]=Table(u0)
         nint rSrvs = NativeMemory.Alloc(20); NativeMemory.Fill(rSrvs, 0, 20);
@@ -405,19 +394,9 @@ public sealed class D3D12VolumetricWboit3D {
         NativeMemory.Write<uint>(cRps + (nint)64, 4u); NativeMemory.Write<uint>(cRps + (nint)72, 2u);
         NativeMemory.Write<uint>(cRps + (nint)96, 0u); NativeMemory.Write<uint>(cRps + (nint)104, 1u); NativeMemory.Write<nint>(cRps + (nint)112, rSrvs);
         NativeMemory.Write<uint>(cRps + (nint)128, 0u); NativeMemory.Write<uint>(cRps + (nint)136, 1u); NativeMemory.Write<nint>(cRps + (nint)144, rOut);
-        nint cRsd = NativeMemory.Alloc(40); NativeMemory.Fill(cRsd, 0, 40);
-        NativeMemory.Write<uint>(cRsd + (nint)0, 5u); NativeMemory.Write<nint>(cRsd + (nint)8, cRps);
-        hr = NativeMemory.Invoke<int>(D3D12Com.FnD3D12SerializeRootSignature, cRsd, 1u, ref blob, ref err);
-        NativeMemory.Free(cRsd); NativeMemory.Free(cRps); NativeMemory.Free(rOut); NativeMemory.Free(rSrvs);
-        if (err != (nint)0) { D3D12Com.Release(ref err); }
-        if (hr < 0 || blob == (nint)0) { return false; }
-        nint cRs = (nint)0;
-        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 16), dev, 0u,
-            NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(blob, 3), blob),
-            NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(blob, 4), blob), D3D12Com.IidD3D12RootSignature, ref cRs);
-        D3D12Com.Release(ref blob);
-        if (hr < 0 || cRs == (nint)0) { return false; }
-        this.computeRootSig = cRs;
+        this.computeRootSig = D3D12Helper.CreateRootSignature(dev, 5u, cRps, 0u, (nint)0, 0u);
+        NativeMemory.Free(cRps); NativeMemory.Free(rOut); NativeMemory.Free(rSrvs);
+        if (this.computeRootSig == (nint)0) { return false; }
 
         string hlsl = BuildVolumetricWboitHlsl();
         nint vs = D3D12Helper.CompileHlsl(hlsl, "WboitVS", "vs_5_0");
@@ -473,7 +452,7 @@ public sealed class D3D12VolumetricWboit3D {
         NativeMemory.Write<uint>(desc + (nint)612, DxgiFormatD32Float);
         NativeMemory.Write<uint>(desc + (nint)616, 1u);
         nint gp = (nint)0;
-        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 10), dev, desc, D3D12Com.IidD3D12PipelineState, ref gp);
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 10), dev, desc, D3D12Com.IidD3D12PipelineState, ref gp);
         NativeMemory.Free(desc); NativeMemory.Free(ieds);
         Marshal.FreeHGlobal(sCol); Marshal.FreeHGlobal(sUv); Marshal.FreeHGlobal(sNrm); Marshal.FreeHGlobal(sPos);
         if (hr >= 0 && gp != (nint)0) { this.wboitPso = gp; }

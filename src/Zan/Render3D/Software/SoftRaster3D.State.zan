@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.Intrinsics;
 using System.Threading;
+using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Software;
 
@@ -244,20 +245,7 @@ public sealed partial class SoftRaster3D {
     public nint NativeBitmapPtr() {
         this.Flush();
         if (this.colorPtr == 0) { return 0; }
-        int ps = sizeof(nint);
-        int sz = ps == 8 ? 32 : 24;
-        if (this.bitmapPtr == 0) {
-            this.bitmapPtr = NativeMemory.Alloc((nint)sz);
-            if (this.bitmapPtr == 0) { return 0; }
-            NativeMemory.Fill(this.bitmapPtr, 0, (nint)sz);
-        }
-        this.serial = this.serial + 1UL;
-        new Span<nint>(this.bitmapPtr, 1)[0] = this.colorPtr;
-        new Span<int>(this.bitmapPtr + (nint)ps, 1)[0] = this.width;
-        new Span<int>(this.bitmapPtr + (nint)(ps + 4), 1)[0] = this.height;
-        new Span<int>(this.bitmapPtr + (nint)(ps + 8), 1)[0] = this.width;
-        new Span<ulong>(this.bitmapPtr + (nint)(ps == 8 ? 24 : 16), 1)[0] = this.serial;
-        return this.bitmapPtr;
+        return PixelTransfer3D.PackNativeBitmapHeader(ref this.bitmapPtr, this.colorPtr, this.width, this.height, ref this.serial);
     }
 
     bool EnsureUpscaleScratch(int sw, int numUpBands, int dw) {
@@ -335,20 +323,7 @@ public sealed partial class SoftRaster3D {
         } else {
             UpscaleRows(src, sw, sh, dst, dw, dh, 0, dh);
         }
-        int ps = sizeof(nint);
-        int sz = ps == 8 ? 32 : 24;
-        if (this.outBitmapPtr == 0) {
-            this.outBitmapPtr = NativeMemory.Alloc((nint)sz);
-            if (this.outBitmapPtr == 0) { return 0; }
-            NativeMemory.Fill(this.outBitmapPtr, 0, (nint)sz);
-        }
-        this.outSerial = this.outSerial + 1UL;
-        new Span<nint>(this.outBitmapPtr, 1)[0] = dst;
-        new Span<int>(this.outBitmapPtr + (nint)ps, 1)[0] = dw;
-        new Span<int>(this.outBitmapPtr + (nint)(ps + 4), 1)[0] = dh;
-        new Span<int>(this.outBitmapPtr + (nint)(ps + 8), 1)[0] = dw;
-        new Span<ulong>(this.outBitmapPtr + (nint)(ps == 8 ? 24 : 16), 1)[0] = this.outSerial;
-        return this.outBitmapPtr;
+        return PixelTransfer3D.PackNativeBitmapHeader(ref this.outBitmapPtr, dst, dw, dh, ref this.serial);
     }
 
     // 与 Lerp2 逐位严格等价的可分离无中间舍入双线性放大（纵向先判整行纯色直通或按 sw 求和，横向支持纯色游程直通、2x 无分支双像素写与缓存采样表）。

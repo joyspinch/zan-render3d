@@ -163,13 +163,7 @@ public sealed class D3D12SsrTaa3D {
         return true;
     }
 
-    private nint EnsureReadbackResource() {
-        if (this.readbackBuf == 0L) {
-            this.readbackBuf = this.d3d.CreateBuffer((long)this.readbackRowPitch * (long)this.height, GpuBufferUsage3D.Readback);
-            if (this.readbackBuf == 0L) { return (nint)0; }
-        }
-        return this.d3d.GetResourcePtr(this.readbackBuf);
-    }
+    private nint EnsureReadbackResource() { return this.d3d.EnsureReadbackResource(ref this.readbackBuf, this.readbackRowPitch, this.height); }
 
     public bool ExecuteFromDeferredPipeline(D3D12DeferredPipeline3D deferred,
                                             float[] currViewProjColMajor, float[] prevViewProjColMajor,
@@ -330,9 +324,9 @@ public sealed class D3D12SsrTaa3D {
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, exitN, bars);
 
             if (copyToReadback) {
-                EmitTransition(cl, bar, finalOut, StateUnorderedAccess, StateCopySource);
+                D3D12Helper.EmitTransition(cl, bar, finalOut, StateUnorderedAccess, StateCopySource);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 16), cl, dstLoc, 0u, 0u, 0u, srcLoc, (nint)0);
-                EmitTransition(cl, bar, finalOut, StateCopySource, StateUnorderedAccess);
+                D3D12Helper.EmitTransition(cl, bar, finalOut, StateCopySource, StateUnorderedAccess);
             }
         });
 
@@ -369,11 +363,6 @@ public sealed class D3D12SsrTaa3D {
             NativeMemory.At<float>(dst, floatOff + 0L) = 1.0f; NativeMemory.At<float>(dst, floatOff + 5L) = 1.0f;
             NativeMemory.At<float>(dst, floatOff + 10L) = 1.0f; NativeMemory.At<float>(dst, floatOff + 15L) = 1.0f;
         }
-    }
-
-    private static void EmitTransition(nint cl, nint bar, nint res, uint before, uint after) {
-        D3D12Helper.WriteTransition(bar, res, before, after);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
     }
 
     public static string BuildSsrTaaHlsl() {
@@ -476,14 +465,6 @@ public sealed class D3D12SsrTaa3D {
              + "}\n";
     }
 
-    private nint CompileCsPso(string hlsl, string entry) {
-        nint blob = D3D12Helper.CompileHlsl(hlsl, entry, "cs_5_0");
-        if (blob == (nint)0) { return (nint)0; }
-        nint pso = D3D12Helper.CreateComputePso(this.d3d.RawDevice, this.rootSig, blob);
-        D3D12Com.Release(ref blob);
-        return pso;
-    }
-
     private bool CreateRootSigAndPsos() {
         nint dev = this.d3d.RawDevice;
         // 6 Root Params: [0]=CBV b0, [1]=t0, [2]=t1, [3]=t2, [4]=t3, [5]=u0 + Linear Clamp Sampler s0
@@ -532,8 +513,8 @@ public sealed class D3D12SsrTaa3D {
         this.rootSig = rsObj;
 
         string hlsl = BuildSsrTaaHlsl();
-        this.psoSsr = this.CompileCsPso(hlsl, "CSSsr");
-        this.psoTaa = this.CompileCsPso(hlsl, "CSTaa");
+        this.psoSsr = D3D12Helper.CompileCsPso(this.d3d.RawDevice, this.rootSig, hlsl, "CSSsr");
+        this.psoTaa = D3D12Helper.CompileCsPso(this.d3d.RawDevice, this.rootSig, hlsl, "CSTaa");
         return this.psoSsr != (nint)0 && this.psoTaa != (nint)0;
     }
 

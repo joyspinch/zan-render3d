@@ -30,7 +30,7 @@ internal sealed class VkBufferEntry {
     public ulong SlabAllocSize;
 }
 
-public sealed class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
+public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
     private const int VkSuccess = 0;
     private const uint VkQueueGraphicsBit = 1u;
     private const uint VkQueueComputeBit = 2u;
@@ -1011,6 +1011,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
         this.fnCreatePipelineCache = VulkanLoader.GetDeviceProc(d, "vkCreatePipelineCache");
         this.fnGetPipelineCacheData = VulkanLoader.GetDeviceProc(d, "vkGetPipelineCacheData");
         this.fnDestroyPipelineCache = VulkanLoader.GetDeviceProc(d, "vkDestroyPipelineCache");
+        this.LoadGraphicsDeviceProcs();
         return this.fnGetDeviceQueue != (nint)0 && this.fnCreateCommandPool != (nint)0
             && this.fnCreateBuffer != (nint)0 && this.fnAllocateMemory != (nint)0
             && this.fnQueueSubmit != (nint)0 && this.fnCreateFence != (nint)0;
@@ -1304,173 +1305,46 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
         if (!this.ready || spirvWords == null || spirvWords.Length < 5 || groupCountX == 0u) { return false; }
         VkBufferEntry inBuf = this.ResolveBuffer(inBufHandle);
         VkBufferEntry outBuf = this.ResolveBuffer(outBufHandle);
-        if (inBuf == null || outBuf == null) {
-            return false;
-        }
-        int codeBytes = spirvWords.Length * 4;
-        nint codePtr = (nint)0;
-        nint smci = (nint)0;
-        ulong shaderMod = 0UL;
-        int rc = -1;
-        try {
-            codePtr = NativeMemory.Alloc(codeBytes);
-            smci = NativeMemory.Alloc(40);
-            if (codePtr == (nint)0 || smci == (nint)0) { return false; }
-            for (int i = 0; i < spirvWords.Length; i = i + 1) {
-                NativeMemory.At<uint>(codePtr, (long)i) = spirvWords[i];
-            }
-            NativeMemory.Fill(smci, 0, 40);
-            NativeMemory.Write<uint>(smci + (nint)0, 16u); // VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
-            NativeMemory.Write<ulong>(smci + (nint)24, (ulong)codeBytes);
-            NativeMemory.Write<nint>(smci + (nint)32, codePtr);
-            rc = NativeMemory.Invoke<int>(this.fnCreateShaderModule, this.device, smci, (nint)0, ref shaderMod);
-        } finally {
-            if (smci != (nint)0) { NativeMemory.Free(smci); }
-            if (codePtr != (nint)0) { NativeMemory.Free(codePtr); }
-        }
-        if (rc != VkSuccess || shaderMod == 0UL) { return false; }
+        if (inBuf == null || outBuf == null) { return false; }
 
-        nint bindings = (nint)0;
-        nint dslci = (nint)0;
-        nint dslArr = (nint)0;
-        nint plci = (nint)0;
-        nint entryName = (nint)0;
-        nint cpci = (nint)0;
-        nint poolSz = (nint)0;
-        nint dpci = (nint)0;
-        nint dsai = (nint)0;
-        nint bInfos = (nint)0;
-        nint writes = (nint)0;
-        nint dsPtr = (nint)0;
+        ulong shaderMod = this.CreateShaderModule(spirvWords);
+        if (shaderMod == 0UL) { return false; }
         ulong dsl = 0UL;
         ulong pipeLayout = 0UL;
         ulong pipeline = 0UL;
         ulong descPool = 0UL;
-        ulong descSet = 0UL;
-        bool ok = false;
+        nint dsPtr = (nint)0;
         try {
-            // DescriptorSetLayout: binding 0 & binding 1 = STORAGE_BUFFER (7), stage = COMPUTE (0x20)
-            bindings = NativeMemory.Alloc(48);
-            dslci = NativeMemory.Alloc(32);
-            if (bindings == (nint)0 || dslci == (nint)0) { return false; }
-            NativeMemory.Fill(bindings, 0, 48);
-            NativeMemory.Write<uint>(bindings + (nint)0, 0u);
-            NativeMemory.Write<uint>(bindings + (nint)4, 7u);
-            NativeMemory.Write<uint>(bindings + (nint)8, 1u);
-            NativeMemory.Write<uint>(bindings + (nint)12, 0x20u);
-            NativeMemory.Write<uint>(bindings + (nint)24, 1u);
-            NativeMemory.Write<uint>(bindings + (nint)28, 7u);
-            NativeMemory.Write<uint>(bindings + (nint)32, 1u);
-            NativeMemory.Write<uint>(bindings + (nint)36, 0x20u);
-            NativeMemory.Fill(dslci, 0, 32);
-            NativeMemory.Write<uint>(dslci + (nint)0, 32u);
-            NativeMemory.Write<uint>(dslci + (nint)20, 2u);
-            NativeMemory.Write<nint>(dslci + (nint)24, bindings);
-            rc = NativeMemory.Invoke<int>(this.fnCreateDescSetLayout, this.device, dslci, (nint)0, ref dsl);
-            if (rc == VkSuccess && dsl != 0UL) {
-                dslArr = NativeMemory.Alloc(8);
-                plci = NativeMemory.Alloc(48);
-                if (dslArr == (nint)0 || plci == (nint)0) { return false; }
-                NativeMemory.Write<ulong>(dslArr, dsl);
-                NativeMemory.Fill(plci, 0, 48);
-                NativeMemory.Write<uint>(plci + (nint)0, 30u);
-                NativeMemory.Write<uint>(plci + (nint)20, 1u);
-                NativeMemory.Write<nint>(plci + (nint)24, dslArr);
-                rc = NativeMemory.Invoke<int>(this.fnCreatePipelineLayout, this.device, plci, (nint)0, ref pipeLayout);
-
-                if (rc == VkSuccess && pipeLayout != 0UL) {
-                    entryName = Marshal.StringToHGlobalUtf8("main");
-                    cpci = NativeMemory.Alloc(96);
-                    if (entryName == (nint)0 || cpci == (nint)0) { return false; }
-                    NativeMemory.Fill(cpci, 0, 96);
-                    NativeMemory.Write<uint>(cpci + (nint)0, 29u); // VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
-                    NativeMemory.Write<uint>(cpci + (nint)24, 18u); // VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
-                    NativeMemory.Write<uint>(cpci + (nint)44, 0x20u); // VK_SHADER_STAGE_COMPUTE_BIT
-                    NativeMemory.Write<ulong>(cpci + (nint)48, shaderMod);
-                    NativeMemory.Write<nint>(cpci + (nint)56, entryName);
-                    NativeMemory.Write<ulong>(cpci + (nint)72, pipeLayout);
-                    NativeMemory.Write<int>(cpci + (nint)88, -1);
-                    rc = NativeMemory.Invoke<int>(this.fnCreateComputePipelines, this.device, this.pipelineCache, 1u, cpci, (nint)0, ref pipeline);
-
-                    if (rc == VkSuccess && pipeline != 0UL) {
-                        poolSz = NativeMemory.Alloc(8);
-                        dpci = NativeMemory.Alloc(40);
-                        if (poolSz == (nint)0 || dpci == (nint)0) { return false; }
-                        NativeMemory.Write<uint>(poolSz + (nint)0, 7u);
-                        NativeMemory.Write<uint>(poolSz + (nint)4, 2u);
-                        NativeMemory.Fill(dpci, 0, 40);
-                        NativeMemory.Write<uint>(dpci + (nint)0, 33u);
-                        NativeMemory.Write<uint>(dpci + (nint)20, 1u);
-                        NativeMemory.Write<uint>(dpci + (nint)24, 1u);
-                        NativeMemory.Write<nint>(dpci + (nint)32, poolSz);
-                        rc = NativeMemory.Invoke<int>(this.fnCreateDescPool, this.device, dpci, (nint)0, ref descPool);
-
-                        if (rc == VkSuccess && descPool != 0UL) {
-                            dsai = NativeMemory.Alloc(40);
-                            if (dsai == (nint)0) { return false; }
-                            NativeMemory.Fill(dsai, 0, 40);
-                            NativeMemory.Write<uint>(dsai + (nint)0, 34u);
-                            NativeMemory.Write<ulong>(dsai + (nint)16, descPool);
-                            NativeMemory.Write<uint>(dsai + (nint)24, 1u);
-                            NativeMemory.Write<nint>(dsai + (nint)32, dslArr);
-                            rc = NativeMemory.Invoke<int>(this.fnAllocDescSets, this.device, dsai, ref descSet);
-
-                            if (rc == VkSuccess && descSet != 0UL) {
-                                bInfos = NativeMemory.Alloc(48);
-                                writes = NativeMemory.Alloc(128);
-                                dsPtr = NativeMemory.Alloc(8);
-                                if (bInfos == (nint)0 || writes == (nint)0 || dsPtr == (nint)0) { return false; }
-                                NativeMemory.Write<ulong>(bInfos + (nint)0, inBuf.Buffer);
-                                NativeMemory.Write<ulong>(bInfos + (nint)8, 0UL);
-                                NativeMemory.Write<ulong>(bInfos + (nint)16, (ulong)inBuf.Size);
-                                NativeMemory.Write<ulong>(bInfos + (nint)24, outBuf.Buffer);
-                                NativeMemory.Write<ulong>(bInfos + (nint)32, 0UL);
-                                NativeMemory.Write<ulong>(bInfos + (nint)40, (ulong)outBuf.Size);
-                                NativeMemory.Fill(writes, 0, 128);
-                                for (int b = 0; b < 2; b = b + 1) {
-                                    nint w = writes + (nint)(b * 64);
-                                    NativeMemory.Write<uint>(w + (nint)0, 35u);
-                                    NativeMemory.Write<ulong>(w + (nint)16, descSet);
-                                    NativeMemory.Write<uint>(w + (nint)24, (uint)b);
-                                    NativeMemory.Write<uint>(w + (nint)32, 1u);
-                                    NativeMemory.Write<uint>(w + (nint)36, 7u);
-                                    NativeMemory.Write<nint>(w + (nint)48, bInfos + (nint)(b * 24));
-                                }
-                                NativeMemory.InvokeVoid(this.fnUpdateDescSets, this.device, 2u, writes, 0u, (nint)0);
-
-                                NativeMemory.Write<ulong>(dsPtr, descSet);
-                                ulong pl = pipeLayout;
-                                ulong pp = pipeline;
-                                nint dsLocal = dsPtr;
-                                ok = this.BeginAndSubmitCommand(() => {
-                                    NativeMemory.InvokeVoid(this.fnCmdBindPipeline, this.commandBuffer, 1u, pp);
-                                    NativeMemory.InvokeVoid(this.fnCmdBindDescriptorSets, this.commandBuffer, 1u, pl, 0u, 1u, dsLocal, 0u, (nint)0);
-                                    NativeMemory.InvokeVoid(this.fnCmdDispatch, this.commandBuffer, groupCountX, 1u, 1u);
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            return ok;
+            dsl = this.CreateSequentialDescSetLayout(new uint[] { 7u, 7u }, 0x20u);
+            if (dsl == 0UL) { return false; }
+            pipeLayout = this.CreatePipelineLayout(dsl, 0u, 0u);
+            if (pipeLayout == 0UL) { return false; }
+            pipeline = this.CreateComputePipeline(shaderMod, pipeLayout);
+            if (pipeline == 0UL) { return false; }
+            descPool = this.CreateDescPool(1u, 0u, new uint[] { 7u }, new uint[] { 2u });
+            if (descPool == 0UL) { return false; }
+            ulong descSet = this.AllocDescSet(descPool, dsl);
+            if (descSet == 0UL) { return false; }
+            this.UpdateSingleBufferDesc(descSet, 0u, 7u, inBuf.Buffer, (ulong)inBuf.Size);
+            this.UpdateSingleBufferDesc(descSet, 1u, 7u, outBuf.Buffer, (ulong)outBuf.Size);
+            dsPtr = NativeMemory.Alloc(8);
+            if (dsPtr == (nint)0) { return false; }
+            NativeMemory.Write<ulong>(dsPtr, descSet);
+            ulong pl = pipeLayout;
+            ulong pp = pipeline;
+            nint dsLocal = dsPtr;
+            return this.BeginAndSubmitCommand(() => {
+                NativeMemory.InvokeVoid(this.fnCmdBindPipeline, this.commandBuffer, 1u, pp);
+                NativeMemory.InvokeVoid(this.fnCmdBindDescriptorSets, this.commandBuffer, 1u, pl, 0u, 1u, dsLocal, 0u, (nint)0);
+                NativeMemory.InvokeVoid(this.fnCmdDispatch, this.commandBuffer, groupCountX, 1u, 1u);
+            });
         } finally {
             if (dsPtr != (nint)0) { NativeMemory.Free(dsPtr); }
-            if (writes != (nint)0) { NativeMemory.Free(writes); }
-            if (bInfos != (nint)0) { NativeMemory.Free(bInfos); }
-            if (dsai != (nint)0) { NativeMemory.Free(dsai); }
-            if (dpci != (nint)0) { NativeMemory.Free(dpci); }
-            if (poolSz != (nint)0) { NativeMemory.Free(poolSz); }
-            if (cpci != (nint)0) { NativeMemory.Free(cpci); }
-            if (entryName != (nint)0) { Marshal.FreeHGlobal(entryName); }
-            if (plci != (nint)0) { NativeMemory.Free(plci); }
-            if (dslArr != (nint)0) { NativeMemory.Free(dslArr); }
-            if (dslci != (nint)0) { NativeMemory.Free(dslci); }
-            if (bindings != (nint)0) { NativeMemory.Free(bindings); }
-            if (descPool != 0UL) { NativeMemory.InvokeVoid(this.fnDestroyDescPool, this.device, descPool, (nint)0); }
-            if (pipeline != 0UL) { NativeMemory.InvokeVoid(this.fnDestroyPipeline, this.device, pipeline, (nint)0); }
-            if (pipeLayout != 0UL) { NativeMemory.InvokeVoid(this.fnDestroyPipelineLayout, this.device, pipeLayout, (nint)0); }
-            if (dsl != 0UL) { NativeMemory.InvokeVoid(this.fnDestroyDescSetLayout, this.device, dsl, (nint)0); }
-            NativeMemory.InvokeVoid(this.fnDestroyShaderModule, this.device, shaderMod, (nint)0);
+            this.DestroyDescPool(ref descPool);
+            this.DestroyPipeline(ref pipeline);
+            this.DestroyPipelineLayout(ref pipeLayout);
+            this.DestroyDescSetLayout(ref dsl);
+            this.DestroyShaderModule(ref shaderMod);
         }
     }
 

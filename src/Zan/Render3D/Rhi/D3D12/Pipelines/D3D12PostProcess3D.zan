@@ -104,13 +104,7 @@ public sealed class D3D12PostProcess3D {
         return true;
     }
 
-    private nint EnsureReadbackResource() {
-        if (this.readbackBuf == 0L) {
-            this.readbackBuf = this.d3d.CreateBuffer((long)this.readbackRowPitch * (long)this.height, GpuBufferUsage3D.Readback);
-            if (this.readbackBuf == 0L) { return (nint)0; }
-        }
-        return this.d3d.GetResourcePtr(this.readbackBuf);
-    }
+    private nint EnsureReadbackResource() { return this.d3d.EnsureReadbackResource(ref this.readbackBuf, this.readbackRowPitch, this.height); }
 
     // 便捷对 D3D12RasterPipeline3D 颜色输出直接执行零拷贝后处理。
     public bool ExecuteFromPipeline(D3D12RasterPipeline3D pipe, D3D12PostConfig3D cfg, bool copyToReadback) {
@@ -231,7 +225,7 @@ public sealed class D3D12PostProcess3D {
 
         bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
             if (srcCurrentState != StateNonPixelShaderResource) {
-                EmitTransition(cl, bar, srcColorRes, srcCurrentState, StateNonPixelShaderResource);
+                D3D12Helper.EmitTransition(cl, bar, srcColorRes, srcCurrentState, StateNonPixelShaderResource);
             }
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 28), cl, 1u, heapArr);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 29), cl, this.rootSig);
@@ -251,7 +245,7 @@ public sealed class D3D12PostProcess3D {
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, gxHalf, gyHalf, 1u);
 
                 // Pass 2: BlurH (bloomPing SRV -> bloomPong UAV)
-                EmitTransition(cl, bar, this.bloomPingTex, StateUnorderedAccess, StateNonPixelShaderResource);
+                D3D12Helper.EmitTransition(cl, bar, this.bloomPingTex, StateUnorderedAccess, StateNonPixelShaderResource);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoBlurH);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, gPingSrv);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gPongUav);
@@ -266,7 +260,7 @@ public sealed class D3D12PostProcess3D {
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gPingUav);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, gxHalf, gyHalf, 1u);
 
-                EmitTransition(cl, bar, this.bloomPingTex, StateUnorderedAccess, StateNonPixelShaderResource);
+                D3D12Helper.EmitTransition(cl, bar, this.bloomPingTex, StateUnorderedAccess, StateNonPixelShaderResource);
             }
 
             // Pass 4: Composite + FXAA + ACES + Vignette (src + bloomPing -> outTex UAV)
@@ -293,9 +287,9 @@ public sealed class D3D12PostProcess3D {
             }
 
             if (copyToReadback) {
-                EmitTransition(cl, bar, this.outTex, StateUnorderedAccess, StateCopySource);
+                D3D12Helper.EmitTransition(cl, bar, this.outTex, StateUnorderedAccess, StateCopySource);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 16), cl, dstLoc, 0u, 0u, 0u, srcLoc, (nint)0);
-                EmitTransition(cl, bar, this.outTex, StateCopySource, StateUnorderedAccess);
+                D3D12Helper.EmitTransition(cl, bar, this.outTex, StateCopySource, StateUnorderedAccess);
             }
         });
 
@@ -316,11 +310,6 @@ public sealed class D3D12PostProcess3D {
         NativeMemory.Write<uint>(srvDesc + (nint)8, 0x1688u);
         NativeMemory.Write<uint>(srvDesc + (nint)20, 1u);
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 18), dev, res, srvDesc, this.heapCpuBase);
-    }
-
-    private static void EmitTransition(nint cl, nint bar, nint res, uint before, uint after) {
-        D3D12Helper.WriteTransition(bar, res, before, after);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
     }
 
     private static string BuildPostHlsl() {
@@ -403,14 +392,6 @@ public sealed class D3D12PostProcess3D {
              + "}\n";
     }
 
-    private nint CompileCsPso(string hlsl, string entry) {
-        nint blob = D3D12Helper.CompileHlsl(hlsl, entry, "cs_5_0");
-        if (blob == (nint)0) { return (nint)0; }
-        nint pso = D3D12Helper.CreateComputePso(this.d3d.RawDevice, this.rootSig, blob);
-        D3D12Com.Release(ref blob);
-        return pso;
-    }
-
     private bool CreateRootSigAndPsos() {
         nint dev = this.d3d.RawDevice;
         nint r0 = NativeMemory.Alloc(20); NativeMemory.Fill(r0, 0, 20);
@@ -456,10 +437,10 @@ public sealed class D3D12PostProcess3D {
         this.rootSig = rsObj;
 
         string hlsl = BuildPostHlsl();
-        this.psoBright = this.CompileCsPso(hlsl, "CSBrightPass");
-        this.psoBlurH = this.CompileCsPso(hlsl, "CSBlurH");
-        this.psoBlurV = this.CompileCsPso(hlsl, "CSBlurV");
-        this.psoComposite = this.CompileCsPso(hlsl, "CSCompositeFxaa");
+        this.psoBright = D3D12Helper.CompileCsPso(this.d3d.RawDevice, this.rootSig, hlsl, "CSBrightPass");
+        this.psoBlurH = D3D12Helper.CompileCsPso(this.d3d.RawDevice, this.rootSig, hlsl, "CSBlurH");
+        this.psoBlurV = D3D12Helper.CompileCsPso(this.d3d.RawDevice, this.rootSig, hlsl, "CSBlurV");
+        this.psoComposite = D3D12Helper.CompileCsPso(this.d3d.RawDevice, this.rootSig, hlsl, "CSCompositeFxaa");
         return this.psoBright != (nint)0 && this.psoBlurH != (nint)0 && this.psoBlurV != (nint)0 && this.psoComposite != (nint)0;
     }
 

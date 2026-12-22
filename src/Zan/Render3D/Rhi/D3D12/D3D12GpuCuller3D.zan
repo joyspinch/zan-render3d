@@ -134,14 +134,14 @@ public sealed class D3D12GpuCuller3D {
         uint groups = (uint)((totalInstances + 63) / 64);
 
         if (!this.uavInitialized) {
-            EmitTransition(cl, bar, visRes, StateCommon, StateUnorderedAccess);
-            EmitTransition(cl, bar, indRes, StateCommon, StateCopyDest);
+            D3D12Helper.EmitTransition(cl, bar, visRes, StateCommon, StateUnorderedAccess);
+            D3D12Helper.EmitTransition(cl, bar, indRes, StateCommon, StateCopyDest);
             this.uavInitialized = true;
         } else {
-            EmitTransition(cl, bar, indRes, StateUnorderedAccess, StateCopyDest);
+            D3D12Helper.EmitTransition(cl, bar, indRes, StateUnorderedAccess, StateCopyDest);
         }
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 15), cl, indRes, 0UL, initRes, 0UL, 20UL);
-        EmitTransition(cl, bar, indRes, StateCopyDest, StateUnorderedAccess);
+        D3D12Helper.EmitTransition(cl, bar, indRes, StateCopyDest, StateUnorderedAccess);
 
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.computePso);
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 29), cl, this.rootSig);
@@ -151,8 +151,8 @@ public sealed class D3D12GpuCuller3D {
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 3u, visGpu);
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 4u, indGpu);
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, groups, 1u, 1u);
-        EmitUavBarrier(cl, bar, visRes);
-        EmitUavBarrier(cl, bar, indRes);
+        D3D12Helper.EmitUavBarrier(cl, bar, visRes);
+        D3D12Helper.EmitUavBarrier(cl, bar, indRes);
     }
 
     // 执行 GPU Compute 6 平面视锥剔除与实例压缩；copyArgsToReadback=true 时回拷 20B 间接参数供 CPU 统计。
@@ -167,9 +167,9 @@ public sealed class D3D12GpuCuller3D {
         bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
             this.RecordCullPass(cl, bar, totalInstances);
             if (copyArgsToReadback) {
-                EmitTransition(cl, bar, indRes, StateUnorderedAccess, StateCopySource);
+                D3D12Helper.EmitTransition(cl, bar, indRes, StateUnorderedAccess, StateCopySource);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 15), cl, rbRes, 0UL, indRes, 0UL, 20UL);
-                EmitTransition(cl, bar, indRes, StateCopySource, StateUnorderedAccess);
+                D3D12Helper.EmitTransition(cl, bar, indRes, StateCopySource, StateUnorderedAccess);
             }
         });
         NativeMemory.Free(bar);
@@ -200,23 +200,6 @@ public sealed class D3D12GpuCuller3D {
         float l = (float)Math.Sqrt((double)(a * a + b * b + c * c));
         if (l < 1e-6f) { l = 1.0f; }
         p[off + 0] = a / l; p[off + 1] = b / l; p[off + 2] = c / l; p[off + 3] = d / l;
-    }
-
-    private static void EmitTransition(nint cl, nint bar, nint res, uint before, uint after) {
-        NativeMemory.Fill(bar, 0, 32);
-        NativeMemory.Write<uint>(bar + (nint)0, 0u);
-        NativeMemory.Write<nint>(bar + (nint)8, res);
-        NativeMemory.Write<uint>(bar + (nint)16, 0xFFFFFFFFu);
-        NativeMemory.Write<uint>(bar + (nint)20, before);
-        NativeMemory.Write<uint>(bar + (nint)24, after);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
-    }
-
-    private static void EmitUavBarrier(nint cl, nint bar, nint res) {
-        NativeMemory.Fill(bar, 0, 32);
-        NativeMemory.Write<uint>(bar + (nint)0, 2u); // D3D12_RESOURCE_BARRIER_TYPE_UAV
-        NativeMemory.Write<nint>(bar + (nint)8, res);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
     }
 
     private static string BuildCullComputeHlsl() {
@@ -253,23 +236,9 @@ public sealed class D3D12GpuCuller3D {
         WriteRootDesc(rps + (nint)96,  4u, 0u); // UAV u0
         WriteRootDesc(rps + (nint)128, 4u, 1u); // UAV u1
 
-        nint rsd = NativeMemory.Alloc(40); NativeMemory.Fill(rsd, 0, 40);
-        NativeMemory.Write<uint>(rsd + (nint)0, 5u);
-        NativeMemory.Write<nint>(rsd + (nint)8, rps);
-
-        nint rsBlob = (nint)0; nint errBlob = (nint)0;
-        int hr = NativeMemory.Invoke<int>(D3D12Com.FnD3D12SerializeRootSignature, rsd, 1u, ref rsBlob, ref errBlob);
-        NativeMemory.Free(rsd); NativeMemory.Free(rps);
-        if (errBlob != (nint)0) { D3D12Com.Release(ref errBlob); }
-        if (hr < 0 || rsBlob == (nint)0) { return false; }
-
-        nint rsPtr = NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(rsBlob, 3), rsBlob);
-        ulong rsLen = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(rsBlob, 4), rsBlob);
-        nint rsObj = (nint)0;
-        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 16), dev, 0u, rsPtr, rsLen, D3D12Com.IidD3D12RootSignature, ref rsObj);
-        D3D12Com.Release(ref rsBlob);
-        if (hr < 0 || rsObj == (nint)0) { return false; }
-        this.rootSig = rsObj;
+        this.rootSig = D3D12Helper.CreateRootSignature(dev, 5u, rps, 0u, (nint)0, 0u);
+        NativeMemory.Free(rps);
+        if (this.rootSig == (nint)0) { return false; }
 
         nint csBlob = D3D12Helper.CompileHlsl(BuildCullComputeHlsl(), "CSMain", "cs_5_0");
         if (csBlob == (nint)0) { return false; }
@@ -286,7 +255,7 @@ public sealed class D3D12GpuCuller3D {
         NativeMemory.Write<uint>(sigDesc + (nint)4, 1u);  // NumArgumentDescs
         NativeMemory.Write<nint>(sigDesc + (nint)8, argDesc);
         nint cmdSigObj = (nint)0;
-        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 41), dev, sigDesc, (nint)0, D3D12Com.IidD3D12CommandSignature, ref cmdSigObj);
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 41), dev, sigDesc, (nint)0, D3D12Com.IidD3D12CommandSignature, ref cmdSigObj);
         NativeMemory.Free(sigDesc); NativeMemory.Free(argDesc);
         if (hr < 0 || cmdSigObj == (nint)0) { return false; }
         this.drawIndexedCmdSig = cmdSigObj;

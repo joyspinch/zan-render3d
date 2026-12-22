@@ -144,7 +144,6 @@ public sealed class VulkanMasterRenderer3D {
     private long frameIndex;
     private float[] prevViewProj;
     private float[] frustumPlanesScratch;
-    private float[] frustumRowScratch;
     private int lastOutputStage; // 1=Deferred, 2=Csm, 3=Ssao, 4=SsrTaa, 5=Post
     private ulong lastOutputImage;
     private VulkanMasterFrameStats3D stats;
@@ -153,7 +152,6 @@ public sealed class VulkanMasterRenderer3D {
     public VulkanMasterRenderer3D() {
         this.ownsDevice = true;
         this.frustumPlanesScratch = new float[24];
-        this.frustumRowScratch = new float[16];
         this.stats = new VulkanMasterFrameStats3D();
     }
 
@@ -161,7 +159,6 @@ public sealed class VulkanMasterRenderer3D {
         this.vk = externalDevice;
         this.ownsDevice = false;
         this.frustumPlanesScratch = new float[24];
-        this.frustumRowScratch = new float[16];
         this.stats = new VulkanMasterFrameStats3D();
     }
 
@@ -341,7 +338,7 @@ public sealed class VulkanMasterRenderer3D {
         bool ok;
         uint mask = VulkanMasterFrameStats3D.StageDeferred1024;
         if (doCull) {
-            ExtractFrustumPlanesColMajor(activeVp, this.frustumRowScratch, this.frustumPlanesScratch);
+            PixelTransfer3D.ExtractFrustumPlanesColMajor(activeVp, this.frustumPlanesScratch);
             ok = this.deferredPipe.RenderDeferredGpuDrivenFrame(this.culler, vertexBuf, indexBuf, indexCount,
                 instanceCount, this.frustumPlanesScratch, scene, defIsLast && copyToReadback, pipelined);
             mask = mask | VulkanMasterFrameStats3D.StageGpuCull;
@@ -410,7 +407,7 @@ public sealed class VulkanMasterRenderer3D {
         bool ok;
         uint mask = VulkanMasterFrameStats3D.StageForwardCsm;
         if (doCull) {
-            ExtractFrustumPlanesColMajor(lighting.ViewProjColMajor, this.frustumRowScratch, this.frustumPlanesScratch);
+            PixelTransfer3D.ExtractFrustumPlanesColMajor(lighting.ViewProjColMajor, this.frustumPlanesScratch);
             ok = this.csmPipe.RenderCsmGpuDrivenFrame(this.culler, vertexBuf, indexBuf, indexCount, instanceCount,
                 this.frustumPlanesScratch, lighting, clearR, clearG, clearB, csmIsLast && copyToReadback, pipelined);
             mask = mask | VulkanMasterFrameStats3D.StageGpuCull;
@@ -530,15 +527,8 @@ public sealed class VulkanMasterRenderer3D {
 
     private static float[] CloneMat16(float[] src) {
         float[] dst = new float[16];
-        for (int i = 0; i < 16; i = i + 1) { dst[i] = src[i]; }
+        for (int i = 0; i < 16; i++) { dst[i] = src[i]; }
         return dst;
-    }
-
-    private static void ExtractFrustumPlanesColMajor(float[] vpColMajor, float[] rowScratch16, float[] outPlanes24) {
-        for (int r = 0; r < 4; r = r + 1) {
-            for (int c = 0; c < 4; c = c + 1) { rowScratch16[r * 4 + c] = vpColMajor[c * 4 + r]; }
-        }
-        VulkanGpuCuller3D.ExtractFrustumPlanesRowMajor(rowScratch16, outPlanes24);
     }
 
     private void DisposeSubsystemsOnly() {

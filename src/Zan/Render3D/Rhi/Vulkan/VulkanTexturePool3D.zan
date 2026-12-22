@@ -25,9 +25,6 @@ internal sealed class VkPooledTexEntry {
 }
 
 public sealed class VulkanTexturePool3D {
-    private const int VkSuccess = 0;
-    private const uint VkMemoryPropertyDeviceLocalBit = 1u;
-
     private VulkanDevice3D vk;
     private int capacity;
     private bool ready;
@@ -36,17 +33,6 @@ public sealed class VulkanTexturePool3D {
     private Dictionary<long, VkPooledTexEntry> entries;
     private long nextHandle = 1L;
     private long totalVramBytes;
-
-    // Vulkan device procs
-    private nint fnCreateImage;
-    private nint fnDestroyImage;
-    private nint fnGetImageMemReq;
-    private nint fnBindImageMemory;
-    private nint fnCreateImageView;
-    private nint fnDestroyImageView;
-    private nint fnCreateSampler;
-    private nint fnDestroySampler;
-    private nint fnCmdCopyBufferToImage;
 
     public VulkanTexturePool3D(VulkanDevice3D device) {
         this.vk = device;
@@ -64,12 +50,26 @@ public sealed class VulkanTexturePool3D {
     }
 
     public bool Initialize(int maxTextures, float requestedMaxAnisotropy) {
-        if (this.vk == null || !this.vk.IsReady || maxTextures <= 0) { return false; }
+        if (this.vk == null || !this.vk.IsReady || !this.vk.HasComputeImageProcs
+            || this.vk.FnCreateSampler == (nint)0 || this.vk.FnCmdCopyBufferToImage == (nint)0
+            || maxTextures <= 0) {
+            return false;
+        }
         this.Dispose();
 
         this.capacity = maxTextures;
-        if (!this.LoadProcs()) { this.Dispose(); return false; }
-        if (!this.CreateAnisotropicSampler(requestedMaxAnisotropy)) { this.Dispose(); return false; }
+        bool useAniso = this.vk.SupportsSamplerAnisotropy && requestedMaxAnisotropy > 1.0f;
+        float maxA = 1.0f;
+        if (useAniso) {
+            float hwMax = this.vk.MaxSamplerAnisotropy < 1.0f ? 1.0f : this.vk.MaxSamplerAnisotropy;
+            maxA = requestedMaxAnisotropy < hwMax ? requestedMaxAnisotropy : hwMax;
+        }
+        this.activeMaxAnisotropy = maxA;
+        this.anisoSampler = this.vk.CreateSampler(1u, 1u, 0u, 1000.0f, useAniso, maxA, 0u);
+        if (this.anisoSampler == 0UL) {
+            this.Dispose();
+            return false;
+        }
 
         this.entries = new Dictionary<long, VkPooledTexEntry>();
         this.totalVramBytes = 0L;
@@ -77,72 +77,16 @@ public sealed class VulkanTexturePool3D {
         return true;
     }
 
-    private bool LoadProcs() {
-        nint d = this.vk.RawDevice;
-        this.fnCreateImage = VulkanLoader.GetDeviceProc(d, "vkCreateImage");
-        this.fnDestroyImage = VulkanLoader.GetDeviceProc(d, "vkDestroyImage");
-        this.fnGetImageMemReq = VulkanLoader.GetDeviceProc(d, "vkGetImageMemoryRequirements");
-        this.fnBindImageMemory = VulkanLoader.GetDeviceProc(d, "vkBindImageMemory");
-        this.fnCreateImageView = VulkanLoader.GetDeviceProc(d, "vkCreateImageView");
-        this.fnDestroyImageView = VulkanLoader.GetDeviceProc(d, "vkDestroyImageView");
-        this.fnCreateSampler = VulkanLoader.GetDeviceProc(d, "vkCreateSampler");
-        this.fnDestroySampler = VulkanLoader.GetDeviceProc(d, "vkDestroySampler");
-        this.fnCmdCopyBufferToImage = VulkanLoader.GetDeviceProc(d, "vkCmdCopyBufferToImage");
-        return this.fnCreateImage != (nint)0 && this.fnDestroyImage != (nint)0
-            && this.fnGetImageMemReq != (nint)0 && this.fnBindImageMemory != (nint)0
-            && this.fnCreateImageView != (nint)0 && this.fnDestroyImageView != (nint)0
-            && this.fnCreateSampler != (nint)0 && this.fnDestroySampler != (nint)0
-            && this.fnCmdCopyBufferToImage != (nint)0;
-    }
-
-    private bool CreateAnisotropicSampler(float requestedMaxAniso) {
-        bool useAniso = this.vk.SupportsSamplerAnisotropy && requestedMaxAniso > 1.0f;
-        float maxA = 1.0f;
-        if (useAniso) {
-            float hwMax = this.vk.MaxSamplerAnisotropy;
-            if (hwMax < 1.0f) { hwMax = 1.0f; }
-            maxA = requestedMaxAniso < hwMax ? requestedMaxAniso : hwMax;
-        }
-        this.activeMaxAnisotropy = maxA;
-
-        nint sci = NativeMemory.Alloc(80);
-        NativeMemory.Fill(sci, 0, 80);
-        NativeMemory.Write<uint>(sci + (nint)0, 31u); // VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO
-        NativeMemory.Write<uint>(sci + (nint)20, 1u); // magFilter = LINEAR
-        NativeMemory.Write<uint>(sci + (nint)24, 1u); // minFilter = LINEAR
-        NativeMemory.Write<uint>(sci + (nint)28, 1u); // mipmapMode = LINEAR (trilinear)
-        NativeMemory.Write<uint>(sci + (nint)32, 0u); // addressModeU = REPEAT
-        NativeMemory.Write<uint>(sci + (nint)36, 0u); // addressModeV = REPEAT
-        NativeMemory.Write<uint>(sci + (nint)40, 0u); // addressModeW = REPEAT
-        NativeMemory.Write<float>(sci + (nint)44, 0.0f);
-        NativeMemory.Write<uint>(sci + (nint)48, useAniso ? 1u : 0u);
-        NativeMemory.Write<float>(sci + (nint)52, maxA);
-        NativeMemory.Write<float>(sci + (nint)64, 0.0f);
-        NativeMemory.Write<float>(sci + (nint)68, 1000.0f); // VK_LOD_CLAMP_NONE
-
-        ulong samp = 0UL;
-        int rc = NativeMemory.Invoke<int>(this.fnCreateSampler, this.vk.RawDevice, sci, (nint)0, ref samp);
-        NativeMemory.Free(sci);
-        if (rc != VkSuccess || samp == 0UL) { return false; }
-        this.anisoSampler = samp;
-        return true;
-    }
-
-    // 上传 RGBA8 纹理并自动生成完整 2×2 盒式 Mipmap 金字塔（单次 CommandBuffer 上传全 Mip）。
     public long UploadRgba8WithMipmaps(int width, int height, byte[] rgbaBytes) {
         GpuTextureData3D data = GpuTextureData3D.GenerateRgba8MipChain(width, height, rgbaBytes);
-        if (data == null) { return 0L; }
-        return this.UploadTexture(data);
+        return data != null ? this.UploadTexture(data) : 0L;
     }
 
-    // 直接上传标准 DDS 字节流（支持 BC1 / BC3 / BC5 / BC7 / RGBA8 与完整 Mip 链）。
     public long UploadDds(byte[] ddsBytes) {
         GpuTextureData3D data = GpuTextureData3D.ParseDds(ddsBytes);
-        if (data == null) { return 0L; }
-        return this.UploadTexture(data);
+        return data != null ? this.UploadTexture(data) : 0L;
     }
 
-    // 将 GpuTextureData3D 全部 Mip 级一次性上传到 DEVICE_LOCAL VkImage 并建立全 Mip VkImageView。
     public long UploadTexture(GpuTextureData3D tex) {
         if (!this.ready || tex == null || tex.RawBytes == null || tex.Mips == null || tex.MipCount <= 0) { return 0L; }
         if (this.entries.Count >= this.capacity) { return 0L; }
@@ -151,16 +95,15 @@ public sealed class VulkanTexturePool3D {
         int mips = tex.MipCount;
         uint vkFmt = GpuTextureData3D.ToVkFormat(tex.Format);
 
-        // 按 16B 对齐排列全 Mip Staging 布局（满足 RGBA8/BC1/BC3/BC5/BC7 全部块大小倍数的 Vulkan 规范）
         long[] mipOffsets = new long[mips];
         long totalStaging = 0L;
         long tightVram = 0L;
-        for (int m = 0; m < mips; m = m + 1) {
+        for (int m = 0; m < mips; m++) {
             GpuTextureMip3D mi = tex.Mips[m];
             totalStaging = (totalStaging + 15L) & ~15L;
             mipOffsets[m] = totalStaging;
-            totalStaging = totalStaging + (long)mi.ByteSize;
-            tightVram = tightVram + (long)mi.ByteSize;
+            totalStaging += (long)mi.ByteSize;
+            tightVram += (long)mi.ByteSize;
         }
         if (totalStaging <= 0L) { return 0L; }
 
@@ -171,12 +114,12 @@ public sealed class VulkanTexturePool3D {
         if (packed == (nint)0) { this.vk.DestroyBuffer(stgBuf); return 0L; }
         NativeMemory.Fill(packed, 0, totalStaging);
         byte[] raw = tex.RawBytes;
-        for (int m = 0; m < mips; m = m + 1) {
+        for (int m = 0; m < mips; m++) {
             GpuTextureMip3D mi = tex.Mips[m];
             long dstBase = mipOffsets[m];
             int srcOff = mi.DataOffset;
             int bs = mi.ByteSize;
-            for (int i = 0; i < bs; i = i + 1) {
+            for (int i = 0; i < bs; i++) {
                 NativeMemory.Write<byte>(packed + (nint)(dstBase + (long)i), raw[srcOff + i]);
             }
         }
@@ -184,9 +127,8 @@ public sealed class VulkanTexturePool3D {
         NativeMemory.Free(packed);
         if (!upOk) { this.vk.DestroyBuffer(stgBuf); return 0L; }
 
-        ulong img = 0UL;
-        ulong mem = 0UL;
-        if (!this.CreateDeviceImage(tex.Width, tex.Height, mips, vkFmt, out img, out mem)) {
+        ulong img; ulong mem;
+        if (!this.vk.CreateDeviceImage2D(tex.Width, tex.Height, mips, vkFmt, 0x06u, out img, out mem)) {
             this.vk.DestroyBuffer(stgBuf);
             return 0L;
         }
@@ -194,15 +136,12 @@ public sealed class VulkanTexturePool3D {
         ulong stgVk = this.vk.GetVkBufferHandle(stgBuf);
         nint regions = NativeMemory.Alloc((long)mips * 56L);
         NativeMemory.Fill(regions, 0, (long)mips * 56L);
-        for (int m = 0; m < mips; m = m + 1) {
+        for (int m = 0; m < mips; m++) {
             GpuTextureMip3D mi = tex.Mips[m];
             nint r = regions + (nint)((long)m * 56L);
             NativeMemory.Write<ulong>(r + (nint)0, (ulong)mipOffsets[m]);
-            NativeMemory.Write<uint>(r + (nint)8, 0u);  // bufferRowLength (tight)
-            NativeMemory.Write<uint>(r + (nint)12, 0u); // bufferImageHeight (tight)
-            NativeMemory.Write<uint>(r + (nint)16, 1u); // COLOR_BIT
+            NativeMemory.Write<uint>(r + (nint)16, 1u);
             NativeMemory.Write<uint>(r + (nint)20, (uint)m);
-            NativeMemory.Write<uint>(r + (nint)24, 0u);
             NativeMemory.Write<uint>(r + (nint)28, 1u);
             NativeMemory.Write<uint>(r + (nint)44, (uint)mi.Width);
             NativeMemory.Write<uint>(r + (nint)48, (uint)mi.Height);
@@ -212,13 +151,10 @@ public sealed class VulkanTexturePool3D {
         nint bar = NativeMemory.Alloc(72);
         uint mipU = (uint)mips;
         bool cpOk = this.vk.ExecuteAndWaitInternal((nint cmd) => {
-            // 1) UNDEFINED -> TRANSFER_DST_OPTIMAL (全 Mip 链)
-            WriteImageBarrier(bar, img, mipU, 0u, 0x1000u, 0u, 7u);
+            VulkanDevice3D.WriteImageBarrier(bar, img, 0u, 7u, 0u, 0x1000u, 1u, 0u, mipU);
             NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd, 0x0001u, 0x1000u, 0u, 0u, (nint)0, 0u, (nint)0, 1u, bar);
-            // 2) 单条 vkCmdCopyBufferToImage 批量拷贝全部 Mip 级
-            NativeMemory.InvokeVoid(this.fnCmdCopyBufferToImage, cmd, stgVk, img, 7u, mipU, regions);
-            // 3) TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
-            WriteImageBarrier(bar, img, mipU, 0x1000u, 0x0020u, 7u, 5u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdCopyBufferToImage, cmd, stgVk, img, 7u, mipU, regions);
+            VulkanDevice3D.WriteImageBarrier(bar, img, 7u, 5u, 0x1000u, 0x0020u, 1u, 0u, mipU);
             NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd, 0x1000u, 0x0880u, 0u, 0u, (nint)0, 0u, (nint)0, 1u, bar);
         });
         NativeMemory.Free(bar);
@@ -226,19 +162,19 @@ public sealed class VulkanTexturePool3D {
         this.vk.DestroyBuffer(stgBuf);
 
         if (!cpOk) {
-            this.DestroyImageAndMem(img, mem);
+            this.vk.DestroyImageAndMem(ref img, ref mem);
             return 0L;
         }
 
-        ulong view = this.CreateImageView(img, vkFmt, mips);
+        ulong view = this.vk.CreateImageView2D(img, vkFmt, 1u, 0u, mipU);
         if (view == 0UL) {
-            this.DestroyImageAndMem(img, mem);
+            this.vk.DestroyImageAndMem(ref img, ref mem);
             return 0L;
         }
 
         VkPooledTexEntry e = new VkPooledTexEntry();
         e.Handle = this.nextHandle;
-        this.nextHandle = this.nextHandle + 1L;
+        this.nextHandle += 1L;
         e.Image = img;
         e.Memory = mem;
         e.ImageView = view;
@@ -248,173 +184,59 @@ public sealed class VulkanTexturePool3D {
         e.Format = tex.Format;
         e.VramBytes = tightVram;
         this.entries[e.Handle] = e;
-        this.totalVramBytes = this.totalVramBytes + tightVram;
+        this.totalVramBytes += tightVram;
         return e.Handle;
-    }
-
-    private bool CreateDeviceImage(int w, int h, int mips, uint vkFmt, out ulong outImg, out ulong outMem) {
-        outImg = 0UL;
-        outMem = 0UL;
-        nint ici = NativeMemory.Alloc(88);
-        NativeMemory.Fill(ici, 0, 88);
-        NativeMemory.Write<uint>(ici + (nint)0, 14u);  // VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO
-        NativeMemory.Write<uint>(ici + (nint)20, 1u);  // 2D
-        NativeMemory.Write<uint>(ici + (nint)24, vkFmt);
-        NativeMemory.Write<uint>(ici + (nint)28, (uint)w);
-        NativeMemory.Write<uint>(ici + (nint)32, (uint)h);
-        NativeMemory.Write<uint>(ici + (nint)36, 1u);
-        NativeMemory.Write<uint>(ici + (nint)40, (uint)mips);
-        NativeMemory.Write<uint>(ici + (nint)44, 1u);
-        NativeMemory.Write<uint>(ici + (nint)48, 1u);
-        NativeMemory.Write<uint>(ici + (nint)52, 0u);  // OPTIMAL
-        NativeMemory.Write<uint>(ici + (nint)56, 0x06u); // TRANSFER_DST | SAMPLED
-        ulong img = 0UL;
-        int rc = NativeMemory.Invoke<int>(this.fnCreateImage, this.vk.RawDevice, ici, (nint)0, ref img);
-        NativeMemory.Free(ici);
-        if (rc != VkSuccess || img == 0UL) { return false; }
-
-        nint mr = NativeMemory.Alloc(24);
-        NativeMemory.Fill(mr, 0, 24);
-        NativeMemory.InvokeVoid(this.fnGetImageMemReq, this.vk.RawDevice, img, mr);
-        ulong sz = NativeMemory.Read<ulong>(mr + (nint)0);
-        uint tbits = NativeMemory.Read<uint>(mr + (nint)16);
-        NativeMemory.Free(mr);
-
-        int memType = this.vk.FindMemoryTypeIndex(tbits, VkMemoryPropertyDeviceLocalBit);
-        if (memType < 0) {
-            NativeMemory.InvokeVoid(this.fnDestroyImage, this.vk.RawDevice, img, (nint)0);
-            return false;
-        }
-        nint mai = NativeMemory.Alloc(32);
-        NativeMemory.Fill(mai, 0, 32);
-        NativeMemory.Write<uint>(mai + (nint)0, 5u); // VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
-        NativeMemory.Write<ulong>(mai + (nint)16, sz);
-        NativeMemory.Write<uint>(mai + (nint)24, (uint)memType);
-        ulong mem = 0UL;
-        rc = NativeMemory.Invoke<int>(this.vk.FnAllocateMemory, this.vk.RawDevice, mai, (nint)0, ref mem);
-        NativeMemory.Free(mai);
-        if (rc != VkSuccess || mem == 0UL) {
-            NativeMemory.InvokeVoid(this.fnDestroyImage, this.vk.RawDevice, img, (nint)0);
-            return false;
-        }
-        rc = NativeMemory.Invoke<int>(this.fnBindImageMemory, this.vk.RawDevice, img, mem, 0UL);
-        if (rc != VkSuccess) {
-            this.DestroyImageAndMem(img, mem);
-            return false;
-        }
-        outImg = img;
-        outMem = mem;
-        return true;
-    }
-
-    private ulong CreateImageView(ulong img, uint vkFmt, int mips) {
-        nint iv = NativeMemory.Alloc(80);
-        NativeMemory.Fill(iv, 0, 80);
-        NativeMemory.Write<uint>(iv + (nint)0, 15u); // VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
-        NativeMemory.Write<ulong>(iv + (nint)24, img);
-        NativeMemory.Write<uint>(iv + (nint)32, 1u); // 2D
-        NativeMemory.Write<uint>(iv + (nint)36, vkFmt);
-        NativeMemory.Write<uint>(iv + (nint)56, 1u); // COLOR
-        NativeMemory.Write<uint>(iv + (nint)60, 0u);
-        NativeMemory.Write<uint>(iv + (nint)64, (uint)mips);
-        NativeMemory.Write<uint>(iv + (nint)68, 0u);
-        NativeMemory.Write<uint>(iv + (nint)72, 1u);
-        ulong view = 0UL;
-        int rc = NativeMemory.Invoke<int>(this.fnCreateImageView, this.vk.RawDevice, iv, (nint)0, ref view);
-        NativeMemory.Free(iv);
-        return rc == VkSuccess ? view : 0UL;
-    }
-
-    private static void WriteImageBarrier(nint b, ulong img, uint levelCount,
-                                          uint srcAccess, uint dstAccess, uint oldLayout, uint newLayout) {
-        NativeMemory.Fill(b, 0, 72);
-        NativeMemory.Write<uint>(b + (nint)0, 45u); // VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
-        NativeMemory.Write<uint>(b + (nint)16, srcAccess);
-        NativeMemory.Write<uint>(b + (nint)20, dstAccess);
-        NativeMemory.Write<uint>(b + (nint)24, oldLayout);
-        NativeMemory.Write<uint>(b + (nint)28, newLayout);
-        NativeMemory.Write<uint>(b + (nint)32, 0xFFFFFFFFu);
-        NativeMemory.Write<uint>(b + (nint)36, 0xFFFFFFFFu);
-        NativeMemory.Write<ulong>(b + (nint)40, img);
-        NativeMemory.Write<uint>(b + (nint)48, 1u); // COLOR
-        NativeMemory.Write<uint>(b + (nint)52, 0u);
-        NativeMemory.Write<uint>(b + (nint)56, levelCount);
-        NativeMemory.Write<uint>(b + (nint)60, 0u);
-        NativeMemory.Write<uint>(b + (nint)64, 1u);
-    }
-
-    private void DestroyImageAndMem(ulong img, ulong mem) {
-        if (this.vk == null || this.vk.RawDevice == (nint)0) { return; }
-        if (img != 0UL && this.fnDestroyImage != (nint)0) {
-            NativeMemory.InvokeVoid(this.fnDestroyImage, this.vk.RawDevice, img, (nint)0);
-        }
-        if (mem != 0UL && this.vk.FnFreeMemory != (nint)0) {
-            NativeMemory.InvokeVoid(this.vk.FnFreeMemory, this.vk.RawDevice, mem, (nint)0);
-        }
     }
 
     public ulong GetVkImage(long handle) {
         VkPooledTexEntry e = null;
-        if (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) { return e.Image; }
-        return 0UL;
+        return (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) ? e.Image : 0UL;
     }
 
     public ulong GetVkImageView(long handle) {
         VkPooledTexEntry e = null;
-        if (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) { return e.ImageView; }
-        return 0UL;
+        return (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) ? e.ImageView : 0UL;
     }
 
     public int GetMipCount(long handle) {
         VkPooledTexEntry e = null;
-        if (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) { return e.MipCount; }
-        return 0;
+        return (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) ? e.MipCount : 0;
     }
 
     public long GetVramBytes(long handle) {
         VkPooledTexEntry e = null;
-        if (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) { return e.VramBytes; }
-        return 0L;
+        return (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) ? e.VramBytes : 0L;
     }
 
     public GpuTextureFormat3D GetFormat(long handle) {
         VkPooledTexEntry e = null;
-        if (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) { return e.Format; }
-        return GpuTextureFormat3D.Rgba8Unorm;
+        return (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) ? e.Format : GpuTextureFormat3D.Rgba8Unorm;
     }
 
     public void DestroyTexture(long handle) {
         VkPooledTexEntry e = null;
         if (this.entries == null || !this.entries.TryGetValue(handle, out e) || e == null) { return; }
         this.entries.Remove(handle);
-        if (this.vk != null && this.vk.IsReady) { this.vk.WaitIdle(); }
-        if (e.ImageView != 0UL && this.fnDestroyImageView != (nint)0 && this.vk != null && this.vk.RawDevice != (nint)0) {
-            NativeMemory.InvokeVoid(this.fnDestroyImageView, this.vk.RawDevice, e.ImageView, (nint)0);
+        if (this.vk != null && this.vk.IsReady) {
+            this.vk.WaitIdle();
+            this.vk.DestroyImageTriple(ref e.Image, ref e.Memory, ref e.ImageView);
         }
-        this.DestroyImageAndMem(e.Image, e.Memory);
-        if (this.totalVramBytes >= e.VramBytes) { this.totalVramBytes = this.totalVramBytes - e.VramBytes; }
-        else { this.totalVramBytes = 0L; }
+        this.totalVramBytes = this.totalVramBytes >= e.VramBytes ? (this.totalVramBytes - e.VramBytes) : 0L;
     }
 
     public void Dispose() {
         if (this.vk != null && this.vk.IsReady) { this.vk.WaitIdle(); }
         if (this.entries != null) {
-            nint dev = this.vk != null ? this.vk.RawDevice : (nint)0;
-            foreach (long k in this.entries) {
-                VkPooledTexEntry e = this.entries[k];
-                if (e != null) {
-                    if (e.ImageView != 0UL && this.fnDestroyImageView != (nint)0 && dev != (nint)0) {
-                        NativeMemory.InvokeVoid(this.fnDestroyImageView, dev, e.ImageView, (nint)0);
-                    }
-                    this.DestroyImageAndMem(e.Image, e.Memory);
+            if (this.vk != null) {
+                foreach (long k in this.entries) {
+                    VkPooledTexEntry e = this.entries[k];
+                    if (e != null) { this.vk.DestroyImageTriple(ref e.Image, ref e.Memory, ref e.ImageView); }
                 }
             }
             this.entries.Clear();
             this.entries = null;
         }
-        if (this.anisoSampler != 0UL && this.fnDestroySampler != (nint)0 && this.vk != null && this.vk.RawDevice != (nint)0) {
-            NativeMemory.InvokeVoid(this.fnDestroySampler, this.vk.RawDevice, this.anisoSampler, (nint)0);
-        }
+        if (this.vk != null) { this.vk.DestroySampler(ref this.anisoSampler); }
         this.anisoSampler = 0UL;
         this.activeMaxAnisotropy = 0.0f;
         this.totalVramBytes = 0L;

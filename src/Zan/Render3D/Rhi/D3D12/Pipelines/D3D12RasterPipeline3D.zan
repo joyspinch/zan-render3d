@@ -222,7 +222,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
 
             bool copyOk = this.d3d.ExecuteAndWaitInternal((nint cl) => {
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 16), cl, dstLoc, 0u, 0u, 0u, srcLoc, (nint)0);
-                EmitTransition(cl, bar, texRes, StateCopyDest, StatePixelShaderResource);
+                D3D12Helper.EmitTransition(cl, bar, texRes, StateCopyDest, StatePixelShaderResource);
             });
             if (!copyOk) { return 0L; }
             texAdopted = true;
@@ -315,13 +315,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         return this.RenderFrame(list, clearR, clearG, clearB, copyToReadback);
     }
 
-    private nint EnsureReadbackResource() {
-        if (this.readbackBuf == 0L) {
-            this.readbackBuf = this.d3d.CreateBuffer((long)this.readbackRowPitch * (long)this.height, GpuBufferUsage3D.Readback);
-            if (this.readbackBuf == 0L) { return (nint)0; }
-        }
-        return this.d3d.GetResourcePtr(this.readbackBuf);
-    }
+    private nint EnsureReadbackResource() { return this.d3d.EnsureReadbackResource(ref this.readbackBuf, this.readbackRowPitch, this.height); }
 
     // 同一批中前一次 RenderFrame 的命令尚未执行，不能覆盖或释放它的实例缓冲。
     private RasterInstanceBuffer3D AcquireInstances() {
@@ -473,9 +467,9 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
             }
 
             if (copyToReadback) {
-                EmitTransition(cl, bar, this.colorTex, StateRenderTarget, StateCopySource);
+                D3D12Helper.EmitTransition(cl, bar, this.colorTex, StateRenderTarget, StateCopySource);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 16), cl, dstLoc, 0u, 0u, 0u, srcLoc, (nint)0);
-                EmitTransition(cl, bar, this.colorTex, StateCopySource, StateRenderTarget);
+                D3D12Helper.EmitTransition(cl, bar, this.colorTex, StateCopySource, StateRenderTarget);
             }
         });
         return ok;
@@ -485,16 +479,6 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
     public bool ReadbackRgba8(nint dstRgbaPtr) {
         return this.ready && this.d3d.ReadbackRgba8(this.readbackBuf, dstRgbaPtr,
             this.width, this.height, this.readbackRowPitch);
-    }
-
-    private static void EmitTransition(nint cl, nint bar, nint res, uint before, uint after) {
-        NativeMemory.Fill(bar, 0, 32);
-        NativeMemory.Write<uint>(bar + (nint)0, 0u);
-        NativeMemory.Write<nint>(bar + (nint)8, res);
-        NativeMemory.Write<uint>(bar + (nint)16, 0xFFFFFFFFu);
-        NativeMemory.Write<uint>(bar + (nint)20, before);
-        NativeMemory.Write<uint>(bar + (nint)24, after);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
     }
 
     private static void WriteInstance(nint p, D3D12RasterLighting3D l) {
@@ -515,10 +499,6 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         NativeMemory.At<float>(p, 46L) = 0.0f; NativeMemory.At<float>(p, 47L) = 0.0f;
         NativeMemory.At<float>(p, 48L) = l.AlbedoR;   NativeMemory.At<float>(p, 49L) = l.AlbedoG;
         NativeMemory.At<float>(p, 50L) = l.AlbedoB;   NativeMemory.At<float>(p, 51L) = 1.0f;
-    }
-
-    private static nint CompileHlsl(string source, string entry, string target) {
-        return D3D12Helper.CompileHlsl(source, entry, target);
     }
 
     private static string BuildPbrHlslSource() {
@@ -668,68 +648,20 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         nint sPos = (nint)0; nint sNrm = (nint)0; nint sUv = (nint)0; nint sCol = (nint)0;
         nint ieds = (nint)0; nint psoDesc = (nint)0;
         try {
-            vsBlob = CompileHlsl(hlsl, "VSMain", "vs_5_0");
-            psBlob = CompileHlsl(hlsl, "PSMain", "ps_5_0");
+            vsBlob = D3D12Helper.CompileHlsl(hlsl, "VSMain", "vs_5_0");
+            psBlob = D3D12Helper.CompileHlsl(hlsl, "PSMain", "ps_5_0");
             if (vsBlob == (nint)0 || psBlob == (nint)0) { return false; }
 
-            sPos = Marshal.StringToHGlobalUtf8("POSITION");
-            sNrm = Marshal.StringToHGlobalUtf8("NORMAL");
-            sUv  = Marshal.StringToHGlobalUtf8("TEXCOORD");
-            sCol = Marshal.StringToHGlobalUtf8("COLOR");
-            ieds = NativeMemory.Alloc(128);
-            psoDesc = NativeMemory.Alloc(656);
-            if (sPos == (nint)0 || sNrm == (nint)0 || sUv == (nint)0 || sCol == (nint)0 || ieds == (nint)0 || psoDesc == (nint)0) {
-                return false;
-            }
-            NativeMemory.Fill(ieds, 0, 128);
-            WriteIed(ieds + (nint)0,  sPos, 6u,  0u);
-            WriteIed(ieds + (nint)32, sNrm, 6u,  12u);
-            WriteIed(ieds + (nint)64, sUv,  16u, 24u);
-            WriteIed(ieds + (nint)96, sCol, 2u,  32u);
-
-            NativeMemory.Fill(psoDesc, 0, 656);
-            NativeMemory.Write<nint>(psoDesc + (nint)0, this.rootSig);
-            NativeMemory.Write<nint>(psoDesc + (nint)8,  NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(vsBlob, 3), vsBlob));
-            NativeMemory.Write<ulong>(psoDesc + (nint)16, NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(vsBlob, 4), vsBlob));
-            NativeMemory.Write<nint>(psoDesc + (nint)24, NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(psBlob, 3), psBlob));
-            NativeMemory.Write<ulong>(psoDesc + (nint)32, NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(psBlob, 4), psBlob));
-            NativeMemory.Write<byte>(psoDesc + (nint)164, (byte)0x0F);
-            NativeMemory.Write<uint>(psoDesc + (nint)448, 0xFFFFFFFFu);
-            NativeMemory.Write<uint>(psoDesc + (nint)452, 3u);
-            NativeMemory.Write<uint>(psoDesc + (nint)456, 1u);
-            NativeMemory.Write<int>(psoDesc + (nint)476, 1);
-            NativeMemory.Write<int>(psoDesc + (nint)496, 1);
-            NativeMemory.Write<uint>(psoDesc + (nint)500, 1u);
-            NativeMemory.Write<uint>(psoDesc + (nint)504, 4u);
-            NativeMemory.Write<nint>(psoDesc + (nint)552, ieds);
-            NativeMemory.Write<uint>(psoDesc + (nint)560, 4u);
-            NativeMemory.Write<uint>(psoDesc + (nint)572, 3u);
-            NativeMemory.Write<uint>(psoDesc + (nint)576, 1u);
-            NativeMemory.Write<uint>(psoDesc + (nint)580, DxgiFormatR8G8B8A8Unorm);
-            NativeMemory.Write<uint>(psoDesc + (nint)612, DxgiFormatD32Float);
-            NativeMemory.Write<uint>(psoDesc + (nint)616, 1u);
-
-            nint psoObj = (nint)0;
-            hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 10), dev, psoDesc, D3D12Com.IidD3D12PipelineState, ref psoObj);
-            if (hr < 0 || psoObj == (nint)0) { return false; }
-            this.pso = psoObj;
-            return true;
+            this.pso = D3D12Helper.CreateStandardGraphicsPso(
+                dev, this.rootSig, vsBlob, psBlob, 4,
+                new uint[] { DxgiFormatR8G8B8A8Unorm }, DxgiFormatD32Float, 0, 0.0f);
+            return this.pso != (nint)0;
         } finally {
-            if (psoDesc != (nint)0) { NativeMemory.Free(psoDesc); }
-            if (ieds != (nint)0) { NativeMemory.Free(ieds); }
-            if (sCol != (nint)0) { Marshal.FreeHGlobal(sCol); }
-            if (sUv != (nint)0) { Marshal.FreeHGlobal(sUv); }
-            if (sNrm != (nint)0) { Marshal.FreeHGlobal(sNrm); }
-            if (sPos != (nint)0) { Marshal.FreeHGlobal(sPos); }
-            if (psBlob != (nint)0) { D3D12Com.Release(ref psBlob); }
-            if (vsBlob != (nint)0) { D3D12Com.Release(ref vsBlob); }
+            D3D12Com.Release(ref psBlob);
+            D3D12Com.Release(ref vsBlob);
+            if (rsBlob != (nint)0) { D3D12Com.Release(ref rsBlob); }
+            if (errBlob != (nint)0) { D3D12Com.Release(ref errBlob); }
         }
-    }
-
-    private static void WriteIed(nint dst, nint semName, uint dxgiFmt, uint byteOff) {
-        NativeMemory.Write<nint>(dst + (nint)0, semName);
-        NativeMemory.Write<uint>(dst + (nint)12, dxgiFmt);
-        NativeMemory.Write<uint>(dst + (nint)20, byteOff);
     }
 
     private bool CreateRenderTargetsAndSrvHeap() {

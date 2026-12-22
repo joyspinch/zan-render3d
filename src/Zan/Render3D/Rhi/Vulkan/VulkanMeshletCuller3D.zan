@@ -6,6 +6,7 @@
 //   - 同步产出紧凑可见索引与 20B VkDrawIndexedIndirectCommand 缓冲（供 vkCmdDrawIndexedIndirectCount 零回读执行）。
 
 using System;
+using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Rhi.Vulkan;
@@ -23,37 +24,19 @@ public sealed class VulkanMeshletCuller3D {
     private ulong descPool;
     private ulong descSet;
 
-    private long uboBuf;       // 128B Upload (6 planes + camCone + counts)
-    private long meshletBuf;   // 64B * maxMeshlets Upload (SSBO vec4[])
-    private long visIdsBuf;    // 4B * maxMeshlets Storage
-    private long counterBuf;   // 16B Storage ([0]=visM, [1]=visT, [2]=fruCull, [3]=coneCull)
-    private long indirectBuf;  // 20B * maxMeshlets Storage (VkDrawIndexedIndirectCommand)
-    private long zeroBuf;      // 16B Upload
-    private long rbBuf;        // 16B Readback
-    private nint scratch;      // 160B
+    private long uboBuf;
+    private long meshletBuf;
+    private long visIdsBuf;
+    private long counterBuf;
+    private long indirectBuf;
+    private long zeroBuf;
+    private long rbBuf;
+    private nint scratch; // 160B
 
     private int lastVisibleMeshlets;
     private int lastVisibleTriangles;
     private int lastFrustumCulled;
     private int lastConeCulled;
-
-    private nint fnCreateShaderModule;
-    private nint fnDestroyShaderModule;
-    private nint fnCreateDescSetLayout;
-    private nint fnDestroyDescSetLayout;
-    private nint fnCreatePipeLayout;
-    private nint fnDestroyPipeLayout;
-    private nint fnCreateComputePipes;
-    private nint fnDestroyPipeline;
-    private nint fnCreateDescPool;
-    private nint fnDestroyDescPool;
-    private nint fnAllocDescSets;
-    private nint fnUpdateDescSets;
-    private nint fnCmdBindPipeline;
-    private nint fnCmdBindDescSets;
-    private nint fnCmdDispatch;
-    private nint fnCmdCopyBuffer;
-    private nint fnCmdPipelineBarrier;
 
     public VulkanMeshletCuller3D(VulkanDevice3D device) {
         this.vk = device;
@@ -71,7 +54,6 @@ public sealed class VulkanMeshletCuller3D {
     public bool Initialize(int capacityMeshlets) {
         if (this.vk == null || !this.vk.IsReady || capacityMeshlets <= 0) { return false; }
         this.Dispose();
-        if (!this.LoadProcs()) { return false; }
 
         this.maxMeshlets = capacityMeshlets;
         this.uboBuf      = this.vk.CreateBuffer(128L, GpuBufferUsage3D.Upload);
@@ -113,12 +95,7 @@ public sealed class VulkanMeshletCuller3D {
         if (!this.ready || this.meshletCount <= 0 || viewProjColMajor == null || viewProjColMajor.Length < 16) { return false; }
         nint cb = this.scratch;
         NativeMemory.Fill(cb, 0, 128);
-        WriteNormalizedPlane(cb + (nint)0,  viewProjColMajor[3] + viewProjColMajor[0], viewProjColMajor[7] + viewProjColMajor[4], viewProjColMajor[11] + viewProjColMajor[8],  viewProjColMajor[15] + viewProjColMajor[12]);
-        WriteNormalizedPlane(cb + (nint)16, viewProjColMajor[3] - viewProjColMajor[0], viewProjColMajor[7] - viewProjColMajor[4], viewProjColMajor[11] - viewProjColMajor[8],  viewProjColMajor[15] - viewProjColMajor[12]);
-        WriteNormalizedPlane(cb + (nint)32, viewProjColMajor[3] + viewProjColMajor[1], viewProjColMajor[7] + viewProjColMajor[5], viewProjColMajor[11] + viewProjColMajor[9],  viewProjColMajor[15] + viewProjColMajor[13]);
-        WriteNormalizedPlane(cb + (nint)48, viewProjColMajor[3] - viewProjColMajor[1], viewProjColMajor[7] - viewProjColMajor[5], viewProjColMajor[11] - viewProjColMajor[9],  viewProjColMajor[15] - viewProjColMajor[13]);
-        WriteNormalizedPlane(cb + (nint)64, viewProjColMajor[2],                       viewProjColMajor[6],                       viewProjColMajor[10],                        viewProjColMajor[14]);
-        WriteNormalizedPlane(cb + (nint)80, viewProjColMajor[3] - viewProjColMajor[2], viewProjColMajor[7] - viewProjColMajor[6], viewProjColMajor[11] - viewProjColMajor[10], viewProjColMajor[15] - viewProjColMajor[14]);
+        PixelTransfer3D.WriteFrustumPlanesColMajor(cb, viewProjColMajor);
         NativeMemory.Write<float>(cb + (nint)96,  camX);
         NativeMemory.Write<float>(cb + (nint)100, camY);
         NativeMemory.Write<float>(cb + (nint)104, camZ);
@@ -131,28 +108,27 @@ public sealed class VulkanMeshletCuller3D {
         ulong rbVk   = this.vk.GetVkBufferHandle(this.rbBuf);
         uint groups  = (uint)((this.meshletCount + 63) / 64);
 
-        nint copyReg = NativeMemory.Alloc(24); NativeMemory.Fill(copyReg, 0, 24);
+        nint cmdTmp = NativeMemory.Alloc(56);
+        NativeMemory.Fill(cmdTmp, 0, 56);
+        nint copyReg = cmdTmp;
         NativeMemory.Write<ulong>(copyReg + (nint)16, 16UL);
-        nint memBar = NativeMemory.Alloc(24); NativeMemory.Fill(memBar, 0, 24);
-        NativeMemory.Write<uint>(memBar + (nint)0, 46u); // VK_STRUCTURE_TYPE_MEMORY_BARRIER
-        NativeMemory.Write<uint>(memBar + (nint)16, 0x1000u | 0x40u); // TRANSFER_WRITE | SHADER_WRITE
-        NativeMemory.Write<uint>(memBar + (nint)20, 0x800u | 0x20u | 0x40u); // TRANSFER_READ | SHADER_READ | SHADER_WRITE
-        nint dsPtr = NativeMemory.Alloc(8);
+        nint memBar = cmdTmp + (nint)24;
+        nint dsPtr = cmdTmp + (nint)48;
         NativeMemory.Write<ulong>(dsPtr, this.descSet);
 
         bool ok = this.vk.SubmitCommandInternal(() => {
             nint cmd = this.vk.RawCommandBuffer;
-            NativeMemory.InvokeVoid(this.fnCmdCopyBuffer, cmd, zeroVk, cntVk, 1u, copyReg);
-            NativeMemory.InvokeVoid(this.fnCmdPipelineBarrier, cmd, 0x1000u, 0x800u, 0u, 1u, memBar, 0u, (nint)0, 0u, (nint)0);
-            NativeMemory.InvokeVoid(this.fnCmdBindPipeline, cmd, 1u, this.pipeline); // COMPUTE
-            NativeMemory.InvokeVoid(this.fnCmdBindDescSets, cmd, 1u, this.pipeLayout, 0u, 1u, dsPtr, 0u, (nint)0);
-            NativeMemory.InvokeVoid(this.fnCmdDispatch, cmd, groups, 1u, 1u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdCopyBuffer, cmd, zeroVk, cntVk, 1u, copyReg);
+            this.vk.EmitMemoryBarrier(cmd, memBar, 0x1040u, 0x0860u, 0x1000u, 0x0800u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.pipeline);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.pipeLayout, 0u, 1u, dsPtr, 0u, (nint)0);
+            NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, groups, 1u, 1u);
             if (readbackStats) {
-                NativeMemory.InvokeVoid(this.fnCmdPipelineBarrier, cmd, 0x800u, 0x1000u, 0u, 1u, memBar, 0u, (nint)0, 0u, (nint)0);
-                NativeMemory.InvokeVoid(this.fnCmdCopyBuffer, cmd, cntVk, rbVk, 1u, copyReg);
+                this.vk.EmitMemoryBarrier(cmd, memBar, 0x1040u, 0x0860u, 0x0800u, 0x1000u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdCopyBuffer, cmd, cntVk, rbVk, 1u, copyReg);
             }
         });
-        NativeMemory.Free(dsPtr); NativeMemory.Free(memBar); NativeMemory.Free(copyReg);
+        NativeMemory.Free(cmdTmp);
 
         if (ok && readbackStats) {
             nint outP = this.scratch + (nint)128;
@@ -166,151 +142,25 @@ public sealed class VulkanMeshletCuller3D {
         return ok;
     }
 
-    private static void WriteNormalizedPlane(nint dst, float a, float b, float c, float d) {
-        float len = (float)Math.Sqrt((double)(a * a + b * b + c * c));
-        float inv = len > 1e-6f ? (1.0f / len) : 1.0f;
-        NativeMemory.Write<float>(dst + (nint)0, a * inv);
-        NativeMemory.Write<float>(dst + (nint)4, b * inv);
-        NativeMemory.Write<float>(dst + (nint)8, c * inv);
-        NativeMemory.Write<float>(dst + (nint)12, d * inv);
-    }
-
-    private bool LoadProcs() {
-        nint dev = this.vk.RawDevice;
-        this.fnCreateShaderModule   = VulkanLoader.GetDeviceProc(dev, "vkCreateShaderModule");
-        this.fnDestroyShaderModule  = VulkanLoader.GetDeviceProc(dev, "vkDestroyShaderModule");
-        this.fnCreateDescSetLayout  = VulkanLoader.GetDeviceProc(dev, "vkCreateDescriptorSetLayout");
-        this.fnDestroyDescSetLayout = VulkanLoader.GetDeviceProc(dev, "vkDestroyDescriptorSetLayout");
-        this.fnCreatePipeLayout     = VulkanLoader.GetDeviceProc(dev, "vkCreatePipelineLayout");
-        this.fnDestroyPipeLayout    = VulkanLoader.GetDeviceProc(dev, "vkDestroyPipelineLayout");
-        this.fnCreateComputePipes   = VulkanLoader.GetDeviceProc(dev, "vkCreateComputePipelines");
-        this.fnDestroyPipeline      = VulkanLoader.GetDeviceProc(dev, "vkDestroyPipeline");
-        this.fnCreateDescPool       = VulkanLoader.GetDeviceProc(dev, "vkCreateDescriptorPool");
-        this.fnDestroyDescPool      = VulkanLoader.GetDeviceProc(dev, "vkDestroyDescriptorPool");
-        this.fnAllocDescSets        = VulkanLoader.GetDeviceProc(dev, "vkAllocateDescriptorSets");
-        this.fnUpdateDescSets       = VulkanLoader.GetDeviceProc(dev, "vkUpdateDescriptorSets");
-        this.fnCmdBindPipeline      = VulkanLoader.GetDeviceProc(dev, "vkCmdBindPipeline");
-        this.fnCmdBindDescSets      = VulkanLoader.GetDeviceProc(dev, "vkCmdBindDescriptorSets");
-        this.fnCmdDispatch          = VulkanLoader.GetDeviceProc(dev, "vkCmdDispatch");
-        this.fnCmdCopyBuffer        = VulkanLoader.GetDeviceProc(dev, "vkCmdCopyBuffer");
-        this.fnCmdPipelineBarrier   = VulkanLoader.GetDeviceProc(dev, "vkCmdPipelineBarrier");
-        return this.fnCreateShaderModule != (nint)0 && this.fnCreateComputePipes != (nint)0
-            && this.fnCmdDispatch != (nint)0 && this.fnCmdCopyBuffer != (nint)0;
-    }
-
     private bool CreatePipelineAndDescriptors() {
-        nint dev = this.vk.RawDevice;
-        uint[] spv = BuildMeshletCullSpirv();
-        long spvBytes = (long)spv.Length * 4L;
-        nint codePtr = NativeMemory.Alloc(spvBytes);
-        for (int i = 0; i < spv.Length; i = i + 1) { NativeMemory.At<uint>(codePtr, (long)i) = spv[i]; }
-        nint smci = NativeMemory.Alloc(40); NativeMemory.Fill(smci, 0, 40);
-        NativeMemory.Write<uint>(smci + (nint)0, 16u); // VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
-        NativeMemory.Write<ulong>(smci + (nint)24, (ulong)spvBytes);
-        NativeMemory.Write<nint>(smci + (nint)32, codePtr);
-        int rc = NativeMemory.Invoke<int>(this.fnCreateShaderModule, dev, smci, (nint)0, ref this.shaderMod);
-        NativeMemory.Free(smci); NativeMemory.Free(codePtr);
-        if (rc != 0 || this.shaderMod == 0UL) { return false; }
+        this.shaderMod = this.vk.CreateShaderModule(BuildMeshletCullSpirv());
+        this.descSetLayout = this.vk.CreateSequentialDescSetLayout(new uint[] { 6u, 7u, 7u, 7u, 7u }, 0x20u);
+        this.pipeLayout = this.vk.CreatePipelineLayout(this.descSetLayout, 0u, 0u);
+        if (this.shaderMod == 0UL || this.descSetLayout == 0UL || this.pipeLayout == 0UL) { return false; }
 
-        // 5 bindings: 0=UBO, 1..4=STORAGE_BUFFER
-        nint bnds = NativeMemory.Alloc(5 * 24); NativeMemory.Fill(bnds, 0, 5 * 24);
-        for (int i = 0; i < 5; i = i + 1) {
-            nint b = bnds + (nint)(i * 24);
-            NativeMemory.Write<uint>(b + (nint)0, (uint)i);
-            NativeMemory.Write<uint>(b + (nint)4, i == 0 ? 6u : 7u); // 6=UNIFORM_BUFFER, 7=STORAGE_BUFFER
-            NativeMemory.Write<uint>(b + (nint)8, 1u);
-            NativeMemory.Write<uint>(b + (nint)12, 0x20u); // COMPUTE_BIT
-        }
-        nint dslci = NativeMemory.Alloc(32); NativeMemory.Fill(dslci, 0, 32);
-        NativeMemory.Write<uint>(dslci + (nint)0, 32u);
-        NativeMemory.Write<uint>(dslci + (nint)20, 5u);
-        NativeMemory.Write<nint>(dslci + (nint)24, bnds);
-        rc = NativeMemory.Invoke<int>(this.fnCreateDescSetLayout, dev, dslci, (nint)0, ref this.descSetLayout);
-        NativeMemory.Free(dslci); NativeMemory.Free(bnds);
-        if (rc != 0 || this.descSetLayout == 0UL) { return false; }
+        this.pipeline = this.vk.CreateComputePipeline(this.shaderMod, this.pipeLayout);
+        this.descPool = this.vk.CreateDescPool(1u, 0u, new uint[] { 6u, 7u }, new uint[] { 1u, 4u });
+        this.descSet = this.vk.AllocDescSet(this.descPool, this.descSetLayout);
+        if (this.pipeline == 0UL || this.descPool == 0UL || this.descSet == 0UL) { return false; }
 
-        nint layArr = NativeMemory.Alloc(8); NativeMemory.Write<ulong>(layArr, this.descSetLayout);
-        nint plci = NativeMemory.Alloc(48); NativeMemory.Fill(plci, 0, 48);
-        NativeMemory.Write<uint>(plci + (nint)0, 30u);
-        NativeMemory.Write<uint>(plci + (nint)20, 1u);
-        NativeMemory.Write<nint>(plci + (nint)24, layArr);
-        rc = NativeMemory.Invoke<int>(this.fnCreatePipeLayout, dev, plci, (nint)0, ref this.pipeLayout);
-        NativeMemory.Free(plci);
-        if (rc != 0 || this.pipeLayout == 0UL) { NativeMemory.Free(layArr); return false; }
-
-        nint mainStr = NativeMemory.Alloc(8);
-        NativeMemory.Write<byte>(mainStr + (nint)0, (byte)'m'); NativeMemory.Write<byte>(mainStr + (nint)1, (byte)'a');
-        NativeMemory.Write<byte>(mainStr + (nint)2, (byte)'i'); NativeMemory.Write<byte>(mainStr + (nint)3, (byte)'n');
-        NativeMemory.Write<byte>(mainStr + (nint)4, (byte)0);
-
-        nint cpci = NativeMemory.Alloc(96); NativeMemory.Fill(cpci, 0, 96);
-        NativeMemory.Write<uint>(cpci + (nint)0, 29u); // COMPUTE_PIPELINE_CREATE_INFO
-        NativeMemory.Write<uint>(cpci + (nint)24, 18u); // PIPELINE_SHADER_STAGE_CREATE_INFO
-        NativeMemory.Write<uint>(cpci + (nint)44, 0x20u); // COMPUTE_BIT
-        NativeMemory.Write<ulong>(cpci + (nint)48, this.shaderMod);
-        NativeMemory.Write<nint>(cpci + (nint)56, mainStr);
-        NativeMemory.Write<ulong>(cpci + (nint)72, this.pipeLayout);
-        NativeMemory.Write<int>(cpci + (nint)88, -1);
-        rc = NativeMemory.Invoke<int>(this.fnCreateComputePipes, dev, this.vk.RawPipelineCache, 1u, cpci, (nint)0, ref this.pipeline);
-        NativeMemory.Free(cpci); NativeMemory.Free(mainStr);
-        if (rc != 0 || this.pipeline == 0UL) { NativeMemory.Free(layArr); return false; }
-
-        nint psizes = NativeMemory.Alloc(16);
-        NativeMemory.Write<uint>(psizes + (nint)0, 6u); NativeMemory.Write<uint>(psizes + (nint)4, 1u);
-        NativeMemory.Write<uint>(psizes + (nint)8, 7u); NativeMemory.Write<uint>(psizes + (nint)12, 4u);
-        nint dpci = NativeMemory.Alloc(40); NativeMemory.Fill(dpci, 0, 40);
-        NativeMemory.Write<uint>(dpci + (nint)0, 33u);
-        NativeMemory.Write<uint>(dpci + (nint)20, 1u);
-        NativeMemory.Write<uint>(dpci + (nint)24, 2u);
-        NativeMemory.Write<nint>(dpci + (nint)32, psizes);
-        rc = NativeMemory.Invoke<int>(this.fnCreateDescPool, dev, dpci, (nint)0, ref this.descPool);
-        NativeMemory.Free(dpci); NativeMemory.Free(psizes);
-        if (rc != 0 || this.descPool == 0UL) { NativeMemory.Free(layArr); return false; }
-
-        nint dsai = NativeMemory.Alloc(40); NativeMemory.Fill(dsai, 0, 40);
-        NativeMemory.Write<uint>(dsai + (nint)0, 34u);
-        NativeMemory.Write<ulong>(dsai + (nint)16, this.descPool);
-        NativeMemory.Write<uint>(dsai + (nint)24, 1u);
-        NativeMemory.Write<nint>(dsai + (nint)32, layArr);
-        rc = NativeMemory.Invoke<int>(this.fnAllocDescSets, dev, dsai, ref this.descSet);
-        NativeMemory.Free(dsai); NativeMemory.Free(layArr);
-        if (rc != 0 || this.descSet == 0UL) { return false; }
-
-        ulong[] bufs = new ulong[] {
-            this.vk.GetVkBufferHandle(this.uboBuf),
-            this.vk.GetVkBufferHandle(this.meshletBuf),
-            this.vk.GetVkBufferHandle(this.visIdsBuf),
-            this.vk.GetVkBufferHandle(this.counterBuf),
-            this.vk.GetVkBufferHandle(this.indirectBuf)
-        };
-        ulong[] szs = new ulong[] {
-            128UL,
-            (ulong)this.maxMeshlets * (ulong)MeshletDesc3D.GpuStrideBytes,
-            (ulong)this.maxMeshlets * 4UL,
-            16UL,
-            (ulong)this.maxMeshlets * 20UL
-        };
-        nint binfos = NativeMemory.Alloc(5 * 24); NativeMemory.Fill(binfos, 0, 5 * 24);
-        nint writes = NativeMemory.Alloc(5 * 64); NativeMemory.Fill(writes, 0, 5 * 64);
-        for (int i = 0; i < 5; i = i + 1) {
-            nint bi = binfos + (nint)(i * 24);
-            NativeMemory.Write<ulong>(bi + (nint)0, bufs[i]);
-            NativeMemory.Write<ulong>(bi + (nint)8, 0UL);
-            NativeMemory.Write<ulong>(bi + (nint)16, szs[i]);
-            nint w = writes + (nint)(i * 64);
-            NativeMemory.Write<uint>(w + (nint)0, 35u); // WRITE_DESCRIPTOR_SET
-            NativeMemory.Write<ulong>(w + (nint)16, this.descSet);
-            NativeMemory.Write<uint>(w + (nint)24, (uint)i);
-            NativeMemory.Write<uint>(w + (nint)32, 1u);
-            NativeMemory.Write<uint>(w + (nint)36, i == 0 ? 6u : 7u);
-            NativeMemory.Write<nint>(w + (nint)48, bi);
-        }
-        NativeMemory.InvokeVoid(this.fnUpdateDescSets, dev, 5u, writes, 0u, (nint)0);
-        NativeMemory.Free(writes); NativeMemory.Free(binfos);
+        this.vk.UpdateSingleBufferDesc(this.descSet, 0u, 6u, this.vk.GetVkBufferHandle(this.uboBuf), 128UL);
+        this.vk.UpdateSingleBufferDesc(this.descSet, 1u, 7u, this.vk.GetVkBufferHandle(this.meshletBuf), (ulong)this.maxMeshlets * (ulong)MeshletDesc3D.GpuStrideBytes);
+        this.vk.UpdateSingleBufferDesc(this.descSet, 2u, 7u, this.vk.GetVkBufferHandle(this.visIdsBuf), (ulong)this.maxMeshlets * 4UL);
+        this.vk.UpdateSingleBufferDesc(this.descSet, 3u, 7u, this.vk.GetVkBufferHandle(this.counterBuf), 16UL);
+        this.vk.UpdateSingleBufferDesc(this.descSet, 4u, 7u, this.vk.GetVkBufferHandle(this.indirectBuf), (ulong)this.maxMeshlets * 20UL);
         return true;
     }
 
-    // 纯 SPIR-V 1.0 Meshlet 6 面视锥 + 背面法线锥裁剪 + 20B VkDrawIndexedIndirectCommand 输出着色器
     private static uint[] BuildMeshletCullSpirv() {
         SpirvBuilder3D b = new SpirvBuilder3D();
         uint extGlsl = b.NewId(); uint fnMain = b.NewId();
@@ -324,16 +174,16 @@ public sealed class VulkanMeshletCuller3D {
         uint vGid = b.NewId(); uint vUbo = b.NewId(); uint vMesh = b.NewId();
         uint vVis = b.NewId(); uint vCnt = b.NewId(); uint vInd = b.NewId();
 
-        b.Emit2(17, 1u); // Capability Shader
+        b.Emit2(17, 1u);
         b.Emit6(11, extGlsl, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0u);
         b.Emit3(14, 0u, 1u);
         b.Emit6(15, 5u, fnMain, 0x6E69616Du, 0u, vGid);
         b.Emit6(16, fnMain, 17u, 64u, 1u, 1u);
 
-        b.Emit4(71, vGid, 11u, 28u); // GlobalInvocationId
-        for (uint i = 0u; i < 8u; i = i + 1u) { b.Emit5(72, tUbo, i, 35u, i * 16u); }
-        b.Emit3(71, tUbo, 2u); // Block
-        b.Emit4(71, tV4Arr, 6u, 16u); b.Emit5(72, tSsboV4, 0u, 35u, 0u); b.Emit3(71, tSsboV4, 3u); // BufferBlock
+        b.Emit4(71, vGid, 11u, 28u);
+        for (uint i = 0u; i < 8u; i++) { b.Emit5(72, tUbo, i, 35u, i * 16u); }
+        b.Emit3(71, tUbo, 2u);
+        b.Emit4(71, tV4Arr, 6u, 16u); b.Emit5(72, tSsboV4, 0u, 35u, 0u); b.Emit3(71, tSsboV4, 3u);
         b.Emit4(71, tU32Arr, 6u, 4u); b.Emit5(72, tSsboU32, 0u, 35u, 0u); b.Emit3(71, tSsboU32, 3u);
         b.Emit4(71, vUbo,  34u, 0u); b.Emit4(71, vUbo,  33u, 0u);
         b.Emit4(71, vMesh, 34u, 0u); b.Emit4(71, vMesh, 33u, 1u);
@@ -346,15 +196,14 @@ public sealed class VulkanMeshletCuller3D {
         b.Emit4(23, tV4, tF32, 4u); b.Emit4(23, tUV3, tU32, 3u); b.Emit4(23, tUV4, tU32, 4u);
         b.Emit4(32, pInUV3, 1u, tUV3); b.Emit4(32, pInU32, 1u, tU32);
         b.EmitRaw(SpirvBuilder3D.Op(10, 30)); b.EmitRaw(tUbo);
-        for (int i = 0; i < 7; i = i + 1) { b.EmitRaw(tV4); }
+        for (int i = 0; i < 7; i++) { b.EmitRaw(tV4); }
         b.EmitRaw(tUV4);
         b.Emit4(32, pUbo, 2u, tUbo); b.Emit4(32, pUboV4, 2u, tV4); b.Emit4(32, pUboUV4, 2u, tUV4); b.Emit4(32, pUboU32, 2u, tU32);
         b.Emit3(29, tV4Arr, tV4); b.Emit3(30, tSsboV4, tV4Arr); b.Emit4(32, pSsboV4, 2u, tSsboV4);
         b.Emit3(29, tU32Arr, tU32); b.Emit3(30, tSsboU32, tU32Arr); b.Emit4(32, pSsboU32, 2u, tSsboU32);
 
-        // 所有标量常量严格放在全局常量段
         uint[] cI = new uint[8];
-        for (int i = 0; i < 8; i = i + 1) { cI[i] = b.NewId(); b.Emit4(43, tI32, cI[i], (uint)i); }
+        for (int i = 0; i < 8; i++) { cI[i] = b.NewId(); b.Emit4(43, tI32, cI[i], (uint)i); }
         uint cU0 = b.NewId(); b.Emit4(43, tU32, cU0, 0u);
         uint cU1 = b.NewId(); b.Emit4(43, tU32, cU1, 1u);
         uint cU2 = b.NewId(); b.Emit4(43, tU32, cU2, 2u);
@@ -396,20 +245,18 @@ public sealed class VulkanMeshletCuller3D {
 
         uint bx = b.Extract(tF32, mBnd, 0u); uint by = b.Extract(tF32, mBnd, 1u);
         uint bz = b.Extract(tF32, mBnd, 2u); uint br = b.Extract(tF32, mBnd, 3u);
-        uint negR = b.NewId(); b.Emit4(127, tF32, negR, br); // OpFNegate
+        uint negR = b.NewId(); b.Emit4(127, tF32, negR, br);
 
-        // 6 平面视锥包围球判定（用 plane 0 初始化 curVis，再用 1..5 LogicalAnd 归约，零函数内常量）
         uint curVis = 0u;
-        for (int p = 0; p < 6; p = p + 1) {
+        for (int p = 0; p < 6; p++) {
             uint pp = b.NewId(); b.Emit5(65, pUboV4, pp, vUbo, cI[p]);
             uint pl = b.NewId(); b.Emit4(61, tV4, pl, pp);
             uint px = b.Extract(tF32, pl, 0u); uint py = b.Extract(tF32, pl, 1u);
             uint pz = b.Extract(tF32, pl, 2u); uint pw = b.Extract(tF32, pl, 3u);
             uint d = b.BinOp(129, tF32, b.BinOp(129, tF32, b.BinOp(129, tF32,
                 b.BinOp(133, tF32, px, bx), b.BinOp(133, tF32, py, by)), b.BinOp(133, tF32, pz, bz)), pw);
-            uint okP = b.BinOp(190, tBool, d, negR); // FOrdGreaterThanEqual
-            if (p == 0) { curVis = okP; }
-            else { curVis = b.BinOp(167, tBool, curVis, okP); } // LogicalAnd
+            uint okP = b.BinOp(190, tBool, d, negR);
+            curVis = p == 0 ? okP : b.BinOp(167, tBool, curVis, okP);
         }
         b.Emit3(247, lblFruMerge, 0u);
         b.Emit4(250, curVis, lblConeChk, lblFruFail);
@@ -427,10 +274,9 @@ public sealed class VulkanMeshletCuller3D {
         uint cutoff = b.Extract(tF32, mApex, 3u);
         uint doCone = b.BinOp(167, tBool, b.BinOp(186, tBool, enCone, cFHalf), b.BinOp(184, tBool, cutoff, cF999));
 
-        // 背面锥裁剪判定（若启用且非退化锥，计算 dot(center-cam, axis) >= cutoff*dist + radius）
         uint vx = b.BinOp(131, tF32, bx, cx); uint vy = b.BinOp(131, tF32, by, cy); uint vz = b.BinOp(131, tF32, bz, cz);
         uint v2 = b.BinOp(129, tF32, b.BinOp(129, tF32, b.BinOp(133, tF32, vx, vx), b.BinOp(133, tF32, vy, vy)), b.BinOp(133, tF32, vz, vz));
-        uint dist = b.Ext1(tF32, extGlsl, 31u, v2); // Sqrt
+        uint dist = b.Ext1(tF32, extGlsl, 31u, v2);
         uint ax = b.Extract(tF32, mAxis, 0u); uint ay = b.Extract(tF32, mAxis, 1u); uint az = b.Extract(tF32, mAxis, 2u);
         uint dv = b.BinOp(129, tF32, b.BinOp(129, tF32, b.BinOp(133, tF32, vx, ax), b.BinOp(133, tF32, vy, ay)), b.BinOp(133, tF32, vz, az));
         uint rhs = b.BinOp(129, tF32, b.BinOp(133, tF32, cutoff, dist), br);
@@ -447,7 +293,7 @@ public sealed class VulkanMeshletCuller3D {
         b.Emit2(248, lblEmit);
         uint tOffF = b.Extract(tF32, mOff, 1u);
         uint tCntF = b.Extract(tF32, mOff, 3u);
-        uint tOffU = b.NewId(); b.Emit4(124, tU32, tOffU, tOffF); // OpBitcast
+        uint tOffU = b.NewId(); b.Emit4(124, tU32, tOffU, tOffF);
         uint tCntU = b.NewId(); b.Emit4(124, tU32, tCntU, tCntF);
         uint pCnt0 = b.NewId(); b.Emit6(65, pUboU32, pCnt0, vCnt, cI[0], cU0);
         uint slot  = b.NewId(); b.Emit7(234, tU32, slot, pCnt0, cU1, cU0, cU1);
@@ -488,12 +334,11 @@ public sealed class VulkanMeshletCuller3D {
     public void Dispose() {
         if (this.vk != null && this.vk.IsReady) {
             this.vk.WaitIdle();
-            nint dev = this.vk.RawDevice;
-            if (this.descPool != 0UL && this.fnDestroyDescPool != (nint)0) { NativeMemory.InvokeVoid(this.fnDestroyDescPool, dev, this.descPool, (nint)0); this.descPool = 0UL; }
-            if (this.pipeline != 0UL && this.fnDestroyPipeline != (nint)0) { NativeMemory.InvokeVoid(this.fnDestroyPipeline, dev, this.pipeline, (nint)0); this.pipeline = 0UL; }
-            if (this.pipeLayout != 0UL && this.fnDestroyPipeLayout != (nint)0) { NativeMemory.InvokeVoid(this.fnDestroyPipeLayout, dev, this.pipeLayout, (nint)0); this.pipeLayout = 0UL; }
-            if (this.descSetLayout != 0UL && this.fnDestroyDescSetLayout != (nint)0) { NativeMemory.InvokeVoid(this.fnDestroyDescSetLayout, dev, this.descSetLayout, (nint)0); this.descSetLayout = 0UL; }
-            if (this.shaderMod != 0UL && this.fnDestroyShaderModule != (nint)0) { NativeMemory.InvokeVoid(this.fnDestroyShaderModule, dev, this.shaderMod, (nint)0); this.shaderMod = 0UL; }
+            this.vk.DestroyDescPool(ref this.descPool);
+            this.vk.DestroyPipeline(ref this.pipeline);
+            this.vk.DestroyPipelineLayout(ref this.pipeLayout);
+            this.vk.DestroyDescSetLayout(ref this.descSetLayout);
+            this.vk.DestroyShaderModule(ref this.shaderMod);
             if (this.rbBuf != 0L)       { this.vk.DestroyBuffer(this.rbBuf);       this.rbBuf = 0L; }
             if (this.zeroBuf != 0L)     { this.vk.DestroyBuffer(this.zeroBuf);     this.zeroBuf = 0L; }
             if (this.indirectBuf != 0L) { this.vk.DestroyBuffer(this.indirectBuf); this.indirectBuf = 0L; }

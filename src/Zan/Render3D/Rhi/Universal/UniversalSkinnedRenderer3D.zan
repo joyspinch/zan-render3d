@@ -11,9 +11,15 @@ using System;
 using System.Runtime.InteropServices;
 using Zan.Render3D.Quality;
 using Zan.Render3D.Rhi;
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
 using Zan.Render3D.Rhi.D3D12;
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
 using Zan.Render3D.Rhi.Metal;
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
 using Zan.Render3D.Rhi.Vulkan;
+#endif
 using Zan.Render3D.Software;
 
 namespace Zan.Render3D.Rhi.Universal;
@@ -66,12 +72,18 @@ public sealed class UniversalSkinnedRenderer3D {
     private string activeVendorName;
     private bool hardwareNormalMaps;
 
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
     private VulkanDevice3D vkDev;
     private VulkanSkinnedPipeline3D vkPipe;
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
     private D3D12Device3D d3dDev;
     private D3D12SkinnedPipeline3D d3dPipe;
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
     private MetalDevice3D mtlDev;
     private MetalSkinnedPipeline3D mtlPipe;
+#endif
     private SoftRaster3D softRaster;
 
     private long gpuVb;
@@ -104,18 +116,8 @@ public sealed class UniversalSkinnedRenderer3D {
         float r, float g, float b, float a,
         uint j0, uint j1, uint j2, uint j3,
         float w0, float w1, float w2, float w3) {
-        nint p = dstBase + (nint)((long)vertIdx * 96L);
-        NativeMemory.At<float>(p, 0L)  = px; NativeMemory.At<float>(p, 1L)  = py; NativeMemory.At<float>(p, 2L)  = pz;
-        NativeMemory.At<float>(p, 3L)  = nx; NativeMemory.At<float>(p, 4L)  = ny; NativeMemory.At<float>(p, 5L)  = nz;
-        NativeMemory.At<float>(p, 6L)  = u;  NativeMemory.At<float>(p, 7L)  = v;
-        NativeMemory.At<float>(p, 8L)  = tx; NativeMemory.At<float>(p, 9L)  = ty; NativeMemory.At<float>(p, 10L) = tz; NativeMemory.At<float>(p, 11L) = tw;
-        NativeMemory.At<float>(p, 12L) = r;  NativeMemory.At<float>(p, 13L) = g;  NativeMemory.At<float>(p, 14L) = b;  NativeMemory.At<float>(p, 15L) = a;
-        NativeMemory.Write<uint>(p + (nint)64, j0);
-        NativeMemory.Write<uint>(p + (nint)68, j1);
-        NativeMemory.Write<uint>(p + (nint)72, j2);
-        NativeMemory.Write<uint>(p + (nint)76, j3);
-        NativeMemory.At<float>(p, 20L) = w0; NativeMemory.At<float>(p, 21L) = w1; NativeMemory.At<float>(p, 22L) = w2; NativeMemory.At<float>(p, 23L) = w3;
-}
+        PixelTransfer3D.WriteSkinnedVertex(dstBase, vertIdx, px, py, pz, nx, ny, nz, u, v, tx, ty, tz, tw, r, g, b, a, j0, j1, j2, j3, w0, w1, w2, w3);
+    }
 
     public bool InitializeAuto(int targetWidth, int targetHeight) {
         if (targetWidth <= 0 || targetHeight <= 0) { return false; }
@@ -229,45 +231,71 @@ public sealed class UniversalSkinnedRenderer3D {
             NativeMemory.At<float>(this.cpuBones, f + 10L) = 1.0f;
             NativeMemory.At<float>(this.cpuBones, f + 15L) = 1.0f;
         }
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.d3dPipe != null) { this.d3dPipe.ResetBonePaletteToIdentity(); }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.mtlPipe != null) { this.mtlPipe.ResetBonePaletteToIdentity(); }
+#endif
     }
 
     public void SetBoneMatrix(int boneIndex, float[] colMajor16) {
         if (this.cpuBones == (nint)0 || boneIndex < 0 || boneIndex >= MaxBones || colMajor16 == null || colMajor16.Length < 16) { return; }
         long f = (long)boneIndex * 16L;
         for (int k = 0; k < 16; k = k + 1) { NativeMemory.At<float>(this.cpuBones, f + (long)k) = colMajor16[k]; }
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.d3dPipe != null) { this.d3dPipe.SetBoneMatrix(boneIndex, colMajor16); }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.mtlPipe != null) { this.mtlPipe.SetBoneMatrix(boneIndex, colMajor16); }
+#endif
     }
 
     public bool UploadBones() {
         if (!this.ready || this.cpuBones == (nint)0) { return false; }
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) {
             return this.vkPipe.UploadBones(this.cpuBones, MaxBones);
         }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) {
             return this.d3dPipe.UploadBonePalette();
         }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
             return this.mtlPipe.UploadBonePalette();
         }
+#endif
         return this.activeBackend == GpuBackendKind3D.Software;
     }
 
     public bool SetAlbedoTextureRgba8(int texW, int texH, nint rgbaPtr) {
         if (!this.ready || rgbaPtr == (nint)0) { return false; }
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) { return this.vkPipe.UploadAlbedoTextureRgba8(rgbaPtr, texW, texH); }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) { return this.d3dPipe.SetAlbedoTextureRgba8(texW, texH, rgbaPtr); }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe.SetAlbedoTextureRgba8(texW, texH, rgbaPtr); }
+#endif
         return this.activeBackend == GpuBackendKind3D.Software;
     }
 
     public bool SetNormalTextureRgba8(int texW, int texH, nint rgbaPtr) {
         if (!this.ready || rgbaPtr == (nint)0) { return false; }
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) { return this.vkPipe.UploadNormalTextureRgba8(rgbaPtr, texW, texH); }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) { return this.d3dPipe.SetNormalTextureRgba8(texW, texH, rgbaPtr); }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe.SetNormalTextureRgba8(texW, texH, rgbaPtr); }
+#endif
         return this.activeBackend == GpuBackendKind3D.Software;
     }
 
@@ -279,6 +307,7 @@ public sealed class UniversalSkinnedRenderer3D {
         this.vertCount = vertexCount;
         this.idxCount = indexCount;
 
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null) {
             this.gpuVb = this.vkDev.CreateBuffer(vBytes, GpuBufferUsage3D.Upload);
             this.gpuIb = this.vkDev.CreateBuffer(iBytes, GpuBufferUsage3D.Upload);
@@ -286,6 +315,8 @@ public sealed class UniversalSkinnedRenderer3D {
                 && this.vkDev.UploadBuffer(this.gpuVb, verts96B, vBytes, 0L)
                 && this.vkDev.UploadBuffer(this.gpuIb, indicesU32, iBytes, 0L);
         }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null) {
             this.gpuVb = this.d3dDev.CreateBuffer(vBytes, GpuBufferUsage3D.Upload);
             this.gpuIb = this.d3dDev.CreateBuffer(iBytes, GpuBufferUsage3D.Upload);
@@ -293,6 +324,8 @@ public sealed class UniversalSkinnedRenderer3D {
                 && this.d3dDev.UploadBuffer(this.gpuVb, verts96B, vBytes, 0L)
                 && this.d3dDev.UploadBuffer(this.gpuIb, indicesU32, iBytes, 0L);
         }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null) {
             this.gpuVb = this.mtlDev.CreateBuffer(vBytes, GpuBufferUsage3D.Upload);
             this.gpuIb = this.mtlDev.CreateBuffer(iBytes, GpuBufferUsage3D.Upload);
@@ -300,6 +333,7 @@ public sealed class UniversalSkinnedRenderer3D {
                 && this.mtlDev.UploadBuffer(this.gpuVb, verts96B, vBytes, 0L)
                 && this.mtlDev.UploadBuffer(this.gpuIb, indicesU32, iBytes, 0L);
         }
+#endif
         if (this.activeBackend == GpuBackendKind3D.Software) {
             this.cpuSrcVerts96 = NativeMemory.Alloc(vBytes);
             this.cpuSkinnedVerts48 = NativeMemory.Alloc((long)vertexCount * 48L);
@@ -425,21 +459,19 @@ public sealed class UniversalSkinnedRenderer3D {
 
     public bool ReadbackRgba8(nint dstRgbaPtr) {
         if (!this.ready || dstRgbaPtr == (nint)0) { return false; }
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) { return this.vkPipe.ReadbackRgba8(dstRgbaPtr); }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) { return this.d3dPipe.ReadbackRgba8(dstRgbaPtr); }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe.ReadbackRgba8(dstRgbaPtr); }
+#endif
         if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null) {
             nint src = this.softRaster.ColorPtr;
             if (src == (nint)0) { return false; }
-            long pixels = (long)this.width * (long)this.height;
-            for (long i = 0L; i < pixels; i = i + 1L) {
-                uint argb = NativeMemory.At<uint>(src, i);
-                long o = i * 4L;
-                NativeMemory.Write<byte>(dstRgbaPtr + (nint)(o + 0L), (byte)((argb >> 16) & 0xFFu));
-                NativeMemory.Write<byte>(dstRgbaPtr + (nint)(o + 1L), (byte)((argb >> 8) & 0xFFu));
-                NativeMemory.Write<byte>(dstRgbaPtr + (nint)(o + 2L), (byte)(argb & 0xFFu));
-                NativeMemory.Write<byte>(dstRgbaPtr + (nint)(o + 3L), (byte)((argb >> 24) & 0xFFu));
-            }
+            PixelTransfer3D.SwapRedBlue(src, dstRgbaPtr, (long)this.width * (long)this.height);
             return true;
         }
         return false;

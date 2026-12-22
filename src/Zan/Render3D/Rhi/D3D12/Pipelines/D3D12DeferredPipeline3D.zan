@@ -627,203 +627,74 @@ public sealed class D3D12DeferredPipeline3D {
              + "}\n";
     }
 
-    private static nint CompileHlsl(string source, string entry, string target) {
-        return D3D12Helper.CompileHlsl(source, entry, target);
-    }
-
     private bool CreateRootSigsAndPsos() {
         nint dev = this.d3d.RawDevice;
-        // 1) Geometry RootSig: [0]=CBV b0, [1]=SRV t0 (Instances), [2]=1 DWORD RootConstant b1 (uBaseInstance)
-        nint gRps = NativeMemory.Alloc(96); NativeMemory.Fill(gRps, 0, 96);
-        NativeMemory.Write<uint>(gRps + (nint)0, 2u); NativeMemory.Write<uint>(gRps + (nint)8, 0u);
-        NativeMemory.Write<uint>(gRps + (nint)32, 3u); NativeMemory.Write<uint>(gRps + (nint)40, 0u); NativeMemory.Write<uint>(gRps + (nint)56, 1u);
-        NativeMemory.Write<uint>(gRps + (nint)64, 1u); NativeMemory.Write<uint>(gRps + (nint)72, 1u); NativeMemory.Write<uint>(gRps + (nint)80, 1u); NativeMemory.Write<uint>(gRps + (nint)88, 1u);
-        nint gRsd = NativeMemory.Alloc(40); NativeMemory.Fill(gRsd, 0, 40);
-        NativeMemory.Write<uint>(gRsd + (nint)0, 3u); NativeMemory.Write<nint>(gRsd + (nint)8, gRps); NativeMemory.Write<uint>(gRsd + (nint)32, 1u);
-        nint blob = (nint)0; nint err = (nint)0;
-        int hr = NativeMemory.Invoke<int>(D3D12Com.FnD3D12SerializeRootSignature, gRsd, 1u, ref blob, ref err);
-        NativeMemory.Free(gRsd); NativeMemory.Free(gRps);
-        if (err != (nint)0) { D3D12Com.Release(ref err); }
-        if (hr < 0 || blob == (nint)0) { return false; }
-        nint gRs = (nint)0;
-        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 16), dev, 0u,
-            NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(blob, 3), blob),
-            NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(blob, 4), blob), D3D12Com.IidD3D12RootSignature, ref gRs);
-        D3D12Com.Release(ref blob);
-        if (hr < 0 || gRs == (nint)0) { return false; }
-        this.geomRootSig = gRs;
+        nint gRps = NativeMemory.Alloc(96);
+        D3D12Helper.WriteRootDescriptor(gRps + (nint)0,  2u, 0u, 0u);
+        D3D12Helper.WriteRootDescriptor(gRps + (nint)32, 3u, 0u, 1u);
+        D3D12Helper.WriteRootConstants(gRps + (nint)64, 1u, 1u, 1u);
+        this.geomRootSig = D3D12Helper.CreateRootSignature(dev, 3u, gRps, 0u, (nint)0, 1u);
+        NativeMemory.Free(gRps);
+        if (this.geomRootSig == (nint)0) { return false; }
 
-        // 2) Lighting Compute RootSig: [0]=CBV b0, [1]=SRV t0 (Lights), [2]=Table(t1..t3 G-Buffer), [3]=Table(u0 LitOut)
-        nint rGb = NativeMemory.Alloc(20); NativeMemory.Fill(rGb, 0, 20);
-        NativeMemory.Write<uint>(rGb + (nint)0, 0u); NativeMemory.Write<uint>(rGb + (nint)4, 3u); NativeMemory.Write<uint>(rGb + (nint)8, 1u); // t1..t3
-        nint rOut = NativeMemory.Alloc(20); NativeMemory.Fill(rOut, 0, 20);
-        NativeMemory.Write<uint>(rOut + (nint)0, 1u); NativeMemory.Write<uint>(rOut + (nint)4, 1u); NativeMemory.Write<uint>(rOut + (nint)8, 0u); // u0
-        nint lRps = NativeMemory.Alloc(128); NativeMemory.Fill(lRps, 0, 128);
-        NativeMemory.Write<uint>(lRps + (nint)0, 2u); NativeMemory.Write<uint>(lRps + (nint)8, 0u);
-        NativeMemory.Write<uint>(lRps + (nint)32, 3u); NativeMemory.Write<uint>(lRps + (nint)40, 0u);
-        NativeMemory.Write<uint>(lRps + (nint)64, 0u); NativeMemory.Write<uint>(lRps + (nint)72, 1u); NativeMemory.Write<nint>(lRps + (nint)80, rGb);
-        NativeMemory.Write<uint>(lRps + (nint)96, 0u); NativeMemory.Write<uint>(lRps + (nint)104, 1u); NativeMemory.Write<nint>(lRps + (nint)112, rOut);
-        nint lRsd = NativeMemory.Alloc(40); NativeMemory.Fill(lRsd, 0, 40);
-        NativeMemory.Write<uint>(lRsd + (nint)0, 4u); NativeMemory.Write<nint>(lRsd + (nint)8, lRps);
-        hr = NativeMemory.Invoke<int>(D3D12Com.FnD3D12SerializeRootSignature, lRsd, 1u, ref blob, ref err);
-        NativeMemory.Free(lRsd); NativeMemory.Free(lRps); NativeMemory.Free(rOut); NativeMemory.Free(rGb);
-        if (err != (nint)0) { D3D12Com.Release(ref err); }
-        if (hr < 0 || blob == (nint)0) { return false; }
-        nint lRs = (nint)0;
-        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 16), dev, 0u,
-            NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(blob, 3), blob),
-            NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(blob, 4), blob), D3D12Com.IidD3D12RootSignature, ref lRs);
-        D3D12Com.Release(ref blob);
-        if (hr < 0 || lRs == (nint)0) { return false; }
-        this.lightRootSig = lRs;
+        nint rGb = NativeMemory.Alloc(20);
+        nint rOut = NativeMemory.Alloc(20);
+        nint lRps = NativeMemory.Alloc(128);
+        D3D12Helper.WriteDescRange(rGb, 0u, 3u, 1u);
+        D3D12Helper.WriteDescRange(rOut, 1u, 1u, 0u);
+        D3D12Helper.WriteRootDescriptor(lRps + (nint)0,  2u, 0u, 0u);
+        D3D12Helper.WriteRootDescriptor(lRps + (nint)32, 3u, 0u, 0u);
+        D3D12Helper.WriteRootTable(lRps + (nint)64, 1u, rGb, 0u);
+        D3D12Helper.WriteRootTable(lRps + (nint)96, 1u, rOut, 0u);
+        this.lightRootSig = D3D12Helper.CreateRootSignature(dev, 4u, lRps, 0u, (nint)0, 0u);
+        NativeMemory.Free(lRps); NativeMemory.Free(rOut); NativeMemory.Free(rGb);
+        if (this.lightRootSig == (nint)0) { return false; }
 
         string hlsl = BuildDeferredHlsl();
-        nint gVs = CompileHlsl(hlsl, "GeomVS", "vs_5_0");
-        nint gPs = CompileHlsl(hlsl, "GeomPS", "ps_5_0");
-        nint lCs = CompileHlsl(hlsl, "TiledLightCS", "cs_5_0");
-        if (gVs == (nint)0 || gPs == (nint)0 || lCs == (nint)0) {
-            if (gVs != (nint)0) { D3D12Com.Release(ref gVs); }
-            if (gPs != (nint)0) { D3D12Com.Release(ref gPs); }
-            if (lCs != (nint)0) { D3D12Com.Release(ref lCs); }
-            return false;
+        nint gVs = D3D12Helper.CompileHlsl(hlsl, "GeomVS", "vs_5_0");
+        nint gPs = D3D12Helper.CompileHlsl(hlsl, "GeomPS", "ps_5_0");
+        if (gVs != (nint)0 && gPs != (nint)0) {
+            this.geomPso = D3D12Helper.CreateStandardGraphicsPso(
+                dev, this.geomRootSig, gVs, gPs, 4,
+                new uint[] { DxgiFormatR8G8B8A8Unorm, DxgiFormatR16G16B16A16Float, DxgiFormatR16G16B16A16Float },
+                DxgiFormatD32Float, 0, 0.0f);
         }
-
-        // 3) 3-MRT Geometry PSO
-        nint sPos = Marshal.StringToHGlobalUtf8("POSITION"); nint sNrm = Marshal.StringToHGlobalUtf8("NORMAL");
-        nint sUv  = Marshal.StringToHGlobalUtf8("TEXCOORD"); nint sCol = Marshal.StringToHGlobalUtf8("COLOR");
-        nint ieds = NativeMemory.Alloc(128); NativeMemory.Fill(ieds, 0, 128);
-        WriteIed(ieds + (nint)0, sPos, 6u, 0u); WriteIed(ieds + (nint)32, sNrm, 6u, 12u);
-        WriteIed(ieds + (nint)64, sUv, 16u, 24u); WriteIed(ieds + (nint)96, sCol, 2u, 32u);
-
-        nint desc = NativeMemory.Alloc(656); NativeMemory.Fill(desc, 0, 656);
-        NativeMemory.Write<nint>(desc + (nint)0, this.geomRootSig);
-        NativeMemory.Write<nint>(desc + (nint)8,  NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(gVs, 3), gVs));
-        NativeMemory.Write<ulong>(desc + (nint)16, NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(gVs, 4), gVs));
-        NativeMemory.Write<nint>(desc + (nint)24, NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(gPs, 3), gPs));
-        NativeMemory.Write<ulong>(desc + (nint)32, NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(gPs, 4), gPs));
-        NativeMemory.Write<byte>(desc + (nint)164, (byte)0x0F);
-        NativeMemory.Write<byte>(desc + (nint)204, (byte)0x0F);
-        NativeMemory.Write<byte>(desc + (nint)244, (byte)0x0F);
-        NativeMemory.Write<uint>(desc + (nint)448, 0xFFFFFFFFu);
-        NativeMemory.Write<uint>(desc + (nint)452, 3u); NativeMemory.Write<uint>(desc + (nint)456, 1u);
-        NativeMemory.Write<int>(desc + (nint)476, 1); NativeMemory.Write<int>(desc + (nint)496, 1);
-        NativeMemory.Write<uint>(desc + (nint)500, 1u); NativeMemory.Write<uint>(desc + (nint)504, 4u);
-        NativeMemory.Write<nint>(desc + (nint)552, ieds); NativeMemory.Write<uint>(desc + (nint)560, 4u);
-        NativeMemory.Write<uint>(desc + (nint)572, 3u);
-        NativeMemory.Write<uint>(desc + (nint)576, 3u); // NumRenderTargets = 3
-        NativeMemory.Write<uint>(desc + (nint)580, DxgiFormatR8G8B8A8Unorm);
-        NativeMemory.Write<uint>(desc + (nint)584, DxgiFormatR16G16B16A16Float);
-        NativeMemory.Write<uint>(desc + (nint)588, DxgiFormatR16G16B16A16Float);
-        NativeMemory.Write<uint>(desc + (nint)612, DxgiFormatD32Float);
-        NativeMemory.Write<uint>(desc + (nint)616, 1u);
-        nint gpObj = (nint)0;
-        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 10), dev, desc, D3D12Com.IidD3D12PipelineState, ref gpObj);
-        NativeMemory.Free(desc); NativeMemory.Free(ieds);
-        Marshal.FreeHGlobal(sCol); Marshal.FreeHGlobal(sUv); Marshal.FreeHGlobal(sNrm); Marshal.FreeHGlobal(sPos);
-        if (hr >= 0 && gpObj != (nint)0) { this.geomPso = gpObj; }
-
-        // 4) Tiled Lighting Compute PSO
-        nint cDesc = NativeMemory.Alloc(56); NativeMemory.Fill(cDesc, 0, 56);
-        NativeMemory.Write<nint>(cDesc + (nint)0, this.lightRootSig);
-        NativeMemory.Write<nint>(cDesc + (nint)8, NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(lCs, 3), lCs));
-        NativeMemory.Write<ulong>(cDesc + (nint)16, NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(lCs, 4), lCs));
-        nint lpObj = (nint)0;
-        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 11), dev, cDesc, D3D12Com.IidD3D12PipelineState, ref lpObj);
-        NativeMemory.Free(cDesc);
-        if (hr >= 0 && lpObj != (nint)0) { this.lightPso = lpObj; }
-
-        D3D12Com.Release(ref lCs); D3D12Com.Release(ref gPs); D3D12Com.Release(ref gVs);
+        D3D12Com.Release(ref gPs); D3D12Com.Release(ref gVs);
+        this.lightPso = D3D12Helper.CompileCsPso(dev, this.lightRootSig, hlsl, "TiledLightCS");
         return this.geomPso != (nint)0 && this.lightPso != (nint)0;
-    }
-
-    private static void WriteIed(nint dst, nint semName, uint dxgiFmt, uint byteOff) {
-        NativeMemory.Write<nint>(dst + (nint)0, semName);
-        NativeMemory.Write<uint>(dst + (nint)12, dxgiFmt);
-        NativeMemory.Write<uint>(dst + (nint)20, byteOff);
-    }
-
-    private nint CreateTex2D(uint fmt, uint flags, uint initState, nint clearVal) {
-        nint dev = this.d3d.RawDevice;
-        nint hp = NativeMemory.Alloc(24); NativeMemory.Fill(hp, 0, 24);
-        NativeMemory.Write<uint>(hp + (nint)0, 1u); NativeMemory.Write<uint>(hp + (nint)12, 1u); NativeMemory.Write<uint>(hp + (nint)16, 1u);
-        nint rd = NativeMemory.Alloc(56); NativeMemory.Fill(rd, 0, 56);
-        NativeMemory.Write<uint>(rd + (nint)0, 3u);
-        NativeMemory.Write<ulong>(rd + (nint)16, (ulong)this.width);
-        NativeMemory.Write<uint>(rd + (nint)24, (uint)this.height);
-        NativeMemory.Write<ushort>(rd + (nint)28, (ushort)1); NativeMemory.Write<ushort>(rd + (nint)30, (ushort)1);
-        NativeMemory.Write<uint>(rd + (nint)32, fmt); NativeMemory.Write<uint>(rd + (nint)36, 1u);
-        NativeMemory.Write<uint>(rd + (nint)48, flags);
-        nint res = (nint)0;
-        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 27), dev, hp, 0u, rd, initState, clearVal, D3D12Com.IidD3D12Resource, ref res);
-        NativeMemory.Free(rd); NativeMemory.Free(hp);
-        return hr >= 0 ? res : (nint)0;
     }
 
     private bool CreateTargetsAndDescriptors() {
         nint dev = this.d3d.RawDevice;
-        nint hd = NativeMemory.Alloc(16); NativeMemory.Fill(hd, 0, 16);
-        NativeMemory.Write<uint>(hd + (nint)0, 2u); NativeMemory.Write<uint>(hd + (nint)4, 3u);
-        nint rh = (nint)0;
-        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 14), dev, hd, D3D12Com.IidD3D12DescriptorHeap, ref rh);
-        if (hr < 0 || rh == (nint)0) { NativeMemory.Free(hd); return false; }
-        this.rtvHeap = rh;
+        this.rtvHeap = D3D12Helper.CreateDescHeap(dev, 2u, 3u, 0u);
+        this.dsvHeap = D3D12Helper.CreateDescHeap(dev, 3u, 1u, 0u);
+        this.srvUavHeap = D3D12Helper.CreateDescHeap(dev, 0u, 4u, 1u);
+        if (this.rtvHeap == (nint)0 || this.dsvHeap == (nint)0 || this.srvUavHeap == (nint)0) { return false; }
         this.rtvInc = NativeMemory.Invoke<uint>(D3D12Com.VtblSlot(dev, 15), dev, 2u);
-
-        NativeMemory.Write<uint>(hd + (nint)0, 3u); NativeMemory.Write<uint>(hd + (nint)4, 1u);
-        nint dh = (nint)0;
-        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 14), dev, hd, D3D12Com.IidD3D12DescriptorHeap, ref dh);
-        if (hr < 0 || dh == (nint)0) { NativeMemory.Free(hd); return false; }
-        this.dsvHeap = dh;
-
-        NativeMemory.Write<uint>(hd + (nint)0, 0u); NativeMemory.Write<uint>(hd + (nint)4, 4u); NativeMemory.Write<uint>(hd + (nint)8, 1u);
-        nint sh = (nint)0;
-        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 14), dev, hd, D3D12Com.IidD3D12DescriptorHeap, ref sh);
-        NativeMemory.Free(hd);
-        if (hr < 0 || sh == (nint)0) { return false; }
-        this.srvUavHeap = sh;
         this.heapInc = NativeMemory.Invoke<uint>(D3D12Com.VtblSlot(dev, 15), dev, 0u);
 
-        this.gbAlbedoTex = this.CreateTex2D(DxgiFormatR8G8B8A8Unorm, 1u, StateRenderTarget, (nint)0);
-        this.gbNormalTex = this.CreateTex2D(DxgiFormatR16G16B16A16Float, 1u, StateRenderTarget, (nint)0);
-        this.gbPosTex    = this.CreateTex2D(DxgiFormatR16G16B16A16Float, 1u, StateRenderTarget, (nint)0);
-        nint dClear = NativeMemory.Alloc(20); NativeMemory.Fill(dClear, 0, 20);
-        NativeMemory.Write<uint>(dClear + (nint)0, DxgiFormatD32Float); NativeMemory.Write<float>(dClear + (nint)4, 1.0f);
-        this.depthTex = this.CreateTex2D(DxgiFormatR32Typeless, 2u, StateDepthWrite, dClear);
-        NativeMemory.Free(dClear);
-        this.litOutTex = this.CreateTex2D(DxgiFormatR8G8B8A8Unorm, 4u, StateUnorderedAccess, (nint)0);
+        this.gbAlbedoTex = D3D12Helper.CreateTex2DNoClear(dev, this.width, this.height, DxgiFormatR8G8B8A8Unorm, 1u, StateRenderTarget);
+        this.gbNormalTex = D3D12Helper.CreateTex2DNoClear(dev, this.width, this.height, DxgiFormatR16G16B16A16Float, 1u, StateRenderTarget);
+        this.gbPosTex    = D3D12Helper.CreateTex2DNoClear(dev, this.width, this.height, DxgiFormatR16G16B16A16Float, 1u, StateRenderTarget);
+        this.depthTex    = D3D12Helper.CreateTex2D(dev, this.width, this.height, DxgiFormatR32Typeless, 2u, StateDepthWrite, 1.0f);
+        this.litOutTex   = D3D12Helper.CreateTex2DNoClear(dev, this.width, this.height, DxgiFormatR8G8B8A8Unorm, 4u, StateUnorderedAccess);
         if (this.gbAlbedoTex == (nint)0 || this.gbNormalTex == (nint)0 || this.gbPosTex == (nint)0
             || this.depthTex == (nint)0 || this.litOutTex == (nint)0) { return false; }
 
-        ulong rtvC = 0UL; ulong dsvC = 0UL; ulong hCpu = 0UL; ulong hGpu = 0UL;
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.rtvHeap, 9), this.rtvHeap, ref rtvC);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.dsvHeap, 9), this.dsvHeap, ref dsvC);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.srvUavHeap, 9), this.srvUavHeap, ref hCpu);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.srvUavHeap, 10), this.srvUavHeap, ref hGpu);
-        this.rtvCpuBase = rtvC; this.dsvCpuHandle = dsvC; this.heapCpuBase = hCpu; this.heapGpuBase = hGpu;
+        ulong rtvC = D3D12Helper.GetCpuDescHandle(this.rtvHeap);
+        ulong dsvC = D3D12Helper.GetCpuDescHandle(this.dsvHeap);
+        ulong hCpu = D3D12Helper.GetCpuDescHandle(this.srvUavHeap);
+        this.rtvCpuBase = rtvC; this.dsvCpuHandle = dsvC;
+        this.heapCpuBase = hCpu; this.heapGpuBase = D3D12Helper.GetGpuDescHandle(this.srvUavHeap);
 
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 20), dev, this.gbAlbedoTex, (nint)0, rtvC + 0UL * (ulong)this.rtvInc);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 20), dev, this.gbNormalTex, (nint)0, rtvC + 1UL * (ulong)this.rtvInc);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 20), dev, this.gbPosTex,    (nint)0, rtvC + 2UL * (ulong)this.rtvInc);
-        nint dsvD = NativeMemory.Alloc(24); NativeMemory.Fill(dsvD, 0, 24);
-        NativeMemory.Write<uint>(dsvD + (nint)0, DxgiFormatD32Float);
-        NativeMemory.Write<uint>(dsvD + (nint)4, 3u); // TEXTURE2D
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 21), dev, this.depthTex, dsvD, dsvC);
-        NativeMemory.Free(dsvD);
-
-        nint srvD = NativeMemory.Alloc(40); NativeMemory.Fill(srvD, 0, 40);
-        NativeMemory.Write<uint>(srvD + (nint)4, 4u); NativeMemory.Write<uint>(srvD + (nint)8, 0x1688u); NativeMemory.Write<uint>(srvD + (nint)20, 1u);
-        NativeMemory.Write<uint>(srvD + (nint)0, DxgiFormatR8G8B8A8Unorm);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 18), dev, this.gbAlbedoTex, srvD, hCpu + 0UL * (ulong)this.heapInc);
-        NativeMemory.Write<uint>(srvD + (nint)0, DxgiFormatR16G16B16A16Float);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 18), dev, this.gbNormalTex, srvD, hCpu + 1UL * (ulong)this.heapInc);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 18), dev, this.gbPosTex,    srvD, hCpu + 2UL * (ulong)this.heapInc);
-        NativeMemory.Free(srvD);
-
-        nint uavD = NativeMemory.Alloc(40); NativeMemory.Fill(uavD, 0, 40);
-        NativeMemory.Write<uint>(uavD + (nint)0, DxgiFormatR8G8B8A8Unorm);
-        NativeMemory.Write<uint>(uavD + (nint)4, 4u);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 19), dev, this.litOutTex, (nint)0, uavD, hCpu + 3UL * (ulong)this.heapInc);
-        NativeMemory.Free(uavD);
+        D3D12Helper.CreateRtv(dev, this.gbAlbedoTex, rtvC + 0UL * (ulong)this.rtvInc);
+        D3D12Helper.CreateRtv(dev, this.gbNormalTex, rtvC + 1UL * (ulong)this.rtvInc);
+        D3D12Helper.CreateRtv(dev, this.gbPosTex,    rtvC + 2UL * (ulong)this.rtvInc);
+        D3D12Helper.CreateDsvD32(dev, this.depthTex, dsvC);
+        D3D12Helper.CreateTex2DSrv(dev, this.gbAlbedoTex, DxgiFormatR8G8B8A8Unorm,    hCpu + 0UL * (ulong)this.heapInc);
+        D3D12Helper.CreateTex2DSrv(dev, this.gbNormalTex, DxgiFormatR16G16B16A16Float, hCpu + 1UL * (ulong)this.heapInc);
+        D3D12Helper.CreateTex2DSrv(dev, this.gbPosTex,    DxgiFormatR16G16B16A16Float, hCpu + 2UL * (ulong)this.heapInc);
+        D3D12Helper.CreateTex2DUav(dev, this.litOutTex,   DxgiFormatR8G8B8A8Unorm,    hCpu + 3UL * (ulong)this.heapInc);
         return true;
     }
 
