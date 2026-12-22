@@ -50,8 +50,46 @@ public sealed class UniversalShadowScene3D {
         float dirX, float dirY, float dirZ,
         float targetX, float targetY, float targetZ,
         float halfExtent, float dist, float zNear, float zFar, bool vulkanFlipY) {
-        return D3D12ShadowScene3D.BuildDirectionalLightOrthoColMajor(
-            dirX, dirY, dirZ, targetX, targetY, targetZ, halfExtent, dist, zNear, zFar, vulkanFlipY);
+        float dl = (float)Math.Sqrt((double)(dirX * dirX + dirY * dirY + dirZ * dirZ));
+        if (dl < 1e-6f) { dl = 1.0f; }
+        float lx = dirX / dl; float ly = dirY / dl; float lz = dirZ / dl;
+        float eyeX = targetX + lx * dist;
+        float eyeY = targetY + ly * dist;
+        float eyeZ = targetZ + lz * dist;
+        float fx = -lx; float fy = -ly; float fz = -lz;
+        float upX = 0.0f; float upY = 1.0f; float upZ = 0.0f;
+        if (Math.Abs((double)fy) > 0.96) { upY = 0.0f; upZ = 1.0f; }
+        float rx = fy * upZ - fz * upY;
+        float ry = fz * upX - fx * upZ;
+        float rz = fx * upY - fy * upX;
+        float rl = (float)Math.Sqrt((double)(rx * rx + ry * ry + rz * rz));
+        if (rl < 1e-6f) { rx = 1.0f; ry = 0.0f; rz = 0.0f; rl = 1.0f; }
+        rx = rx / rl; ry = ry / rl; rz = rz / rl;
+        float ux = ry * fz - rz * fy;
+        float uy = rz * fx - rx * fz;
+        float uz = rx * fy - ry * fx;
+        float[] v = new float[16];
+        v[0] = rx;  v[4] = ry;  v[8]  = rz;  v[12] = -(rx * eyeX + ry * eyeY + rz * eyeZ);
+        v[1] = ux;  v[5] = uy;  v[9]  = uz;  v[13] = -(ux * eyeX + uy * eyeY + uz * eyeZ);
+        v[2] = -fx; v[6] = -fy; v[10] = -fz; v[14] = (fx * eyeX + fy * eyeY + fz * eyeZ);
+        v[3] = 0.0f; v[7] = 0.0f; v[11] = 0.0f; v[15] = 1.0f;
+        float invE = 1.0f / (halfExtent > 0.001f ? halfExtent : 1.0f);
+        float invZ = 1.0f / (zNear - zFar);
+        float[] p = new float[16];
+        p[0] = invE;
+        p[5] = vulkanFlipY ? -invE : invE;
+        p[10] = invZ;
+        p[14] = zNear * invZ;
+        p[15] = 1.0f;
+        float[] r = new float[16];
+        for (int col = 0; col < 4; col = col + 1) {
+            for (int row = 0; row < 4; row = row + 1) {
+                float s = 0.0f;
+                for (int k = 0; k < 4; k = k + 1) { s = s + p[k * 4 + row] * v[col * 4 + k]; }
+                r[col * 4 + row] = s;
+            }
+        }
+        return r;
     }
 }
 
@@ -125,7 +163,19 @@ public sealed class UniversalInstancedShadowRenderer3D {
                                                    float tx, float ty, float tz,
                                                    float sx, float sy, float sz,
                                                    float r, float g, float b, float a) {
-        D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(dstBase, instIndex, tx, ty, tz, sx, sy, sz, r, g, b, a);
+        long f = (long)instIndex * 20L;
+        for (int k = 0; k < 16; k = k + 1) { NativeMemory.At<float>(dstBase, f + (long)k) = 0.0f; }
+        NativeMemory.At<float>(dstBase, f + 0L) = sx;
+        NativeMemory.At<float>(dstBase, f + 5L) = sy;
+        NativeMemory.At<float>(dstBase, f + 10L) = sz;
+        NativeMemory.At<float>(dstBase, f + 12L) = tx;
+        NativeMemory.At<float>(dstBase, f + 13L) = ty;
+        NativeMemory.At<float>(dstBase, f + 14L) = tz;
+        NativeMemory.At<float>(dstBase, f + 15L) = 1.0f;
+        NativeMemory.At<float>(dstBase, f + 16L) = r;
+        NativeMemory.At<float>(dstBase, f + 17L) = g;
+        NativeMemory.At<float>(dstBase, f + 18L) = b;
+        NativeMemory.At<float>(dstBase, f + 19L) = a;
     }
 
     // 自动按平台与硬件分档选择最优实例化阴影后端（shadowSize<=0 时按独显2048 / 核显1024 / 软件512 自动定档）。
@@ -153,6 +203,7 @@ public sealed class UniversalInstancedShadowRenderer3D {
         this.height = targetHeight;
         this.maxInstances = maxInstanceCap > 0 ? maxInstanceCap : 16384;
 
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (backend == GpuBackendKind3D.Vulkan) {
             VulkanDevice3D vd = new VulkanDevice3D();
             bool ok = deviceIndex >= 0 ? vd.InitializeByDeviceIndex(deviceIndex, false) : vd.Initialize();
@@ -172,7 +223,9 @@ public sealed class UniversalInstancedShadowRenderer3D {
             this.ready = true;
             return true;
         }
+#endif
 
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (backend == GpuBackendKind3D.Direct3D12) {
             D3D12Device3D dd = new D3D12Device3D();
             bool ok = deviceIndex == DeviceIndexSoftwareWarp ? dd.InitializeWarpSoftware()
@@ -194,7 +247,9 @@ public sealed class UniversalInstancedShadowRenderer3D {
             this.ready = true;
             return true;
         }
+#endif
 
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (backend == GpuBackendKind3D.Metal) {
             MetalDevice3D md = new MetalDevice3D();
             if (!md.Initialize()) { md.Dispose(); return false; }
@@ -212,6 +267,7 @@ public sealed class UniversalInstancedShadowRenderer3D {
             return true;
         }
 
+#endif
         if (backend == GpuBackendKind3D.Software) {
             SoftRaster3D sr = new SoftRaster3D();
             if (!sr.Resize(targetWidth, targetHeight)) { sr.Dispose(); return false; }
@@ -330,6 +386,7 @@ public sealed class UniversalInstancedShadowRenderer3D {
 
     public bool Render(UniversalShadowScene3D s, float clearR, float clearG, float clearB, bool copyToReadback) {
         if (!this.ready || s == null || this.meshIdxCount <= 0 || this.uploadedInstCount <= 0) { return false; }
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) {
             if (this.cachedVkLighting == null) { this.cachedVkLighting = new VulkanFrameLighting3D(); }
             VulkanFrameLighting3D fl = this.cachedVkLighting;
@@ -343,6 +400,8 @@ public sealed class UniversalInstancedShadowRenderer3D {
             return this.vkPipe.RenderInstancedFrame(this.gpuVb, this.gpuIb, this.meshIdxCount, this.uploadedInstCount,
                                                     fl, clearR, clearG, clearB, copyToReadback, false);
         }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) {
             if (this.cachedD3dScene == null) { this.cachedD3dScene = new D3D12ShadowScene3D(); }
             D3D12ShadowScene3D ds = this.cachedD3dScene;
@@ -357,6 +416,8 @@ public sealed class UniversalInstancedShadowRenderer3D {
             return this.d3dPipe.RenderInstanced(this.gpuVb, this.meshVertCount, this.gpuIb, this.meshIdxCount,
                                                 this.uploadedInstCount, ds, clearR, clearG, clearB, copyToReadback);
         }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
             if (this.cachedMtlScene == null) { this.cachedMtlScene = new MetalShadowScene3D(); }
             MetalShadowScene3D ms = this.cachedMtlScene;
@@ -371,6 +432,7 @@ public sealed class UniversalInstancedShadowRenderer3D {
             return this.mtlPipe.RenderInstanced(this.gpuVb, this.meshVertCount, this.gpuIb, this.meshIdxCount,
                                                 this.uploadedInstCount, ms, clearR, clearG, clearB);
         }
+#endif
         if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null && this.cpuInstances != (nint)0) {
             int argb = unchecked((int)(0xFF000000u | ((uint)ClampByte(clearR) << 16) | ((uint)ClampByte(clearG) << 8) | (uint)ClampByte(clearB)));
             this.softRaster.Clear(argb);

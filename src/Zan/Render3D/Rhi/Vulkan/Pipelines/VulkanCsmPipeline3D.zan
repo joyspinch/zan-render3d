@@ -14,7 +14,7 @@ using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Rhi.Vulkan;
 
-public sealed class VulkanCsmLighting3D {
+internal sealed class VulkanCsmLighting3D {
     public float[] ViewProjColMajor;   // 16 floats
     public float[] CascadeVp0ColMajor; // 16 floats (Near)
     public float[] CascadeVp1ColMajor; // 16 floats (Mid)

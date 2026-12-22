@@ -6,7 +6,7 @@ using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Rhi.Metal;
 
-public sealed class MetalCsmScene3D {
+internal sealed class MetalCsmScene3D {
     public float[] ViewProjColMajor;
     public float[] CascadeVp0ColMajor;
     public float[] CascadeVp1ColMajor;

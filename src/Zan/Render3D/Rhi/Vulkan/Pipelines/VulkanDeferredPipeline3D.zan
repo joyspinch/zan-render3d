@@ -17,7 +17,7 @@ using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Rhi.Vulkan;
 
-public sealed class VulkanDeferredScene3D {
+internal sealed class VulkanDeferredScene3D {
     public float[] ViewProjColMajor; // 16 floats
     public float CamPosX; public float CamPosY; public float CamPosZ;
     public float CamFwdX; public float CamFwdY; public float CamFwdZ;

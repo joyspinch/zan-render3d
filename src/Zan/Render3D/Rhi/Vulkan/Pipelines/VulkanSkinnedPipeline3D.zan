@@ -12,7 +12,7 @@ using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Rhi.Vulkan;
 
-public sealed class VulkanSkinnedMaterial3D {
+internal sealed class VulkanSkinnedMaterial3D {
     public float[] ViewProjColMajor; // 16 floats
     public float[] ModelColMajor;    // 16 floats
     public float LightDirX; public float LightDirY; public float LightDirZ;

@@ -5,7 +5,7 @@ using System;
 
 namespace Zan.Render3D.Rhi.Metal;
 
-public sealed class MetalSsrTaaConfig3D {
+internal sealed class MetalSsrTaaConfig3D {
     public bool EnableSsr;
     public int SsrMaxSteps;
     public float SsrStepSize;

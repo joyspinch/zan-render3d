@@ -12,7 +12,7 @@ using System.Runtime.InteropServices;
 
 namespace Zan.Render3D.Rhi.OpenGl;
 
-public sealed class OpenGlLighting3D {
+internal sealed class OpenGlLighting3D {
     public float[] ViewProjColMajor;
     public float[] ModelColMajor;
     public float LightDirX; public float LightDirY; public float LightDirZ;
@@ -38,7 +38,7 @@ public sealed class OpenGlLighting3D {
     }
 }
 
-public sealed class OpenGlDrawItem3D {
+internal sealed class OpenGlDrawItem3D {
     public long MeshHandle;
     public long TextureHandle;
     public float[] ModelColMajor;

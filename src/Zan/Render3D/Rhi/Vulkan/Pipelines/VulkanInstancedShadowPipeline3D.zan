@@ -12,7 +12,7 @@ using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Rhi.Vulkan;
 
-public sealed class VulkanFrameLighting3D {
+internal sealed class VulkanFrameLighting3D {
     public float[] ViewProjColMajor; // 16 floats
     public float[] LightVpColMajor;  // 16 floats
     public float LightDirX;

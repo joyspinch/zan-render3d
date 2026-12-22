@@ -5,7 +5,7 @@ using System;
 
 namespace Zan.Render3D.Rhi.Metal;
 
-public sealed class MetalPostConfig3D {
+internal sealed class MetalPostConfig3D {
     public float BloomThreshold;
     public float BloomIntensity;
     public float Exposure;

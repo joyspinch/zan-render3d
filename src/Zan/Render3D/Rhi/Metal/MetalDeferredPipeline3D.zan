@@ -7,7 +7,7 @@ using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Rhi.Metal;
 
-public sealed class MetalDeferredScene3D {
+internal sealed class MetalDeferredScene3D {
     public float[] ViewProjColMajor;
     public float CamPosX; public float CamPosY; public float CamPosZ;
     public float LightDirX; public float LightDirY; public float LightDirZ;

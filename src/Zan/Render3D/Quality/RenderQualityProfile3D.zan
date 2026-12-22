@@ -79,11 +79,15 @@ public sealed class RenderQualityProfile3D {
         if (!hasGpu) { return RenderDeviceTier3D.Software; }
 #if WASM32
         return RenderDeviceTier3D.MobileHigh;
+#elif OHOS
+        return RenderDeviceTier3D.HarmonyHandheld;
+#elif ANDROID || IOS
+        return RenderDeviceTier3D.MobileHigh;
+#elif MACOS
+        return RenderDeviceTier3D.DesktopBalanced;
+#elif WINDOWS || (LINUX && !ANDROID && !OHOS)
+        return RenderDeviceTier3D.DesktopHigh;
 #else
-        if (OperatingSystem.IsOhos()) { return RenderDeviceTier3D.HarmonyHandheld; }
-        if (OperatingSystem.IsAndroid() || OperatingSystem.IsIos()) { return RenderDeviceTier3D.MobileHigh; }
-        if (OperatingSystem.IsMacOS()) { return RenderDeviceTier3D.DesktopBalanced; }
-        if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) { return RenderDeviceTier3D.DesktopHigh; }
         return RenderDeviceTier3D.Software;
 #endif
     }

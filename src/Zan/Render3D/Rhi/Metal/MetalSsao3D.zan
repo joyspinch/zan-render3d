@@ -5,7 +5,7 @@ using System;
 
 namespace Zan.Render3D.Rhi.Metal;
 
-public sealed class MetalSsaoConfig3D {
+internal sealed class MetalSsaoConfig3D {
     public float NearPlane;
     public float FarPlane;
     public float WorldRadius;
