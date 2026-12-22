@@ -18,6 +18,7 @@ internal static class D3D12ShaderCache3D {
     private const int HeaderBytes = 16;
     private const long MaxCacheFileBytes = 33554432L;
 
+    private static string cacheLock = "Zan.Render3D.Rhi.D3D12.D3D12ShaderCache3D.cacheLock";
     private static bool enabled = true;
     private static string customDir = "";
     private static bool dirEnsured = false;
@@ -27,48 +28,74 @@ internal static class D3D12ShaderCache3D {
     private static int compileMisses;
 
     public static bool Enabled {
-        get { return enabled; }
-        set { enabled = value; }
+        get { lock (D3D12ShaderCache3D.cacheLock) { return enabled; } }
+        set { lock (D3D12ShaderCache3D.cacheLock) { enabled = value; } }
     }
 
     public static string CacheDirectory {
         get {
-            if (customDir != null && customDir.Length > 0) { return customDir; }
+            string dir = "";
+            lock (D3D12ShaderCache3D.cacheLock) { dir = customDir; }
+            if (dir != null && dir.Length > 0) { return dir; }
             return Path.Combine(Path.GetTempPath(), "zan_render3d_dxbc");
         }
         set {
-            customDir = value != null ? value : "";
-            dirEnsured = false;
+            lock (D3D12ShaderCache3D.cacheLock) {
+                customDir = value != null ? value : "";
+                dirEnsured = false;
+            }
         }
     }
 
-    public static int MemoryHits { get { return memHits; } }
-    public static int DiskHits { get { return diskHits; } }
-    public static int CompileMisses { get { return compileMisses; } }
+    public static int MemoryHits { get { lock (D3D12ShaderCache3D.cacheLock) { return memHits; } } }
+    public static int DiskHits { get { lock (D3D12ShaderCache3D.cacheLock) { return diskHits; } } }
+    public static int CompileMisses { get { lock (D3D12ShaderCache3D.cacheLock) { return compileMisses; } } }
 
     public static void ResetStats() {
-        memHits = 0;
-        diskHits = 0;
-        compileMisses = 0;
+        lock (D3D12ShaderCache3D.cacheLock) {
+            memHits = 0;
+            diskHits = 0;
+            compileMisses = 0;
+        }
     }
 
     public static void ClearMemoryCache() {
-        if (memCache != null) { memCache.Clear(); }
+        lock (D3D12ShaderCache3D.cacheLock) {
+            if (memCache != null) { memCache.Clear(); }
+        }
+    }
+
+    private static byte[] TryGetMemCached(string key) {
+        lock (D3D12ShaderCache3D.cacheLock) {
+            if (memCache == null) { return null; }
+            byte[] cached = null;
+            if (memCache.TryGetValue(key, out cached) && cached != null && cached.Length > 0) {
+                return cached;
+            }
+            return null;
+        }
+    }
+
+    private static void StoreMemCached(string key, byte[] bytes) {
+        if (key == null || key.Length == 0 || bytes == null || bytes.Length == 0) { return; }
+        lock (D3D12ShaderCache3D.cacheLock) {
+            if (memCache == null) { memCache = new Dictionary<string, byte[]>(); }
+            memCache[key] = bytes;
+        }
     }
 
     // 编译或从内存/磁盘缓存加载 HLSL，返回标准 COM ID3DBlob*（调用方照常 D3D12Com.Release）。
     internal static nint CompileOrLoadHlsl(string src, string entry, string target) {
         if (src == null || entry == null || target == null) { return (nint)0; }
-        bool canCache = enabled && D3D12Com.FnD3DCreateBlob != (nint)0;
+        bool canCache = Enabled && D3D12Com.FnD3DCreateBlob != (nint)0;
         string key = "";
         if (canCache) {
             key = ComputeKey(src, entry, target);
-            if (memCache == null) { memCache = new Dictionary<string, byte[]>(); }
-            byte[] cached;
-            if (memCache.TryGetValue(key, out cached) && cached != null && cached.Length > 0) {
+            byte[] cached = TryGetMemCached(key);
+            if (cached != null) {
                 nint memBlob = CreateBlobFromBytes(cached);
                 if (memBlob != (nint)0) {
-                    memHits = memHits + 1;
+                    lock (D3D12ShaderCache3D.cacheLock) { memHits = memHits + 1; }
                     return memBlob;
                 }
             }
@@ -76,8 +103,8 @@ internal static class D3D12ShaderCache3D {
             if (diskBytes != null && diskBytes.Length > 0) {
                 nint diskBlob = CreateBlobFromBytes(diskBytes);
                 if (diskBlob != (nint)0) {
-                    memCache[key] = diskBytes;
-                    diskHits = diskHits + 1;
+                    StoreMemCached(key, diskBytes);
+                    lock (D3D12ShaderCache3D.cacheLock) { diskHits = diskHits + 1; }
                     return diskBlob;
                 }
             }
@@ -94,7 +121,7 @@ internal static class D3D12ShaderCache3D {
         if (err != (nint)0) { D3D12Com.Release(ref err); }
         if (hr < 0 || code == (nint)0) { D3D12Com.Release(ref code); return (nint)0; }
 
-        compileMisses = compileMisses + 1;
+        lock (D3D12ShaderCache3D.cacheLock) { compileMisses = compileMisses + 1; }
         if (canCache) {
             nint ptr = NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(code, 3), code);
             ulong len = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(code, 4), code);
@@ -104,7 +131,7 @@ internal static class D3D12ShaderCache3D {
                 for (int i = 0; i < n; i = i + 1) {
                     bytes[i] = NativeMemory.Read<byte>(ptr + (nint)i);
                 }
-                memCache[key] = bytes;
+                StoreMemCached(key, bytes);
                 TryWriteDiskCache(key, bytes);
             }
         }
@@ -114,16 +141,15 @@ internal static class D3D12ShaderCache3D {
     // 编译或从二级内存/磁盘缓存加载 DXC SM 6.5+ 签名 DXIL 字节码（命中缓存直接经 D3DCreateBlob 零重编返回，冷启动提速 >100×）。
     internal static nint CompileOrLoadDxil(string src, string entry, string target, Func<nint> compileFallback) {
         if (src == null || entry == null || target == null) { return (nint)0; }
-        bool canCache = enabled && D3D12Com.FnD3DCreateBlob != (nint)0;
+        bool canCache = Enabled && D3D12Com.FnD3DCreateBlob != (nint)0;
         string key = "";
         if (canCache) {
             key = ComputeKey(src, entry, "DXIL|" + target);
-            if (memCache == null) { memCache = new Dictionary<string, byte[]>(); }
-            byte[] cached;
-            if (memCache.TryGetValue(key, out cached) && cached != null && cached.Length > 0) {
+            byte[] cached = TryGetMemCached(key);
+            if (cached != null) {
                 nint memBlob = CreateBlobFromBytes(cached);
                 if (memBlob != (nint)0) {
-                    memHits = memHits + 1;
+                    lock (D3D12ShaderCache3D.cacheLock) { memHits = memHits + 1; }
                     return memBlob;
                 }
             }
@@ -131,8 +157,8 @@ internal static class D3D12ShaderCache3D {
             if (diskBytes != null && diskBytes.Length > 0) {
                 nint diskBlob = CreateBlobFromBytes(diskBytes);
                 if (diskBlob != (nint)0) {
-                    memCache[key] = diskBytes;
-                    diskHits = diskHits + 1;
+                    StoreMemCached(key, diskBytes);
+                    lock (D3D12ShaderCache3D.cacheLock) { diskHits = diskHits + 1; }
                     return diskBlob;
                 }
             }
@@ -140,7 +166,7 @@ internal static class D3D12ShaderCache3D {
         if (compileFallback == null) { return (nint)0; }
         nint code = compileFallback();
         if (code == (nint)0) { return (nint)0; }
-        compileMisses = compileMisses + 1;
+        lock (D3D12ShaderCache3D.cacheLock) { compileMisses = compileMisses + 1; }
         if (canCache) {
             nint ptr = NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(code, 3), code);
             ulong len = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(code, 4), code);
@@ -150,7 +176,7 @@ internal static class D3D12ShaderCache3D {
                 for (int i = 0; i < n; i = i + 1) {
                     bytes[i] = NativeMemory.Read<byte>(ptr + (nint)i);
                 }
-                memCache[key] = bytes;
+                StoreMemCached(key, bytes);
                 TryWriteDiskCache(key, bytes);
             }
         }
