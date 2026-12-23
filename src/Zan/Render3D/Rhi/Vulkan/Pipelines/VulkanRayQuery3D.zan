@@ -3,8 +3,9 @@
 
 using System;
 using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi.Vulkan;
 
-namespace Zan.Render3D.Rhi.Vulkan;
+namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 public sealed class VulkanRayQuery3D {
     private VulkanDevice3D vk;

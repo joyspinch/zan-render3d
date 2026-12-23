@@ -2,6 +2,8 @@
 // 对齐 VulkanPostProcess3D 与 D3D12PostProcess3D，在 Apple Silicon (macOS / iOS arm64) 运行，非 Apple 平台开放 MSL 2.x 契约检验。
 
 using System;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.Metal;
 

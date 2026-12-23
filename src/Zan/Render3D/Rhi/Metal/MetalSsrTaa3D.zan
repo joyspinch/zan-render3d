@@ -2,6 +2,8 @@
 // 对齐 VulkanSsrTaa3D 与 D3D12SsrTaa3D，全平台开放 Halton(2,3) 亚像素抖动与 MSL 2.x 契约检验。
 
 using System;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.Metal;
 

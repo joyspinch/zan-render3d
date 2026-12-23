@@ -15,8 +15,9 @@
 using System;
 using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12;
 
-namespace Zan.Render3D.Rhi.D3D12;
+namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 
 public sealed class D3D12VolumetricWboitConfig3D {
     public float[] ViewProjColMajor;

@@ -6,8 +6,9 @@
 //   3. BuildFinalizeSpirv: 输出干净 RGBA8_UNORM 图像。
 
 using System;
+using Zan.Render3D.Rhi.Vulkan;
 
-namespace Zan.Render3D.Rhi.Vulkan;
+namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 
 internal static class VulkanSvgfShaders3D {
     private static uint FetchAt(SpirvBuilder3D b, uint tV4, uint tIV2, uint img, uint xI, uint yI, uint cI0) {

@@ -4,8 +4,10 @@
 using System;
 using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.Vulkan.Shaders;
 
-namespace Zan.Render3D.Rhi.Vulkan;
+namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 internal sealed class VulkanCsmLighting3D {
     public float[] ViewProjColMajor;   // 16 floats

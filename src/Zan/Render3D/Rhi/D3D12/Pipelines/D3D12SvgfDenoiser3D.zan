@@ -9,8 +9,9 @@
 using System;
 using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12;
 
-namespace Zan.Render3D.Rhi.D3D12;
+namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 
 public sealed class D3D12SvgfConfig3D {
     public float TemporalAlpha;   // 时间融合下限（0.05..0.25，越小越平滑，默认 0.12）

@@ -2,6 +2,8 @@
 // 对齐 VulkanSsao3D 与 D3D12Ssao3D，采用对称平面切线 8-Tap 屏幕空间遮蔽，消除斜平面自遮蔽。
 
 using System;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.Metal;
 

@@ -6,8 +6,9 @@
 //   3. BuildCompactMdiSpirv (64×1×1): 跳过空桶，紧凑输出 20B VkDrawIndexedIndirectCommand 与 GPU 活跃绘制计数。
 
 using System;
+using Zan.Render3D.Rhi.Vulkan;
 
-namespace Zan.Render3D.Rhi.Vulkan;
+namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 
 internal static class VulkanHiZMdiShaders3D {
     private static uint FetchR32(SpirvBuilder3D b, uint tV4, uint tF32, uint tIV2, uint img, uint sx, uint sy, uint cI0) {

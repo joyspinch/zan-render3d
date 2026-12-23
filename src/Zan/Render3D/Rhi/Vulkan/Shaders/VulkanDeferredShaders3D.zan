@@ -11,8 +11,9 @@
 //     太阳光 Cook-Torrance GGX + 半球/反射 IBL + 瓦片点光循环 + ACES Filmic 色调映射。
 
 using System;
+using Zan.Render3D.Rhi.Vulkan;
 
-namespace Zan.Render3D.Rhi.Vulkan;
+namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 
 internal static class VulkanDeferredShaders3D {
     // 辅助：在 SPIR-V 中计算程序化大气天空/半球环境色（沿任意方向 dir）

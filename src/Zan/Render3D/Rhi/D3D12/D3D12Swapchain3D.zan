@@ -8,6 +8,7 @@
 
 using System;
 using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12;
 

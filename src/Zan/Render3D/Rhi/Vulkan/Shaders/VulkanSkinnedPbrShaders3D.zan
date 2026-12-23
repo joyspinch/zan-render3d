@@ -16,8 +16,9 @@
 //   - binding 3: CombinedImageSampler (Tangent-Space NormalMap 2D 纹理)
 
 using System;
+using Zan.Render3D.Rhi.Vulkan;
 
-namespace Zan.Render3D.Rhi.Vulkan;
+namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 
 internal static class VulkanSkinnedPbrShaders3D {
     private static void EmitSkinnedUboDecorations(SpirvBuilder3D b, uint tUbo, uint vUbo) {

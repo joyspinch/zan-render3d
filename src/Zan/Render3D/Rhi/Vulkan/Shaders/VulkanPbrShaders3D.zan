@@ -9,8 +9,9 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi.Vulkan;
 
-namespace Zan.Render3D.Rhi.Vulkan;
+namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 
 internal sealed class SpirvBuilder3D {
     private List<uint> words;

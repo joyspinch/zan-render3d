@@ -29,6 +29,8 @@ using Zan.Render3D.Rhi.OpenGl;
 using Zan.Render3D.Rhi.Vulkan;
 #endif
 using Zan.Render3D.Software;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.Universal;
 

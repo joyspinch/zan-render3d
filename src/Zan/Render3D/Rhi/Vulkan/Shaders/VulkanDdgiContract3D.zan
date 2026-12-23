@@ -7,8 +7,10 @@
 //   - 纯 Zan 确定性八面体编解码 / 切比雪夫计算辅助函数（供无 GPU/跨平台一致性单测与 CPU 探针调试复用）
 
 using System;
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
 
-namespace Zan.Render3D.Rhi.Vulkan;
+namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 
 public static class VulkanDdgiContract3D {
     public const int IrradianceTileSize = 8;

@@ -7,8 +7,9 @@
 //   - binding 3: StorageBuffer (vec4 pointLights[], std430, 每点光 2 个 vec4 = 32B: posAndRange, colorAndIntensity, 最多 128 盏)
 
 using System;
+using Zan.Render3D.Rhi.Vulkan;
 
-namespace Zan.Render3D.Rhi.Vulkan;
+namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 
 internal static class VulkanShadowPbrShaders3D {
     // Pass 1：硬件实例化纯深度阴影顶点着色器（读取 gl_InstanceIndex 索引 SSBO，输出 uLightVP * model * pos）

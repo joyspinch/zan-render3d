@@ -6,8 +6,9 @@
 //   3. BuildCompositeFxaaBloomComputeSpirv：亮度感知 FXAA 边缘抗锯齿 + Bloom 辉光叠加 + 曝光 + 暗角合成。
 
 using System;
+using Zan.Render3D.Rhi.Vulkan;
 
-namespace Zan.Render3D.Rhi.Vulkan;
+namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 
 internal static class VulkanPostShaders3D {
     private static uint SampleLod0(SpirvBuilder3D b, uint tV4, uint sampImg, uint uv2, uint cZero) {

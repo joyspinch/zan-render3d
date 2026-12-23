@@ -7,8 +7,9 @@
 // PushConstants (4B, VERTEX): int cascadeIndex (0, 1, 2)
 
 using System;
+using Zan.Render3D.Rhi.Vulkan;
 
-namespace Zan.Render3D.Rhi.Vulkan;
+namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 
 internal static class VulkanCsmShaders3D {
     private static void EmitCsmUboDecorations(SpirvBuilder3D b, uint tUbo, uint tM4Arr3, uint vUbo) {

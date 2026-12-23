@@ -8,8 +8,9 @@
 //   - 基于 WorldPos + PrevViewProj 的精确运动重投影 + 展开 3x3 邻域 RGB AABB 方差裁剪（防拖影/鬼影）+ 乒乓历史帧混合。
 
 using System;
+using Zan.Render3D.Rhi.Vulkan;
 
-namespace Zan.Render3D.Rhi.Vulkan;
+namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 
 internal static class VulkanSsrTaaShaders3D {
     private static uint SampleLod0(SpirvBuilder3D b, uint tV4, uint sampImg, uint uv2, uint cZero) {

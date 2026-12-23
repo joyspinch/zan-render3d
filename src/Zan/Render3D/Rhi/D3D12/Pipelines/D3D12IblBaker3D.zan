@@ -8,8 +8,9 @@
 using System;
 using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12;
 
-namespace Zan.Render3D.Rhi.D3D12;
+namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 
 public sealed class D3D12IblConfig3D {
     public float SunDirX; public float SunDirY; public float SunDirZ;

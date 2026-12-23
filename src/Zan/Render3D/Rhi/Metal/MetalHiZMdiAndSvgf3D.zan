@@ -4,6 +4,8 @@
 // 在 Apple Silicon (M1/M2/M3/M4 / A17+) 与全平台编译期保持统一 MSL 3.x 着色器契约。
 
 using System;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.Metal;
 
