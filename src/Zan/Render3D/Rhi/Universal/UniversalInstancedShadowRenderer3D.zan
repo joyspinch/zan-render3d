@@ -387,6 +387,9 @@ public sealed class UniversalInstancedShadowRenderer3D {
 
     public bool SetAlbedoTextureRgba8(int texW, int texH, nint rgbaPtr) {
         if (!this.ready || rgbaPtr == (nint)0 || texW <= 0 || texH <= 0) { return false; }
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) { return this.vkPipe.SetAlbedoTextureRgba8(texW, texH, rgbaPtr); }
+#endif
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) { return this.d3dPipe.SetAlbedoTextureRgba8(texW, texH, rgbaPtr); }
 #endif
@@ -398,6 +401,9 @@ public sealed class UniversalInstancedShadowRenderer3D {
 
     public bool SetNormalTextureRgba8(int texW, int texH, nint rgbaPtr) {
         if (!this.ready || rgbaPtr == (nint)0 || texW <= 0 || texH <= 0) { return false; }
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) { return this.vkPipe.SetNormalTextureRgba8(texW, texH, rgbaPtr); }
+#endif
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) { return this.d3dPipe.SetNormalTextureRgba8(texW, texH, rgbaPtr); }
 #endif
@@ -409,6 +415,9 @@ public sealed class UniversalInstancedShadowRenderer3D {
 
     public bool SetOrmTextureRgba8(int texW, int texH, nint rgbaPtr) {
         if (!this.ready || rgbaPtr == (nint)0 || texW <= 0 || texH <= 0) { return false; }
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) { return this.vkPipe.SetOrmTextureRgba8(texW, texH, rgbaPtr); }
+#endif
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) { return this.d3dPipe.SetOrmTextureRgba8(texW, texH, rgbaPtr); }
 #endif
@@ -431,6 +440,14 @@ public sealed class UniversalInstancedShadowRenderer3D {
             fl.LightR = s.LightR;       fl.LightG = s.LightG;       fl.LightB = s.LightB;
             fl.Roughness = s.Roughness; fl.Metallic = s.Metallic;   fl.Ambient = s.Ambient;
             fl.EnableShadows = true;    fl.ShadowBias = s.ShadowBias; fl.ShadowStrength = s.ShadowStrength;
+            fl.Exposure = s.Exposure;   fl.AlphaCutoff = s.AlphaCutoff;
+            fl.AoStrength = s.AoStrength; fl.UseOrmTexture = s.UseOrmTexture;
+            fl.HemiSkyR = s.HemiSkyR;   fl.HemiSkyG = s.HemiSkyG;   fl.HemiSkyB = s.HemiSkyB;
+            fl.HemiGroundR = s.HemiGroundR; fl.HemiGroundG = s.HemiGroundG; fl.HemiGroundB = s.HemiGroundB;
+            fl.HemiEnabled = s.HemiEnabled;
+            fl.WindTime = s.WindTime;   fl.WindStrength = s.WindStrength;
+            fl.FogR = s.FogR;           fl.FogG = s.FogG;           fl.FogB = s.FogB;
+            fl.FogDensity = s.FogDensity;
             return this.vkPipe.RenderInstancedFrame(this.gpuVb, this.gpuIb, this.meshIdxCount, this.uploadedInstCount,
                                                     fl, clearR, clearG, clearB, copyToReadback, false);
         }

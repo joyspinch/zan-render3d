@@ -27,6 +27,17 @@ internal sealed class VulkanFrameLighting3D {
     public float ShadowBias;
     public float ShadowStrength;
     public int PointLightCount; // 0..128 动态点光源数
+    public float Exposure;
+    public float AlphaCutoff;
+    public float AoStrength;
+    public bool UseOrmTexture;
+    public float HemiSkyR;    public float HemiSkyG;    public float HemiSkyB;
+    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
+    public bool HemiEnabled;
+    public float WindTime;
+    public float WindStrength;
+    public float FogR;        public float FogG;        public float FogB;
+    public float FogDensity;
 
     public VulkanFrameLighting3D() {
         this.LightDirX = 0.35f; this.LightDirY = 0.85f; this.LightDirZ = 0.40f;
@@ -39,6 +50,17 @@ internal sealed class VulkanFrameLighting3D {
         this.ShadowBias = 0.0025f;
         this.ShadowStrength = 0.82f;
         this.PointLightCount = 0;
+        this.Exposure = 1.0f;
+        this.AlphaCutoff = 0.0f;
+        this.AoStrength = 1.0f;
+        this.UseOrmTexture = true;
+        this.HemiSkyR = 0.28f;    this.HemiSkyG = 0.34f;    this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.WindTime = 0.0f;
+        this.WindStrength = 0.0f;
+        this.FogR = 0.62f;        this.FogG = 0.70f;        this.FogB = 0.78f;
+        this.FogDensity = 0.0f;
     }
 }
 
@@ -72,6 +94,11 @@ public sealed class VulkanInstancedShadowPipeline3D {
     private ulong depthView;
     private ulong mainRenderPass;
     private ulong mainFramebuffer;
+
+    private ulong pbrSampler;
+    private ulong albedoImg; private ulong albedoMem; private ulong albedoView;
+    private ulong normalImg; private ulong normalMem; private ulong normalView;
+    private ulong ormImg;    private ulong ormMem;    private ulong ormView;
 
     private ulong descSetLayout;
     private ulong descPool;
@@ -184,6 +211,34 @@ public sealed class VulkanInstancedShadowPipeline3D {
         return this.vk.UploadBuffer(this.pointLightsSsbo, srcPtr, (long)cnt * (long)PointLightStrideBytes, 0L);
     }
 
+    public bool SetAlbedoTextureRgba8(int texW, int texH, nint rgbaPtr) {
+        return this.ReplacePbrTexture(4u, ref this.albedoImg, ref this.albedoMem, ref this.albedoView, texW, texH, rgbaPtr);
+    }
+
+    public bool SetNormalTextureRgba8(int texW, int texH, nint rgbaPtr) {
+        return this.ReplacePbrTexture(5u, ref this.normalImg, ref this.normalMem, ref this.normalView, texW, texH, rgbaPtr);
+    }
+
+    public bool SetOrmTextureRgba8(int texW, int texH, nint rgbaPtr) {
+        return this.ReplacePbrTexture(6u, ref this.ormImg, ref this.ormMem, ref this.ormView, texW, texH, rgbaPtr);
+    }
+
+    private bool ReplacePbrTexture(uint binding, ref ulong img, ref ulong mem, ref ulong view,
+                                   int texW, int texH, nint rgbaPtr) {
+        if (!this.ready || rgbaPtr == (nint)0 || texW <= 0 || texH <= 0 || this.pbrSampler == 0UL) { return false; }
+        ulong newImg = 0UL; ulong newMem = 0UL; ulong newView = 0UL;
+        if (!this.vk.UploadRgba8ToNewImage2D(texW, texH, rgbaPtr, out newImg, out newMem, out newView)) { return false; }
+        this.vk.FlushFramesInFlight();
+        this.vk.WaitIdle();
+        for (int s = 0; s < 3; s++) {
+            this.vk.UpdateSingleImageDesc(this.descSets[s], binding, 1u, this.pbrSampler, newView, 5u);
+            this.vk.UpdateSingleImageDesc(this.gpuDrivenDescSets[s], binding, 1u, this.pbrSampler, newView, 5u);
+        }
+        this.vk.DestroyImageTriple(ref img, ref mem, ref view);
+        img = newImg; mem = newMem; view = newView;
+        return true;
+    }
+
     public bool AttachGpuCuller(VulkanGpuCuller3D culler) {
         if (!this.ready || culler == null || !culler.IsReady) { return false; }
         long visBuf = culler.VisibleInstancesBuffer;
@@ -217,7 +272,7 @@ public sealed class VulkanInstancedShadowPipeline3D {
         if (!culler.UpdateCullUbo(slot, frustumPlanes24, totalInstances)) { return false; }
         if (!this.UploadFrameUbo(slot, lighting)) { return false; }
         return this.SubmitTwoPassFrame(culler, slot, totalInstances, indexCount, 0, vbuf, ibuf, indVk, this.gpuDrivenDescSets[slot],
-                                       lighting.EnableShadows, lighting.LightVpColMajor,
+                                       lighting.EnableShadows, lighting.WindStrength, lighting.LightVpColMajor,
                                        clearR, clearG, clearB, copyToReadback, pipelined);
     }
 
@@ -233,8 +288,8 @@ public sealed class VulkanInstancedShadowPipeline3D {
 
     private nint EnsureCmdScratch() {
         if (this.cmdScratch == (nint)0) {
-            this.cmdScratch = NativeMemory.Alloc(576);
-            if (this.cmdScratch != (nint)0) { NativeMemory.Fill(this.cmdScratch, 0, 576); }
+            this.cmdScratch = NativeMemory.Alloc(640);
+            if (this.cmdScratch != (nint)0) { NativeMemory.Fill(this.cmdScratch, 0, 640); }
         }
         return this.cmdScratch;
     }
@@ -254,14 +309,14 @@ public sealed class VulkanInstancedShadowPipeline3D {
         int slot = pipelined ? this.vk.CurrentRingSlot : 0;
         if (!this.UploadFrameUbo(slot, lighting)) { return false; }
         return this.SubmitTwoPassFrame(null, slot, 0, indexCount, instanceCount, vbuf, ibuf, 0UL, this.descSets[slot],
-                                       lighting.EnableShadows, lighting.LightVpColMajor,
+                                       lighting.EnableShadows, lighting.WindStrength, lighting.LightVpColMajor,
                                        clearR, clearG, clearB, copyToReadback, pipelined);
     }
 
     private bool SubmitTwoPassFrame(VulkanGpuCuller3D culler, int slot, int totalInstances,
                                     int indexCount, int directInstanceCount,
                                     ulong vbuf, ulong ibuf, ulong indirectVk, ulong dset,
-                                    bool doShadow, float[] lightVpColMajor,
+                                    bool doShadow, float windStrength, float[] lightVpColMajor,
                                     float clearR, float clearG, float clearB,
                                     bool copyToReadback, bool pipelined) {
         nint scBase = this.EnsureCmdScratch();
@@ -331,7 +386,7 @@ public sealed class VulkanInstancedShadowPipeline3D {
         bool useIndirect = culler != null && indirectVk != 0UL;
 
         bool reuseShadow = false;
-        if (!useIndirect && doShadow && this.shadowCacheValid && lightVpColMajor != null
+        if (!useIndirect && doShadow && windStrength <= 0.0001f && this.shadowCacheValid && lightVpColMajor != null
             && this.shadowCachedVb == vbuf && this.shadowCachedIb == ibuf
             && this.shadowCachedIdxCount == indexCount && this.shadowCachedInstCount == directInstanceCount
             && this.shadowCachedInstSerial == this.instSerial) {
@@ -455,10 +510,23 @@ public sealed class VulkanInstancedShadowPipeline3D {
         NativeMemory.At<float>(p, 47L) = l.ShadowStrength;
         int ptCnt = l.PointLightCount < 0 ? 0 : (l.PointLightCount > MaxPointLights ? MaxPointLights : l.PointLightCount);
         NativeMemory.At<float>(p, 48L) = (float)ptCnt;
-        NativeMemory.At<float>(p, 49L) = 0.0f;
-        NativeMemory.At<float>(p, 50L) = 0.0f;
-        NativeMemory.At<float>(p, 51L) = 0.0f;
-        return this.vk.UploadBuffer(this.uboBufs[slot], p, 208L, 0L);
+        NativeMemory.At<float>(p, 49L) = l.Exposure > 0.0f ? l.Exposure : 1.0f;
+        NativeMemory.At<float>(p, 50L) = l.AlphaCutoff;
+        NativeMemory.At<float>(p, 51L) = l.UseOrmTexture ? l.AoStrength : 0.0f;
+        if (l.HemiEnabled) {
+            NativeMemory.At<float>(p, 52L) = l.HemiSkyR;    NativeMemory.At<float>(p, 53L) = l.HemiSkyG;    NativeMemory.At<float>(p, 54L) = l.HemiSkyB;
+            NativeMemory.At<float>(p, 56L) = l.HemiGroundR; NativeMemory.At<float>(p, 57L) = l.HemiGroundG; NativeMemory.At<float>(p, 58L) = l.HemiGroundB;
+        } else {
+            NativeMemory.At<float>(p, 52L) = 0.0f; NativeMemory.At<float>(p, 53L) = 0.0f; NativeMemory.At<float>(p, 54L) = 0.0f;
+            NativeMemory.At<float>(p, 56L) = 0.0f; NativeMemory.At<float>(p, 57L) = 0.0f; NativeMemory.At<float>(p, 58L) = 0.0f;
+        }
+        NativeMemory.At<float>(p, 55L) = l.WindTime;
+        NativeMemory.At<float>(p, 59L) = l.WindStrength;
+        NativeMemory.At<float>(p, 60L) = l.FogR;
+        NativeMemory.At<float>(p, 61L) = l.FogG;
+        NativeMemory.At<float>(p, 62L) = l.FogB;
+        NativeMemory.At<float>(p, 63L) = l.FogDensity;
+        return this.vk.UploadBuffer(this.uboBufs[slot], p, 256L, 0L);
     }
 
     private bool CreateBuffersAndDescriptors() {
@@ -473,13 +541,31 @@ public sealed class VulkanInstancedShadowPipeline3D {
         this.pointLightsSsbo = this.vk.CreateBuffer(ptBytes, GpuBufferUsage3D.Storage | GpuBufferUsage3D.Upload);
         if (this.instanceSsbo == 0L || this.pointLightsSsbo == 0L) { return false; }
 
+        this.pbrSampler = this.vk.CreateSampler(1u, 1u, 0u, 1.0f, true, 8.0f, 0u);
+        if (this.pbrSampler == 0UL) { return false; }
+        nint px = NativeMemory.Alloc(4);
+        if (px == (nint)0) { return false; }
+        bool texOk = false;
+        try {
+            NativeMemory.Write<uint>(px, 0xFFFFFFFFu);
+            bool okA = this.vk.UploadRgba8ToNewImage2D(1, 1, px, out this.albedoImg, out this.albedoMem, out this.albedoView);
+            bool okO = this.vk.UploadRgba8ToNewImage2D(1, 1, px, out this.ormImg, out this.ormMem, out this.ormView);
+            NativeMemory.Write<byte>(px + (nint)0, (byte)128); NativeMemory.Write<byte>(px + (nint)1, (byte)128);
+            NativeMemory.Write<byte>(px + (nint)2, (byte)255); NativeMemory.Write<byte>(px + (nint)3, (byte)255);
+            bool okN = this.vk.UploadRgba8ToNewImage2D(1, 1, px, out this.normalImg, out this.normalMem, out this.normalView);
+            texOk = okA && okN && okO;
+        } finally {
+            NativeMemory.Free(px);
+        }
+        if (!texOk) { return false; }
+
         this.descSetLayout = this.vk.CreateDescSetLayout(
-            new uint[] { 6u, 7u, 1u, 7u },
-            new uint[] { 0x11u, 0x01u, 0x10u, 0x10u });
+            new uint[] { 6u, 7u, 1u, 7u, 1u, 1u, 1u },
+            new uint[] { 0x11u, 0x01u, 0x10u, 0x10u, 0x10u, 0x10u, 0x10u });
         this.descPool = this.vk.CreateDescPool(
             6u, 0u,
             new uint[] { 6u, 7u, 1u },
-            new uint[] { 6u, 12u, 6u });
+            new uint[] { 6u, 12u, 24u });
         if (this.descSetLayout == 0UL || this.descPool == 0UL) { return false; }
 
         ulong[] allSets = new ulong[6];
@@ -499,10 +585,13 @@ public sealed class VulkanInstancedShadowPipeline3D {
             ulong[] targets = new ulong[] { this.descSets[s], this.gpuDrivenDescSets[s] };
             for (int t = 0; t < 2; t++) {
                 ulong ds = targets[t];
-                this.vk.UpdateSingleBufferDesc(ds, 0u, 6u, uboVk, 208UL);
+                this.vk.UpdateSingleBufferDesc(ds, 0u, 6u, uboVk, 256UL);
                 this.vk.UpdateSingleBufferDesc(ds, 1u, 7u, ssboVk, (ulong)ssboBytes);
                 this.vk.UpdateSingleImageDesc(ds, 2u, 1u, this.shadowSampler, this.shadowView, 4u);
                 this.vk.UpdateSingleBufferDesc(ds, 3u, 7u, ptVk, (ulong)ptBytes);
+                this.vk.UpdateSingleImageDesc(ds, 4u, 1u, this.pbrSampler, this.albedoView, 5u);
+                this.vk.UpdateSingleImageDesc(ds, 5u, 1u, this.pbrSampler, this.normalView, 5u);
+                this.vk.UpdateSingleImageDesc(ds, 6u, 1u, this.pbrSampler, this.ormView, 5u);
             }
         }
         return true;
@@ -533,6 +622,10 @@ public sealed class VulkanInstancedShadowPipeline3D {
             this.vk.DestroyRenderPass(ref this.mainRenderPass);
             this.vk.DestroyFramebuffer(ref this.shadowFramebuffer);
             this.vk.DestroyRenderPass(ref this.shadowRenderPass);
+            this.vk.DestroyImageTriple(ref this.ormImg, ref this.ormMem, ref this.ormView);
+            this.vk.DestroyImageTriple(ref this.normalImg, ref this.normalMem, ref this.normalView);
+            this.vk.DestroyImageTriple(ref this.albedoImg, ref this.albedoMem, ref this.albedoView);
+            this.vk.DestroySampler(ref this.pbrSampler);
             this.vk.DestroySampler(ref this.shadowSampler);
             this.vk.DestroyImageTriple(ref this.depthImage, ref this.depthMem, ref this.depthView);
             this.vk.DestroyImageTriple(ref this.colorImage, ref this.colorMem, ref this.colorView);

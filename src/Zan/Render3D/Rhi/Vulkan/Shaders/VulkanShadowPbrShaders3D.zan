@@ -1,20 +1,48 @@
 // VulkanShadowPbrShaders3D.zan: 纯 Zan SPIR-V 1.0 硬件实例化阴影与 3x3 PCF 软阴影 PBR 着色器生成器。
 //
-// 统一 DescriptorSet 0 绑定布局：
-//   - binding 0: UniformBuffer (FrameSceneUbo, 208B: uViewProj, uLightVP, uLightDirAndRough, uCamPosAndMetal, uLightColAndAmb, uShadowParams, uExtraParams)
+// 统一 DescriptorSet 0 绑定布局（7 绑定，与 Metal/D3D12 100% 特性对齐）：
+//   - binding 0: UniformBuffer (FrameSceneUbo, 256B: uViewProj, uLightVP, uLightDirAndRough, uCamPosAndMetal, uLightColAndAmb, uShadowParams, uExtraParams, uHemiSky, uHemiGround, uFog)
 //   - binding 1: StorageBuffer (vec4 data[], std430, 每实例 5 个 vec4 = 80B: col0, col1, col2, col3, colorTint)
 //   - binding 2: CombinedImageSampler (2D D32_SFLOAT ShadowMap)
 //   - binding 3: StorageBuffer (vec4 pointLights[], std430, 每点光 2 个 vec4 = 32B: posAndRange, colorAndIntensity, 最多 128 盏)
+//   - binding 4: CombinedImageSampler (2D RGBA8 Albedo)
+//   - binding 5: CombinedImageSampler (2D RGBA8 Normal)
+//   - binding 6: CombinedImageSampler (2D RGBA8 ORM: R=AO, G=Roughness, B=Metallic)
 
 using System;
 using Zan.Render3D.Rhi.Vulkan;
 
 namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 
-internal static class VulkanShadowPbrShaders3D {
-    // Pass 1：硬件实例化纯深度阴影顶点着色器（读取 gl_InstanceIndex 索引 SSBO，输出 uLightVP * model * pos）
+public static class VulkanShadowPbrShaders3D {
+    private static void EmitFrameUboDecorations(SpirvBuilder3D b, uint tUbo, uint vUbo) {
+        b.Emit4(72, tUbo, 0u, 5u); b.Emit5(72, tUbo, 0u, 35u, 0u);  b.Emit5(72, tUbo, 0u, 7u, 16u);
+        b.Emit4(72, tUbo, 1u, 5u); b.Emit5(72, tUbo, 1u, 35u, 64u); b.Emit5(72, tUbo, 1u, 7u, 16u);
+        b.Emit5(72, tUbo, 2u, 35u, 128u);
+        b.Emit5(72, tUbo, 3u, 35u, 144u);
+        b.Emit5(72, tUbo, 4u, 35u, 160u);
+        b.Emit5(72, tUbo, 5u, 35u, 176u);
+        b.Emit5(72, tUbo, 6u, 35u, 192u);
+        b.Emit5(72, tUbo, 7u, 35u, 208u);
+        b.Emit5(72, tUbo, 8u, 35u, 224u);
+        b.Emit5(72, tUbo, 9u, 35u, 240u);
+        b.Emit3(71, tUbo, 2u);
+        b.Emit4(71, vUbo, 34u, 0u);
+        b.Emit4(71, vUbo, 33u, 0u);
+    }
+
+    private static void EmitFrameUboType(SpirvBuilder3D b, uint tUbo, uint tM4, uint tV4) {
+        b.EmitRaw(SpirvBuilder3D.Op(12, 30));
+        b.EmitRaw(tUbo);
+        b.EmitRaw(tM4); b.EmitRaw(tM4);
+        b.EmitRaw(tV4); b.EmitRaw(tV4); b.EmitRaw(tV4); b.EmitRaw(tV4);
+        b.EmitRaw(tV4); b.EmitRaw(tV4); b.EmitRaw(tV4); b.EmitRaw(tV4);
+    }
+
+    // Pass 1：硬件实例化纯深度阴影顶点着色器（含同步 GPU 植被风摆，输出 uLightVP * worldPos）
     public static uint[] BuildInstancedShadowVertSpirv() {
         SpirvBuilder3D b = new SpirvBuilder3D();
+        uint extGlsl = b.NewId();
         uint fnMain = b.NewId();
         uint tVoid = b.NewId(); uint tFn = b.NewId(); uint tF32 = b.NewId(); uint tI32 = b.NewId();
         uint tV3 = b.NewId(); uint tV4 = b.NewId(); uint tM4 = b.NewId();
@@ -26,6 +54,7 @@ internal static class VulkanShadowPbrShaders3D {
         uint vUbo = b.NewId(); uint vSsbo = b.NewId();
 
         b.Emit2(17, 1u); // Shader
+        b.Emit6(11, extGlsl, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0u); // GLSL.std.450
         b.Emit3(14, 0u, 1u); // Logical GLSL450
         b.Emit8(15, 0u, fnMain, 0x6E69616Du, 0u, vPerVert, vInPos, vInstIdx);
 
@@ -35,16 +64,7 @@ internal static class VulkanShadowPbrShaders3D {
         b.Emit4(71, vInPos, 30u, 0u);
         b.Emit4(71, vInstIdx, 11u, 43u); // BuiltIn InstanceIndex (43)
 
-        b.Emit4(72, tUbo, 0u, 5u); b.Emit5(72, tUbo, 0u, 35u, 0u);  b.Emit5(72, tUbo, 0u, 7u, 16u);
-        b.Emit4(72, tUbo, 1u, 5u); b.Emit5(72, tUbo, 1u, 35u, 64u); b.Emit5(72, tUbo, 1u, 7u, 16u);
-        b.Emit5(72, tUbo, 2u, 35u, 128u);
-        b.Emit5(72, tUbo, 3u, 35u, 144u);
-        b.Emit5(72, tUbo, 4u, 35u, 160u);
-        b.Emit5(72, tUbo, 5u, 35u, 176u);
-        b.Emit5(72, tUbo, 6u, 35u, 192u);
-        b.Emit3(71, tUbo, 2u);
-        b.Emit4(71, vUbo, 34u, 0u);
-        b.Emit4(71, vUbo, 33u, 0u);
+        EmitFrameUboDecorations(b, tUbo, vUbo);
 
         b.Emit4(71, tV4Arr, 6u, 16u); // ArrayStride 16
         b.Emit5(72, tSsbo, 0u, 35u, 0u);
@@ -66,7 +86,7 @@ internal static class VulkanShadowPbrShaders3D {
         b.Emit4(32, pOutV4, 3u, tV4);
         b.Emit3(30, tPerVert, tV4);
         b.Emit4(32, pOutPerVert, 3u, tPerVert);
-        b.Emit9(30, tUbo, tM4, tM4, tV4, tV4, tV4, tV4, tV4);
+        EmitFrameUboType(b, tUbo, tM4, tV4);
         b.Emit4(32, pUbo, 2u, tUbo);
         b.Emit4(32, pUboM4, 2u, tM4);
         b.Emit4(32, pUboV4, 2u, tV4);
@@ -79,6 +99,12 @@ internal static class VulkanShadowPbrShaders3D {
         uint cI2 = b.NewId(); b.Emit4(43, tI32, cI2, 2u);
         uint cI3 = b.NewId(); b.Emit4(43, tI32, cI3, 3u);
         uint cI5 = b.NewId(); b.Emit4(43, tI32, cI5, 5u);
+        uint cI7 = b.NewId(); b.Emit4(43, tI32, cI7, 7u);
+        uint cI8 = b.NewId(); b.Emit4(43, tI32, cI8, 8u);
+        uint cZero = b.FloatConst(tF32, 0.0f);
+        uint c045 = b.FloatConst(tF32, 0.45f);
+        uint c065 = b.FloatConst(tF32, 0.65f);
+        uint c077 = b.FloatConst(tF32, 0.77f);
 
         // Variables
         b.Emit4(59, pOutPerVert, vPerVert, 3u);
@@ -110,9 +136,28 @@ internal static class VulkanShadowPbrShaders3D {
         uint px = b.Extract(tF32, pos3, 0u);
         uint py = b.Extract(tF32, pos3, 1u);
         uint pz = b.Extract(tF32, pos3, 2u);
-        uint world4 = b.BinOp(129, tV4,
+        uint world4Raw = b.BinOp(129, tV4,
             b.BinOp(129, tV4, b.BinOp(142, tV4, c0, px), b.BinOp(142, tV4, c1, py)),
             b.BinOp(129, tV4, b.BinOp(142, tV4, c2, pz), c3));
+
+        // GPU 植被风摆（与 Metal/D3D12 同步相位，windS==0 时零偏移）
+        uint pU7 = b.NewId(); b.Emit5(65, pUboV4, pU7, vUbo, cI7);
+        uint u7 = b.NewId(); b.Emit4(61, tV4, u7, pU7);
+        uint pU8 = b.NewId(); b.Emit5(65, pUboV4, pU8, vUbo, cI8);
+        uint u8 = b.NewId(); b.Emit4(61, tV4, u8, pU8);
+        uint windT = b.Extract(tF32, u7, 3u);
+        uint windS = b.Extract(tF32, u8, 3u);
+        uint wx = b.Extract(tF32, world4Raw, 0u);
+        uint wy = b.Extract(tF32, world4Raw, 1u);
+        uint wz = b.Extract(tF32, world4Raw, 2u);
+        uint ww = b.Extract(tF32, world4Raw, 3u);
+        uint hWind = b.Ext2(tF32, extGlsl, 40u, py, cZero);
+        uint ph = b.BinOp(129, tF32, windT, b.BinOp(129, tF32, b.BinOp(133, tF32, wx, c065), b.BinOp(133, tF32, wz, c045)));
+        uint swayX = b.BinOp(133, tF32, b.BinOp(133, tF32, b.Ext1(tF32, extGlsl, 13u, ph), windS), hWind);
+        uint swayZ = b.BinOp(133, tF32, b.BinOp(133, tF32, b.BinOp(133, tF32, b.Ext1(tF32, extGlsl, 14u, b.BinOp(133, tF32, ph, c077)), windS), c065), hWind);
+        uint wx2 = b.BinOp(129, tF32, wx, swayX);
+        uint wz2 = b.BinOp(129, tF32, wz, swayZ);
+        uint world4 = b.NewId(); b.Emit7(80, tV4, world4, wx2, wy, wz2, ww);
 
         uint pLvp = b.NewId(); b.Emit5(65, pUboM4, pLvp, vUbo, cI1);
         uint lvp = b.NewId(); b.Emit4(61, tM4, lvp, pLvp);
@@ -124,14 +169,15 @@ internal static class VulkanShadowPbrShaders3D {
         return b.Finish();
     }
 
-    // Pass 2：硬件实例化 PBR 主通道顶点着色器（输出世界法线、世界坐标、阴影裁剪坐标与实例染色）
+    // Pass 2：硬件实例化 PBR 主通道顶点着色器（含 GPU 植被风摆，输出世界法线、世界坐标、阴影裁剪坐标、实例染色与 UV）
     public static uint[] BuildInstancedPbrVertSpirv() {
         SpirvBuilder3D b = new SpirvBuilder3D();
+        uint extGlsl = b.NewId();
         uint fnMain = b.NewId();
         uint tVoid = b.NewId(); uint tFn = b.NewId(); uint tF32 = b.NewId(); uint tI32 = b.NewId();
         uint tV2 = b.NewId(); uint tV3 = b.NewId(); uint tV4 = b.NewId(); uint tM4 = b.NewId();
         uint pInV2 = b.NewId(); uint pInV3 = b.NewId(); uint pInV4 = b.NewId(); uint pInI32 = b.NewId();
-        uint pOutV3 = b.NewId(); uint pOutV4 = b.NewId();
+        uint pOutV2 = b.NewId(); uint pOutV3 = b.NewId(); uint pOutV4 = b.NewId();
         uint tPerVert = b.NewId(); uint pOutPerVert = b.NewId();
         uint tUbo = b.NewId(); uint pUbo = b.NewId(); uint pUboM4 = b.NewId(); uint pUboV4 = b.NewId();
         uint tV4Arr = b.NewId(); uint tSsbo = b.NewId(); uint pSsbo = b.NewId();
@@ -139,14 +185,18 @@ internal static class VulkanShadowPbrShaders3D {
         uint vInPos = b.NewId(); uint vInNorm = b.NewId(); uint vInUv = b.NewId(); uint vInCol = b.NewId();
         uint vInstIdx = b.NewId();
         uint vOutNorm = b.NewId(); uint vOutWPos = b.NewId(); uint vOutShad = b.NewId(); uint vOutCol = b.NewId();
+        uint vOutUv = b.NewId();
         uint vUbo = b.NewId(); uint vSsbo = b.NewId();
 
         b.Emit2(17, 1u);
+        b.Emit6(11, extGlsl, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0u); // GLSL.std.450
         b.Emit3(14, 0u, 1u);
-        b.EmitRaw(SpirvBuilder3D.Op(15, 15));
+        // OpEntryPoint Vertex fnMain "main" + 11 interface vars (wc = 5 + 11 = 16)
+        b.EmitRaw(SpirvBuilder3D.Op(16, 15));
         b.EmitRaw(0u); b.EmitRaw(fnMain); b.EmitRaw(0x6E69616Du); b.EmitRaw(0u);
         b.EmitRaw(vPerVert); b.EmitRaw(vInPos); b.EmitRaw(vInNorm); b.EmitRaw(vInUv); b.EmitRaw(vInCol);
         b.EmitRaw(vInstIdx); b.EmitRaw(vOutNorm); b.EmitRaw(vOutWPos); b.EmitRaw(vOutShad); b.EmitRaw(vOutCol);
+        b.EmitRaw(vOutUv);
 
         // Decorations
         b.Emit5(72, tPerVert, 0u, 11u, 0u);
@@ -160,17 +210,9 @@ internal static class VulkanShadowPbrShaders3D {
         b.Emit4(71, vOutWPos, 30u, 1u);
         b.Emit4(71, vOutShad, 30u, 2u);
         b.Emit4(71, vOutCol, 30u, 3u);
+        b.Emit4(71, vOutUv, 30u, 4u);
 
-        b.Emit4(72, tUbo, 0u, 5u); b.Emit5(72, tUbo, 0u, 35u, 0u);  b.Emit5(72, tUbo, 0u, 7u, 16u);
-        b.Emit4(72, tUbo, 1u, 5u); b.Emit5(72, tUbo, 1u, 35u, 64u); b.Emit5(72, tUbo, 1u, 7u, 16u);
-        b.Emit5(72, tUbo, 2u, 35u, 128u);
-        b.Emit5(72, tUbo, 3u, 35u, 144u);
-        b.Emit5(72, tUbo, 4u, 35u, 160u);
-        b.Emit5(72, tUbo, 5u, 35u, 176u);
-        b.Emit5(72, tUbo, 6u, 35u, 192u);
-        b.Emit3(71, tUbo, 2u);
-        b.Emit4(71, vUbo, 34u, 0u);
-        b.Emit4(71, vUbo, 33u, 0u);
+        EmitFrameUboDecorations(b, tUbo, vUbo);
 
         b.Emit4(71, tV4Arr, 6u, 16u); // ArrayStride 16
         b.Emit5(72, tSsbo, 0u, 35u, 0u);
@@ -192,11 +234,12 @@ internal static class VulkanShadowPbrShaders3D {
         b.Emit4(32, pInV3, 1u, tV3);
         b.Emit4(32, pInV4, 1u, tV4);
         b.Emit4(32, pInI32, 1u, tI32);
+        b.Emit4(32, pOutV2, 3u, tV2);
         b.Emit4(32, pOutV3, 3u, tV3);
         b.Emit4(32, pOutV4, 3u, tV4);
         b.Emit3(30, tPerVert, tV4);
         b.Emit4(32, pOutPerVert, 3u, tPerVert);
-        b.Emit9(30, tUbo, tM4, tM4, tV4, tV4, tV4, tV4, tV4);
+        EmitFrameUboType(b, tUbo, tM4, tV4);
         b.Emit4(32, pUbo, 2u, tUbo);
         b.Emit4(32, pUboM4, 2u, tM4);
         b.Emit4(32, pUboV4, 2u, tV4);
@@ -210,6 +253,12 @@ internal static class VulkanShadowPbrShaders3D {
         uint cI3 = b.NewId(); b.Emit4(43, tI32, cI3, 3u);
         uint cI4 = b.NewId(); b.Emit4(43, tI32, cI4, 4u);
         uint cI5 = b.NewId(); b.Emit4(43, tI32, cI5, 5u);
+        uint cI7 = b.NewId(); b.Emit4(43, tI32, cI7, 7u);
+        uint cI8 = b.NewId(); b.Emit4(43, tI32, cI8, 8u);
+        uint cZero = b.FloatConst(tF32, 0.0f);
+        uint c045 = b.FloatConst(tF32, 0.45f);
+        uint c065 = b.FloatConst(tF32, 0.65f);
+        uint c077 = b.FloatConst(tF32, 0.77f);
 
         // Variables
         b.Emit4(59, pOutPerVert, vPerVert, 3u);
@@ -222,6 +271,7 @@ internal static class VulkanShadowPbrShaders3D {
         b.Emit4(59, pOutV3, vOutWPos, 3u);
         b.Emit4(59, pOutV4, vOutShad, 3u);
         b.Emit4(59, pOutV4, vOutCol, 3u);
+        b.Emit4(59, pOutV2, vOutUv, 3u);
         b.Emit4(59, pUbo, vUbo, 2u);
         b.Emit4(59, pSsbo, vSsbo, 2u);
 
@@ -256,9 +306,28 @@ internal static class VulkanShadowPbrShaders3D {
         uint px = b.Extract(tF32, pos3, 0u);
         uint py = b.Extract(tF32, pos3, 1u);
         uint pz = b.Extract(tF32, pos3, 2u);
-        uint world4 = b.BinOp(129, tV4,
+        uint world4Raw = b.BinOp(129, tV4,
             b.BinOp(129, tV4, b.BinOp(142, tV4, c0, px), b.BinOp(142, tV4, c1, py)),
             b.BinOp(129, tV4, b.BinOp(142, tV4, c2, pz), c3));
+
+        // GPU 植被风摆（与 ShadowVS 严格同相位）
+        uint pU7 = b.NewId(); b.Emit5(65, pUboV4, pU7, vUbo, cI7);
+        uint u7 = b.NewId(); b.Emit4(61, tV4, u7, pU7);
+        uint pU8 = b.NewId(); b.Emit5(65, pUboV4, pU8, vUbo, cI8);
+        uint u8 = b.NewId(); b.Emit4(61, tV4, u8, pU8);
+        uint windT = b.Extract(tF32, u7, 3u);
+        uint windS = b.Extract(tF32, u8, 3u);
+        uint wx = b.Extract(tF32, world4Raw, 0u);
+        uint wy = b.Extract(tF32, world4Raw, 1u);
+        uint wz = b.Extract(tF32, world4Raw, 2u);
+        uint ww = b.Extract(tF32, world4Raw, 3u);
+        uint hWind = b.Ext2(tF32, extGlsl, 40u, py, cZero);
+        uint ph = b.BinOp(129, tF32, windT, b.BinOp(129, tF32, b.BinOp(133, tF32, wx, c065), b.BinOp(133, tF32, wz, c045)));
+        uint swayX = b.BinOp(133, tF32, b.BinOp(133, tF32, b.Ext1(tF32, extGlsl, 13u, ph), windS), hWind);
+        uint swayZ = b.BinOp(133, tF32, b.BinOp(133, tF32, b.BinOp(133, tF32, b.Ext1(tF32, extGlsl, 14u, b.BinOp(133, tF32, ph, c077)), windS), c065), hWind);
+        uint wx2 = b.BinOp(129, tF32, wx, swayX);
+        uint wz2 = b.BinOp(129, tF32, wz, swayZ);
+        uint world4 = b.NewId(); b.Emit7(80, tV4, world4, wx2, wy, wz2, ww);
 
         uint clip = b.BinOp(145, tV4, vp, world4);
         uint pPos = b.NewId(); b.Emit5(65, pOutV4, pPos, vPerVert, cI0);
@@ -278,12 +347,14 @@ internal static class VulkanShadowPbrShaders3D {
         b.Emit3(62, vOutShad, b.BinOp(145, tV4, lvp, world4));
         uint inC = b.NewId(); b.Emit4(61, tV4, inC, vInCol);
         b.Emit3(62, vOutCol, b.BinOp(133, tV4, inC, tint));
+        uint inUvVal = b.NewId(); b.Emit4(61, tV2, inUvVal, vInUv);
+        b.Emit3(62, vOutUv, inUvVal);
         b.Emit1(253);
         b.Emit1(56);
         return b.Finish();
     }
 
-    // Pass 2：3x3 PCF 硬件软阴影 + Cook-Torrance GGX PBR + ACES Filmic 片元着色器
+    // Pass 2：3x3 PCF 硬件软阴影 + Albedo/Normal/ORM + Alpha Cutout + 半球 IBL + 多点光 + 曝光/ACES + 指数平方雾
     public static uint[] BuildShadowPbrFragSpirv() {
         SpirvBuilder3D b = new SpirvBuilder3D();
         uint extGlsl = b.NewId();
@@ -291,20 +362,23 @@ internal static class VulkanShadowPbrShaders3D {
         uint tVoid = b.NewId(); uint tFn = b.NewId(); uint tBool = b.NewId();
         uint tF32 = b.NewId(); uint tI32 = b.NewId();
         uint tV2 = b.NewId(); uint tV3 = b.NewId(); uint tV4 = b.NewId(); uint tM4 = b.NewId();
-        uint pInV3 = b.NewId(); uint pInV4 = b.NewId(); uint pOutV4 = b.NewId();
+        uint pInV2 = b.NewId(); uint pInV3 = b.NewId(); uint pInV4 = b.NewId(); uint pOutV4 = b.NewId();
         uint pFnI32 = b.NewId(); uint pFnV3 = b.NewId();
         uint tUbo = b.NewId(); uint pUbo = b.NewId(); uint pUboV4 = b.NewId();
         uint tV4Arr = b.NewId(); uint tSsbo = b.NewId(); uint pSsbo = b.NewId();
         uint tImg = b.NewId(); uint tSampImg = b.NewId(); uint pSampImg = b.NewId();
         uint vInNorm = b.NewId(); uint vInWPos = b.NewId(); uint vInShad = b.NewId(); uint vInCol = b.NewId();
+        uint vInUv = b.NewId();
         uint vOutFrag = b.NewId(); uint vUbo = b.NewId(); uint vShadowTex = b.NewId(); uint vPtLights = b.NewId();
+        uint vAlbedoTex = b.NewId(); uint vNormalTex = b.NewId(); uint vOrmTex = b.NewId();
 
         b.Emit2(17, 1u);
         b.Emit6(11, extGlsl, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0u);
         b.Emit3(14, 0u, 1u);
-        b.EmitRaw(SpirvBuilder3D.Op(10, 15));
+        // OpEntryPoint Fragment fnMain "main" + 6 interface vars (wc = 5 + 6 = 11)
+        b.EmitRaw(SpirvBuilder3D.Op(11, 15));
         b.EmitRaw(4u); b.EmitRaw(fnMain); b.EmitRaw(0x6E69616Du); b.EmitRaw(0u);
-        b.EmitRaw(vInNorm); b.EmitRaw(vInWPos); b.EmitRaw(vInShad); b.EmitRaw(vInCol); b.EmitRaw(vOutFrag);
+        b.EmitRaw(vInNorm); b.EmitRaw(vInWPos); b.EmitRaw(vInShad); b.EmitRaw(vInCol); b.EmitRaw(vInUv); b.EmitRaw(vOutFrag);
         b.Emit3(16, fnMain, 7u);
 
         // Decorations
@@ -312,22 +386,18 @@ internal static class VulkanShadowPbrShaders3D {
         b.Emit4(71, vInWPos, 30u, 1u);
         b.Emit4(71, vInShad, 30u, 2u);
         b.Emit4(71, vInCol, 30u, 3u);
+        b.Emit4(71, vInUv, 30u, 4u);
         b.Emit4(71, vOutFrag, 30u, 0u);
-        b.Emit4(72, tUbo, 0u, 5u); b.Emit5(72, tUbo, 0u, 35u, 0u);  b.Emit5(72, tUbo, 0u, 7u, 16u);
-        b.Emit4(72, tUbo, 1u, 5u); b.Emit5(72, tUbo, 1u, 35u, 64u); b.Emit5(72, tUbo, 1u, 7u, 16u);
-        b.Emit5(72, tUbo, 2u, 35u, 128u);
-        b.Emit5(72, tUbo, 3u, 35u, 144u);
-        b.Emit5(72, tUbo, 4u, 35u, 160u);
-        b.Emit5(72, tUbo, 5u, 35u, 176u);
-        b.Emit5(72, tUbo, 6u, 35u, 192u);
-        b.Emit3(71, tUbo, 2u);
-        b.Emit4(71, vUbo, 34u, 0u); b.Emit4(71, vUbo, 33u, 0u);
+        EmitFrameUboDecorations(b, tUbo, vUbo);
         b.Emit4(71, vShadowTex, 34u, 0u); b.Emit4(71, vShadowTex, 33u, 2u);
         b.Emit4(71, tV4Arr, 6u, 16u);
         b.Emit5(72, tSsbo, 0u, 35u, 0u);
         b.Emit4(72, tSsbo, 0u, 24u);
         b.Emit3(71, tSsbo, 3u);
         b.Emit4(71, vPtLights, 34u, 0u); b.Emit4(71, vPtLights, 33u, 3u);
+        b.Emit4(71, vAlbedoTex, 34u, 0u); b.Emit4(71, vAlbedoTex, 33u, 4u);
+        b.Emit4(71, vNormalTex, 34u, 0u); b.Emit4(71, vNormalTex, 33u, 5u);
+        b.Emit4(71, vOrmTex, 34u, 0u);    b.Emit4(71, vOrmTex, 33u, 6u);
 
         // Types
         b.Emit2(19, tVoid);
@@ -339,12 +409,13 @@ internal static class VulkanShadowPbrShaders3D {
         b.Emit4(23, tV3, tF32, 3u);
         b.Emit4(23, tV4, tF32, 4u);
         b.Emit4(24, tM4, tV4, 4u);
+        b.Emit4(32, pInV2, 1u, tV2);
         b.Emit4(32, pInV3, 1u, tV3);
         b.Emit4(32, pInV4, 1u, tV4);
         b.Emit4(32, pOutV4, 3u, tV4);
         b.Emit4(32, pFnI32, 7u, tI32);
         b.Emit4(32, pFnV3, 7u, tV3);
-        b.Emit9(30, tUbo, tM4, tM4, tV4, tV4, tV4, tV4, tV4);
+        EmitFrameUboType(b, tUbo, tM4, tV4);
         b.Emit4(32, pUbo, 2u, tUbo);
         b.Emit4(32, pUboV4, 2u, tV4);
         b.Emit3(29, tV4Arr, tV4);
@@ -362,16 +433,25 @@ internal static class VulkanShadowPbrShaders3D {
         uint cI4 = b.NewId(); b.Emit4(43, tI32, cI4, 4u);
         uint cI5 = b.NewId(); b.Emit4(43, tI32, cI5, 5u);
         uint cI6 = b.NewId(); b.Emit4(43, tI32, cI6, 6u);
+        uint cI7 = b.NewId(); b.Emit4(43, tI32, cI7, 7u);
+        uint cI8 = b.NewId(); b.Emit4(43, tI32, cI8, 8u);
+        uint cI9 = b.NewId(); b.Emit4(43, tI32, cI9, 9u);
         uint cZero = b.FloatConst(tF32, 0.0f);
         uint cNeg1 = b.FloatConst(tF32, -1.0f);
         uint cTiny = b.FloatConst(tF32, 0.0000001f);
+        uint cTiny4 = b.FloatConst(tF32, 0.0001f);
+        uint cNormThr = b.FloatConst(tF32, 0.0004f);
         uint cEps = b.FloatConst(tF32, 0.001f);
         uint c004 = b.FloatConst(tF32, 0.04f);
         uint cInv9 = b.FloatConst(tF32, 0.11111111f);
         uint c0125 = b.FloatConst(tF32, 0.125f);
         uint c025 = b.FloatConst(tF32, 0.25f);
         uint cHalf = b.FloatConst(tF32, 0.5f);
+        uint c065 = b.FloatConst(tF32, 0.65f);
+        uint c070 = b.FloatConst(tF32, 0.70f);
         uint cOne = b.FloatConst(tF32, 1.0f);
+        uint c145 = b.FloatConst(tF32, 1.45f);
+        uint cTwo = b.FloatConst(tF32, 2.0f);
         uint cFour = b.FloatConst(tF32, 4.0f);
         uint cPi = b.FloatConst(tF32, 3.14159265f);
         uint cAcesA = b.FloatConst(tF32, 2.51f);
@@ -381,6 +461,7 @@ internal static class VulkanShadowPbrShaders3D {
         uint cAcesE = b.FloatConst(tF32, 0.14f);
         uint cV3Zero = b.Vec3Splat(tV3, cZero);
         uint cV3One = b.Vec3Splat(tV3, cOne);
+        uint cV3Two = b.Vec3Splat(tV3, cTwo);
         uint cV3004 = b.Vec3Splat(tV3, c004);
         uint cV3AcesA = b.Vec3Splat(tV3, cAcesA);
         uint cV3AcesB = b.Vec3Splat(tV3, cAcesB);
@@ -393,16 +474,22 @@ internal static class VulkanShadowPbrShaders3D {
         b.Emit4(59, pInV3, vInWPos, 1u);
         b.Emit4(59, pInV4, vInShad, 1u);
         b.Emit4(59, pInV4, vInCol, 1u);
+        b.Emit4(59, pInV2, vInUv, 1u);
         b.Emit4(59, pOutV4, vOutFrag, 3u);
         b.Emit4(59, pUbo, vUbo, 2u);
         b.Emit4(59, pSampImg, vShadowTex, 0u);
         b.Emit4(59, pSsbo, vPtLights, 2u);
+        b.Emit4(59, pSampImg, vAlbedoTex, 0u);
+        b.Emit4(59, pSampImg, vNormalTex, 0u);
+        b.Emit4(59, pSampImg, vOrmTex, 0u);
 
         // main()
         b.Emit5(54, tVoid, fnMain, 0u, tFn);
         b.Emit2(248, b.NewId());
         uint locIdx = b.NewId(); b.Emit4(59, pFnI32, locIdx, 7u);
         uint locHdr = b.NewId(); b.Emit4(59, pFnV3, locHdr, 7u);
+        uint locN = b.NewId();   b.Emit4(59, pFnV3, locN, 7u);
+        uint locAmb = b.NewId(); b.Emit4(59, pFnV3, locAmb, 7u);
 
         uint pU2 = b.NewId(); b.Emit5(65, pUboV4, pU2, vUbo, cI2);
         uint u2 = b.NewId(); b.Emit4(61, tV4, u2, pU2);
@@ -412,6 +499,80 @@ internal static class VulkanShadowPbrShaders3D {
         uint u4 = b.NewId(); b.Emit4(61, tV4, u4, pU4);
         uint pU5 = b.NewId(); b.Emit5(65, pUboV4, pU5, vUbo, cI5);
         uint u5 = b.NewId(); b.Emit4(61, tV4, u5, pU5);
+        uint pU6 = b.NewId(); b.Emit5(65, pUboV4, pU6, vUbo, cI6);
+        uint u6 = b.NewId(); b.Emit4(61, tV4, u6, pU6);
+        uint pU7 = b.NewId(); b.Emit5(65, pUboV4, pU7, vUbo, cI7);
+        uint u7 = b.NewId(); b.Emit4(61, tV4, u7, pU7);
+        uint pU8 = b.NewId(); b.Emit5(65, pUboV4, pU8, vUbo, cI8);
+        uint u8 = b.NewId(); b.Emit4(61, tV4, u8, pU8);
+        uint pU9 = b.NewId(); b.Emit5(65, pUboV4, pU9, vUbo, cI9);
+        uint u9 = b.NewId(); b.Emit4(61, tV4, u9, pU9);
+
+        // Albedo 纹理采样 + Alpha Cutout 镂空丢弃
+        uint inUv = b.NewId(); b.Emit4(61, tV2, inUv, vInUv);
+        uint albSamp = b.NewId(); b.Emit4(61, tSampImg, albSamp, vAlbedoTex);
+        uint texAlb = b.NewId(); b.Emit5(87, tV4, texAlb, albSamp, inUv);
+        uint col4 = b.NewId(); b.Emit4(61, tV4, col4, vInCol);
+        uint baseRgb = b.BinOp(133, tV3, b.SwizzleXyz(tV3, col4), b.SwizzleXyz(tV3, texAlb));
+        uint finalA = b.BinOp(133, tF32, b.Extract(tF32, col4, 3u), b.Extract(tF32, texAlb, 3u));
+
+        uint alphaCut = b.Extract(tF32, u6, 2u);
+        uint hasCut = b.BinOp(186, tBool, alphaCut, cEps);
+        uint belowCut = b.BinOp(184, tBool, finalA, alphaCut);
+        uint doKill = b.BinOp(167, tBool, hasCut, belowCut);
+        uint lblKill = b.NewId();
+        uint lblAfterCut = b.NewId();
+        b.Emit3(247, lblAfterCut, 0u);
+        b.Emit4(250, doKill, lblKill, lblAfterCut);
+        b.Emit2(248, lblKill);
+        b.Emit1(252); // OpKill
+        b.Emit2(248, lblAfterCut);
+
+        // 切线空间法线贴图扰动（仅当 NormalTex 非平坦法线时触发 cotangent frame）
+        uint rawN = b.NewId(); b.Emit4(61, tV3, rawN, vInNorm);
+        uint wPos = b.NewId(); b.Emit4(61, tV3, wPos, vInWPos);
+        uint nBase = b.Ext1(tV3, extGlsl, 69u, rawN);
+        b.Emit3(62, locN, nBase);
+
+        uint nrmSamp = b.NewId(); b.Emit4(61, tSampImg, nrmSamp, vNormalTex);
+        uint texNrm4 = b.NewId(); b.Emit5(87, tV4, texNrm4, nrmSamp, inUv);
+        uint tn3 = b.BinOp(131, tV3, b.BinOp(133, tV3, b.SwizzleXyz(tV3, texNrm4), cV3Two), cV3One);
+        uint tnx = b.Extract(tF32, tn3, 0u);
+        uint tny = b.Extract(tF32, tn3, 1u);
+        uint tnz = b.Extract(tF32, tn3, 2u);
+        uint tnXy2 = b.BinOp(129, tF32, b.BinOp(133, tF32, tnx, tnx), b.BinOp(133, tF32, tny, tny));
+        uint hasNrmPerturb = b.BinOp(186, tBool, tnXy2, cNormThr);
+        uint lblPerturb = b.NewId();
+        uint lblAfterNrm = b.NewId();
+        uint dp1 = b.NewId(); b.Emit4(207, tV3, dp1, wPos); // OpDPdx（须在统一控制流中求导）
+        uint dp2 = b.NewId(); b.Emit4(208, tV3, dp2, wPos); // OpDPdy
+        uint duv1 = b.NewId(); b.Emit4(207, tV2, duv1, inUv);
+        uint duv2 = b.NewId(); b.Emit4(208, tV2, duv2, inUv);
+        b.Emit3(247, lblAfterNrm, 0u);
+        b.Emit4(250, hasNrmPerturb, lblPerturb, lblAfterNrm);
+        b.Emit2(248, lblPerturb);
+        uint dp2perp = b.Ext2(tV3, extGlsl, 68u, dp2, nBase);
+        uint dp1perp = b.Ext2(tV3, extGlsl, 68u, nBase, dp1);
+        uint tVec = b.BinOp(129, tV3,
+            b.BinOp(142, tV3, dp2perp, b.Extract(tF32, duv1, 0u)),
+            b.BinOp(142, tV3, dp1perp, b.Extract(tF32, duv2, 0u)));
+        uint bVec = b.BinOp(129, tV3,
+            b.BinOp(142, tV3, dp2perp, b.Extract(tF32, duv1, 1u)),
+            b.BinOp(142, tV3, dp1perp, b.Extract(tF32, duv2, 1u)));
+        uint maxTb = b.Ext2(tF32, extGlsl, 40u,
+            b.BinOp(148, tF32, tVec, tVec),
+            b.Ext2(tF32, extGlsl, 40u, b.BinOp(148, tF32, bVec, bVec), cTiny));
+        uint invMax = b.Ext1(tF32, extGlsl, 32u, maxTb); // InverseSqrt
+        uint nPert = b.Ext1(tV3, extGlsl, 69u,
+            b.BinOp(129, tV3,
+                b.BinOp(129, tV3,
+                    b.BinOp(142, tV3, tVec, b.BinOp(133, tF32, invMax, tnx)),
+                    b.BinOp(142, tV3, bVec, b.BinOp(133, tF32, invMax, tny))),
+                b.BinOp(142, tV3, nBase, tnz)));
+        b.Emit3(62, locN, nPert);
+        b.Emit2(249, lblAfterNrm);
+        b.Emit2(248, lblAfterNrm);
+        uint nVec = b.NewId(); b.Emit4(61, tV3, nVec, locN);
 
         // 3x3 PCF ShadowMap 采样
         uint shSamp = b.NewId(); b.Emit4(61, tSampImg, shSamp, vShadowTex);
@@ -450,16 +611,20 @@ internal static class VulkanShadowPbrShaders3D {
         uint shVal = b.BinOp(129, tF32, shMin, b.BinOp(133, tF32, shStrength, pcf));
         uint shadowFactor = b.BinOp(129, tF32, cOne, b.BinOp(133, tF32, b.BinOp(131, tF32, shVal, cOne), shEnable));
 
-        // Cook-Torrance GGX PBR + ACES Filmic
-        uint col4 = b.NewId(); b.Emit4(61, tV4, col4, vInCol);
-        uint baseRgb = b.SwizzleXyz(tV3, col4);
-        uint finalA = b.Extract(tF32, col4, 3u);
+        // ORM 纹理调制（R=AO, G=Roughness, B=Metallic）
+        uint ormSamp = b.NewId(); b.Emit4(61, tSampImg, ormSamp, vOrmTex);
+        uint orm4 = b.NewId(); b.Emit5(87, tV4, orm4, ormSamp, inUv);
+        uint ormR = b.Extract(tF32, orm4, 0u);
+        uint ormG = b.Extract(tF32, orm4, 1u);
+        uint ormB = b.Extract(tF32, orm4, 2u);
+        uint aoStr = b.Ext3(tF32, extGlsl, 43u, b.Extract(tF32, u6, 3u), cZero, cOne);
+        uint ao = b.BinOp(129, tF32, cOne, b.BinOp(133, tF32, b.BinOp(131, tF32, ormR, cOne), aoStr));
 
-        uint rawN = b.NewId(); b.Emit4(61, tV3, rawN, vInNorm);
-        uint wPos = b.NewId(); b.Emit4(61, tV3, wPos, vInWPos);
-        uint nVec = b.Ext1(tV3, extGlsl, 69u, rawN);
         uint lVec = b.Ext1(tV3, extGlsl, 69u, b.SwizzleXyz(tV3, u2));
-        uint vVec = b.Ext1(tV3, extGlsl, 69u, b.BinOp(131, tV3, b.SwizzleXyz(tV3, u3), wPos));
+        uint camVec = b.BinOp(131, tV3, b.SwizzleXyz(tV3, u3), wPos);
+        uint camDist = b.Ext1(tF32, extGlsl, 66u, camVec);
+        uint safeCamDist = b.Ext2(tF32, extGlsl, 40u, camDist, cEps);
+        uint vVec = b.BinOp(142, tV3, camVec, b.BinOp(136, tF32, cOne, safeCamDist));
         uint hVec = b.Ext1(tV3, extGlsl, 69u, b.BinOp(129, tV3, lVec, vVec));
 
         uint ndl = b.Ext2(tF32, extGlsl, 40u, b.BinOp(148, tF32, nVec, lVec), cZero);
@@ -467,8 +632,8 @@ internal static class VulkanShadowPbrShaders3D {
         uint ndv = b.Ext2(tF32, extGlsl, 40u, b.BinOp(148, tF32, nVec, vVec), cEps);
         uint vdh = b.Ext2(tF32, extGlsl, 40u, b.BinOp(148, tF32, vVec, hVec), cZero);
 
-        uint rough = b.Ext3(tF32, extGlsl, 43u, b.Extract(tF32, u2, 3u), c004, cOne);
-        uint metal = b.Ext3(tF32, extGlsl, 43u, b.Extract(tF32, u3, 3u), cZero, cOne);
+        uint rough = b.Ext3(tF32, extGlsl, 43u, b.BinOp(133, tF32, b.Extract(tF32, u2, 3u), ormG), c004, cOne);
+        uint metal = b.Ext3(tF32, extGlsl, 43u, b.BinOp(133, tF32, b.Extract(tF32, u3, 3u), ormB), cZero, cOne);
         uint lightCol = b.SwizzleXyz(tV3, u4);
         uint ambient = b.Extract(tF32, u4, 3u);
 
@@ -500,14 +665,51 @@ internal static class VulkanShadowPbrShaders3D {
         uint specTerm = b.BinOp(142, tV3, fresnel, specScalar);
         uint ndlShadow = b.BinOp(133, tF32, ndl, shadowFactor);
         uint direct = b.BinOp(142, tV3, b.BinOp(133, tV3, b.BinOp(129, tV3, diffTerm, specTerm), lightCol), ndlShadow);
-        uint ambTerm = b.BinOp(142, tV3, baseRgb, ambient);
-        uint hdrInit = b.BinOp(129, tV3, direct, ambTerm);
+
+        // 基础环境光 + 可选半球天空/地面 IBL + 掠射菲涅尔环境反射
+        uint ambBase = b.BinOp(142, tV3, baseRgb, b.BinOp(133, tF32, ambient, ao));
+        b.Emit3(62, locAmb, ambBase);
+
+        uint hemiSky = b.SwizzleXyz(tV3, u7);
+        uint hemiGnd = b.SwizzleXyz(tV3, u8);
+        uint hemiSum = b.BinOp(129, tF32, b.BinOp(129, tF32, b.Extract(tF32, u7, 0u), b.Extract(tF32, u7, 1u)), b.Extract(tF32, u7, 2u));
+        uint hasHemi = b.BinOp(186, tBool, hemiSum, cTiny4);
+        uint lblHemi = b.NewId();
+        uint lblAfterHemi = b.NewId();
+        b.Emit3(247, lblAfterHemi, 0u);
+        b.Emit4(250, hasHemi, lblHemi, lblAfterHemi);
+        b.Emit2(248, lblHemi);
+        uint hemiT = b.Ext3(tF32, extGlsl, 43u, b.BinOp(129, tF32, b.BinOp(133, tF32, b.Extract(tF32, nVec, 1u), cHalf), cHalf), cZero, cOne);
+        uint hemiCol = b.BinOp(129, tV3,
+            b.BinOp(142, tV3, hemiGnd, b.BinOp(131, tF32, cOne, hemiT)),
+            b.BinOp(142, tV3, hemiSky, hemiT));
+        uint negV = b.NewId(); b.Emit4(127, tV3, negV, vVec); // OpFNegate
+        uint reflR = b.Ext2(tV3, extGlsl, 71u, negV, nVec);   // Reflect
+        uint envT = b.Ext3(tF32, extGlsl, 43u, b.BinOp(129, tF32, b.BinOp(133, tF32, b.Extract(tF32, reflR, 1u), cHalf), cHalf), cZero, cOne);
+        uint envCol = b.BinOp(129, tV3,
+            b.BinOp(142, tV3, b.BinOp(142, tV3, hemiGnd, c070), b.BinOp(131, tF32, cOne, envT)),
+            b.BinOp(142, tV3, b.BinOp(142, tV3, hemiSky, c145), envT));
+        uint omNdv = b.Ext3(tF32, extGlsl, 43u, b.BinOp(131, tF32, cOne, ndv), cZero, cOne);
+        uint omNdv2 = b.BinOp(133, tF32, omNdv, omNdv);
+        uint omNdv5 = b.BinOp(133, tF32, b.BinOp(133, tF32, omNdv2, omNdv2), omNdv);
+        uint omRough = b.BinOp(131, tF32, cOne, rough);
+        uint omRoughV3 = b.NewId(); b.Emit6(80, tV3, omRoughV3, omRough, omRough, omRough);
+        uint maxRf = b.Ext2(tV3, extGlsl, 40u, omRoughV3, f0);
+        uint envF = b.BinOp(129, tV3, f0, b.BinOp(142, tV3, b.BinOp(131, tV3, maxRf, f0), omNdv5));
+        uint smoothScale = b.BinOp(131, tF32, cOne, b.BinOp(133, tF32, rough, c065));
+        uint hemiDiff = b.BinOp(133, tV3, b.BinOp(142, tV3, baseRgb, oneMinusM), hemiCol);
+        uint hemiSpec = b.BinOp(142, tV3, b.BinOp(133, tV3, envF, envCol), smoothScale);
+        uint hemiAdd = b.BinOp(142, tV3, b.BinOp(129, tV3, hemiDiff, hemiSpec), ao);
+        b.Emit3(62, locAmb, b.BinOp(129, tV3, ambBase, hemiAdd));
+        b.Emit2(249, lblAfterHemi);
+        b.Emit2(248, lblAfterHemi);
+
+        uint ambFinal = b.NewId(); b.Emit4(61, tV3, ambFinal, locAmb);
+        uint hdrInit = b.BinOp(129, tV3, direct, ambFinal);
         b.Emit3(62, locHdr, hdrInit);
         b.Emit3(62, locIdx, cI0);
 
         // 动态多点光循环（0..128 盏 SSBO 点光源；数量为 0 时零迭代零开销）
-        uint pU6 = b.NewId(); b.Emit5(65, pUboV4, pU6, vUbo, cI6);
-        uint u6 = b.NewId(); b.Emit4(61, tV4, u6, pU6);
         uint ptCntF = b.Extract(tF32, u6, 0u);
         uint ptCnt = b.NewId(); b.Emit4(110, tI32, ptCnt, ptCntF); // OpConvertFToS
 
@@ -557,11 +759,24 @@ internal static class VulkanShadowPbrShaders3D {
         b.Emit2(249, lblHead);
 
         b.Emit2(248, lblEnd);
-        uint hdr = b.NewId(); b.Emit4(61, tV3, hdr, locHdr);
+        uint hdrRaw = b.NewId(); b.Emit4(61, tV3, hdrRaw, locHdr);
 
+        // 曝光 + ACES Filmic 色调映射
+        uint exposure = b.Ext2(tF32, extGlsl, 40u, b.Extract(tF32, u6, 1u), cEps);
+        uint hdr = b.BinOp(142, tV3, hdrRaw, exposure);
         uint num = b.BinOp(133, tV3, hdr, b.BinOp(129, tV3, b.BinOp(133, tV3, hdr, cV3AcesA), cV3AcesB));
         uint den = b.BinOp(129, tV3, b.BinOp(133, tV3, hdr, b.BinOp(129, tV3, b.BinOp(133, tV3, hdr, cV3AcesC), cV3AcesD)), cV3AcesE);
-        uint ldr = b.Ext3(tV3, extGlsl, 43u, b.BinOp(136, tV3, num, den), cV3Zero, cV3One);
+        uint ldrPreFog = b.Ext3(tV3, extGlsl, 43u, b.BinOp(136, tV3, num, den), cV3Zero, cV3One);
+
+        // 指数平方大气距离雾（fogDensity == 0 时 fogF == 0，零变化）
+        uint fogRgb = b.SwizzleXyz(tV3, u9);
+        uint fogDens = b.Extract(tF32, u9, 3u);
+        uint fd = b.BinOp(133, tF32, camDist, fogDens);
+        uint negFd2 = b.BinOp(133, tF32, b.BinOp(133, tF32, fd, fd), cNeg1);
+        uint fogF = b.Ext3(tF32, extGlsl, 43u, b.BinOp(131, tF32, cOne, b.Ext1(tF32, extGlsl, 27u, negFd2)), cZero, cOne);
+        uint ldr = b.BinOp(129, tV3,
+            b.BinOp(142, tV3, ldrPreFog, b.BinOp(131, tF32, cOne, fogF)),
+            b.BinOp(142, tV3, fogRgb, fogF));
 
         uint out4 = b.NewId(); b.Emit5(80, tV4, out4, ldr, finalA);
         b.Emit3(62, vOutFrag, out4);
