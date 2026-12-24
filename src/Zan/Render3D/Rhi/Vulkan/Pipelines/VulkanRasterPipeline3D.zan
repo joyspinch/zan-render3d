@@ -1,11 +1,11 @@
-// VulkanRasterPipeline3D.zan: 纯 Zan 原生 Vulkan 1.2/1.4 硬件 3D PBR + 纹理采样光栅渲染管线（零 C 胶水、零 OpenGL）。
+// VulkanRasterPipeline3D.zan: 纯 Zan 原生 Vulkan 1.2/1.4 双通道阴影 + TBN/ORM/IBL/风化 3D PBR 光栅渲染管线（零 C 胶水、零 OpenGL）。
 //
-// 完整端到端硬件 3D 渲染闭环：
-//   - DeviceLocal VRAM 离屏 RGBA8 颜色附件 + D32_SFLOAT 硬件深度缓冲；
-//   - 原生 VkRenderPass + VkFramebuffer + VkGraphicsPipeline（48B 顶点布局对齐 Mesh3D.VertexC）；
-//   - 128B Push Constants（MVP + 光源 + 视线 + PBR 材质参数）+ set=0,binding=0 2D 纹理采样器；
-//   - 内置纯 SPIR-V 1.0 Cook-Torrance GGX 微表面 PBR + Schlick Fresnel + ACES Filmic 着色器；
-//   - 支持主机可见 RGBA8 回读（ReadbackRgba8）或由 VulkanSwapchain3D 零拷贝 GPU Blit 直出窗口。
+// 完整端到端硬件 3D 渲染闭环（与 Metal/D3D12/OpenGL 100% 特性对齐）：
+//   - DeviceLocal VRAM 离屏 RGBA8 颜色附件 + D32_SFLOAT 硬件深度缓冲 + 1024² D32_SFLOAT 方向阴影贴图；
+//   - 原生双通道 VkRenderPass（Pass 1 纯深度方向阴影 + Pass 2 主 PBR + 3x3 PCF 软阴影）；
+//   - 224B FrameUbo + 128B Push Constants + 5 绑定材质描述符集缓存（UBO + Albedo + Normal + ORM + ShadowMap）；
+//   - 内置纯 SPIR-V 1.0 Cook-Torrance GGX PBR + Cotangent TBN + ORM + 程序风化 + 半球 IBL + 曝光/ACES；
+//   - 100% 向下兼容旧版仅传 MvpColMajor 的 VulkanDrawItem3D 调用方。
 
 using System;
 using System.Collections.Generic;
@@ -21,7 +21,6 @@ internal sealed class VkTextureEntry {
     public ulong Image;
     public ulong Memory;
     public ulong View;
-    public ulong DescriptorSet;
     public int Width;
     public int Height;
 }
@@ -31,23 +30,47 @@ public sealed class VulkanDrawItem3D {
     public long IndexBuffer;
     public int IndexCount;
     public float[] MvpColMajor;
+    public float[] ViewProjColMajor;
+    public float[] ModelColMajor;
     public float LightX;
     public float LightY;
     public float LightZ;
     public float ViewX;
     public float ViewY;
     public float ViewZ;
+    public float CamPosX;
+    public float CamPosY;
+    public float CamPosZ;
     public float Roughness;
     public float Metallic;
     public float AlbedoR;
     public float AlbedoG;
     public float AlbedoB;
     public float Ambient;
+    public float Exposure;
     public float LightR;
     public float LightG;
     public float LightB;
     public float SpecularStrength;
     public long TextureHandle;
+    public long NormalTextureHandle;
+    public long OrmTextureHandle;
+    public float NormalScale;
+    public float AoStrength;
+    public float HemiSkyR;
+    public float HemiSkyG;
+    public float HemiSkyB;
+    public float HemiGroundR;
+    public float HemiGroundG;
+    public float HemiGroundB;
+    public bool HemiEnabled;
+    public float WeatherStrength;
+    public bool ShadowsEnabled;
+    public float ShadowStrength;
+    public float ShadowHalfExtent;
+    public float ShadowCenterX;
+    public float ShadowCenterY;
+    public float ShadowCenterZ;
 
     public VulkanDrawItem3D() {
         this.LightX = 0.45f;
@@ -56,22 +79,46 @@ public sealed class VulkanDrawItem3D {
         this.ViewX = 0.0f;
         this.ViewY = 0.0f;
         this.ViewZ = 1.0f;
+        this.CamPosX = 0.0f;
+        this.CamPosY = 2.0f;
+        this.CamPosZ = 6.0f;
         this.Roughness = 0.55f;
         this.Metallic = 0.0f;
         this.AlbedoR = 1.0f;
         this.AlbedoG = 1.0f;
         this.AlbedoB = 1.0f;
         this.Ambient = 0.22f;
+        this.Exposure = 1.0f;
         this.LightR = 1.0f;
         this.LightG = 1.0f;
         this.LightB = 1.0f;
         this.SpecularStrength = 1.0f;
         this.TextureHandle = 0L;
+        this.NormalTextureHandle = 0L;
+        this.OrmTextureHandle = 0L;
+        this.NormalScale = 1.0f;
+        this.AoStrength = 1.0f;
+        this.HemiSkyR = 0.28f;
+        this.HemiSkyG = 0.34f;
+        this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f;
+        this.HemiGroundG = 0.14f;
+        this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.WeatherStrength = 0.0f;
+        this.ShadowsEnabled = false;
+        this.ShadowStrength = 0.72f;
+        this.ShadowHalfExtent = 28.0f;
+        this.ShadowCenterX = 0.0f;
+        this.ShadowCenterY = 0.0f;
+        this.ShadowCenterZ = 0.0f;
     }
 }
 
 public sealed class VulkanRasterPipeline3D {
     public const int VertexStrideBytes = 48;
+    private const int ShadowMapSize = 1024;
+    private const long FrameUboBytes = 224L;
     private const uint VkFormatR8G8B8A8Unorm = 37u;
     private const uint VkFormatD32Sfloat = 126u;
     private const int FastTexCap = 1024;
@@ -87,27 +134,43 @@ public sealed class VulkanRasterPipeline3D {
     private ulong depthImage;
     private ulong depthMem;
     private ulong depthView;
+    private ulong shadowImage;
+    private ulong shadowMem;
+    private ulong shadowView;
+    private ulong shadowSampler;
+    private ulong shadowRenderPass;
+    private ulong shadowFramebuffer;
+    private bool shadowClearedValid;
+
     private nint frameScratch;
+    private float[] lightVpScratch;
     private ulong renderPass;
     private ulong framebuffer;
     private ulong sampler;
     private ulong descSetLayout;
     private ulong descPool;
+    private ulong shadowVertShader;
     private ulong vertShader;
     private ulong fragShader;
     private ulong pipeLayout;
+    private ulong shadowPipeline;
     private ulong graphicsPipeline;
+    private long frameUboBuf;
     private long readbackBuf;
     private long whiteTexHandle;
-    private ulong whiteDescSet;
+    private long flatNormalTexHandle;
+    private ulong defaultDescSet;
     private Dictionary<long, VkTextureEntry> textures;
+    private Dictionary<long, ulong> materialDescSets;
     private VkTextureEntry[] fastTex;
     private long nextTexHandle = 1L;
 
     public VulkanRasterPipeline3D(VulkanDevice3D device) {
         this.vk = device;
         this.textures = new Dictionary<long, VkTextureEntry>();
+        this.materialDescSets = new Dictionary<long, ulong>();
         this.fastTex = new VkTextureEntry[FastTexCap];
+        this.lightVpScratch = new float[16];
     }
 
     public bool IsReady { get { return this.ready; } }
@@ -133,41 +196,69 @@ public sealed class VulkanRasterPipeline3D {
         if (!this.vk.CreateImage2D(this.width, this.height, VkFormatR8G8B8A8Unorm, 0x15u, 1u,
                                    out this.colorImage, out this.colorMem, out this.colorView)
             || !this.vk.CreateImage2D(this.width, this.height, VkFormatD32Sfloat, 0x24u, 2u,
-                                      out this.depthImage, out this.depthMem, out this.depthView)) {
+                                      out this.depthImage, out this.depthMem, out this.depthView)
+            || !this.vk.CreateImage2D(ShadowMapSize, ShadowMapSize, VkFormatD32Sfloat, 0x24u, 2u,
+                                      out this.shadowImage, out this.shadowMem, out this.shadowView)) {
             this.Dispose();
             return false;
         }
 
+        this.shadowSampler = this.vk.CreateSampler(0u, 0u, 3u, 1.0f, false, 1.0f, 2u);
+        this.shadowRenderPass = this.vk.CreateShadowDepthRenderPass();
+        this.shadowFramebuffer = this.vk.CreateFramebuffer(this.shadowRenderPass, new ulong[] { this.shadowView }, ShadowMapSize, ShadowMapSize);
         this.renderPass = this.vk.CreateColorDepthRenderPass();
         this.framebuffer = this.vk.CreateFramebuffer(this.renderPass, new ulong[] { this.colorView, this.depthView }, this.width, this.height);
         this.sampler = this.vk.CreateSampler(1u, 1u, 0u, 1.0f, false, 1.0f, 0u);
-        this.descSetLayout = this.vk.CreateSequentialDescSetLayout(new uint[] { 1u }, 0x10u);
-        this.descPool = this.vk.CreateDescPool(256u, 1u, new uint[] { 1u }, new uint[] { 256u });
-        if (this.renderPass == 0UL || this.framebuffer == 0UL || this.sampler == 0UL
-            || this.descSetLayout == 0UL || this.descPool == 0UL) {
+        this.frameUboBuf = this.vk.CreateBuffer(FrameUboBytes, GpuBufferUsage3D.Uniform | GpuBufferUsage3D.Upload);
+
+        // set=0: binding 0=FrameUbo(UBO), 1=Albedo, 2=Normal, 3=ORM, 4=ShadowMap
+        this.descSetLayout = this.vk.CreateDescSetLayout(
+            new uint[] { 6u, 1u, 1u, 1u, 1u },
+            new uint[] { 0x11u, 0x10u, 0x10u, 0x10u, 0x10u });
+        this.descPool = this.vk.CreateDescPool(
+            512u, 0u,
+            new uint[] { 6u, 1u },
+            new uint[] { 512u, 2048u });
+        if (this.shadowSampler == 0UL || this.shadowRenderPass == 0UL || this.shadowFramebuffer == 0UL
+            || this.renderPass == 0UL || this.framebuffer == 0UL || this.sampler == 0UL
+            || this.frameUboBuf == 0L || this.descSetLayout == 0UL || this.descPool == 0UL) {
             this.Dispose();
             return false;
         }
 
+        this.shadowVertShader = this.vk.CreateShaderModule(VulkanPbrShaders3D.BuildShadowVertexSpirv());
         this.vertShader = this.vk.CreateShaderModule(VulkanPbrShaders3D.BuildPbrVertexSpirv());
         this.fragShader = this.vk.CreateShaderModule(VulkanPbrShaders3D.BuildPbrFragmentSpirv());
         this.pipeLayout = this.vk.CreatePipelineLayout(this.descSetLayout, 0x11u, 128u);
+        this.shadowPipeline = this.vk.CreateStandardGraphicsPipeline(
+            this.shadowVertShader, 0UL, this.pipeLayout, this.shadowRenderPass, 1, 0, true);
         this.graphicsPipeline = this.vk.CreateStandardGraphicsPipeline(
             this.vertShader, this.fragShader, this.pipeLayout, this.renderPass, 4, 1, false);
-        if (this.graphicsPipeline == 0UL) {
+        if (this.shadowPipeline == 0UL || this.graphicsPipeline == 0UL) {
             this.Dispose();
             return false;
         }
 
-        nint whitePx = NativeMemory.Alloc(4);
-        NativeMemory.Write<uint>(whitePx, 0xFFFFFFFFu);
-        this.whiteTexHandle = this.CreateTexture2DInternal(1, 1, whitePx);
-        NativeMemory.Free(whitePx);
-        if (this.whiteTexHandle == 0L) {
+        nint px = NativeMemory.Alloc(4);
+        if (px == (nint)0) { this.Dispose(); return false; }
+        try {
+            NativeMemory.Write<uint>(px, 0xFFFFFFFFu);
+            this.whiteTexHandle = this.CreateTexture2DInternal(1, 1, px);
+            NativeMemory.Write<uint>(px, 0xFFFF8080u);
+            this.flatNormalTexHandle = this.CreateTexture2DInternal(1, 1, px);
+        } finally {
+            NativeMemory.Free(px);
+        }
+        if (this.whiteTexHandle == 0L || this.flatNormalTexHandle == 0L) {
             this.Dispose();
             return false;
         }
-        this.whiteDescSet = this.ResolveDescriptorSet(this.whiteTexHandle);
+        this.defaultDescSet = this.ResolveMaterialDescSet(0L, 0L, 0L);
+        if (this.defaultDescSet == 0UL) {
+            this.Dispose();
+            return false;
+        }
+        this.shadowClearedValid = false;
         this.ready = true;
         return true;
     }
@@ -181,20 +272,12 @@ public sealed class VulkanRasterPipeline3D {
         if (!this.vk.UploadRgba8ToNewImage2D(texWidth, texHeight, rgbaPixels, out img, out mem, out view)) {
             return 0L;
         }
-        ulong dset = this.vk.AllocDescSet(this.descPool, this.descSetLayout);
-        if (dset == 0UL) {
-            this.vk.DestroyImageTriple(ref img, ref mem, ref view);
-            return 0L;
-        }
-        this.vk.UpdateSingleImageDesc(dset, 0u, 1u, this.sampler, view, 5u);
-
         VkTextureEntry te = new VkTextureEntry();
         te.Handle = this.nextTexHandle;
         this.nextTexHandle += 1L;
         te.Image = img;
         te.Memory = mem;
         te.View = view;
-        te.DescriptorSet = dset;
         te.Width = texWidth;
         te.Height = texHeight;
         this.textures[te.Handle] = te;
@@ -205,12 +288,23 @@ public sealed class VulkanRasterPipeline3D {
     }
 
     public void DestroyTexture2D(long texHandle) {
-        if (texHandle == 0L || texHandle == this.whiteTexHandle || this.textures == null) { return; }
+        if (texHandle == 0L || texHandle == this.whiteTexHandle || texHandle == this.flatNormalTexHandle || this.textures == null) { return; }
         VkTextureEntry te = null;
         if (!this.textures.TryGetValue(texHandle, out te) || te == null) { return; }
         this.textures.Remove(texHandle);
         if (texHandle > 0L && texHandle < (long)FastTexCap && this.fastTex != null) {
             this.fastTex[(int)texHandle] = null;
+        }
+        if (this.materialDescSets != null && this.materialDescSets.Count > 0) {
+            long mask = texHandle & 0xFFFFFL;
+            List<long> stale = new List<long>();
+            foreach (long k in this.materialDescSets) {
+                long a = (k >> 40) & 0xFFFFFL;
+                long n = (k >> 20) & 0xFFFFFL;
+                long o = k & 0xFFFFFL;
+                if (a == mask || n == mask || o == mask) { stale.Add(k); }
+            }
+            for (int i = 0; i < stale.Count; i++) { this.materialDescSets.Remove(stale[i]); }
         }
         if (this.vk != null && this.vk.IsReady) {
             this.vk.WaitIdle();
@@ -218,25 +312,103 @@ public sealed class VulkanRasterPipeline3D {
         }
     }
 
-    private ulong ResolveDescriptorSet(long texHandle) {
-        if ((texHandle == 0L || texHandle == this.whiteTexHandle) && this.whiteDescSet != 0UL) {
-            return this.whiteDescSet;
-        }
-        long h = texHandle != 0L ? texHandle : this.whiteTexHandle;
+    [AlwaysInline]
+    private ulong ResolveTexView(long texHandle, long fallbackHandle) {
+        long h = texHandle != 0L ? texHandle : fallbackHandle;
         if (h > 0L && h < (long)FastTexCap && this.fastTex != null) {
             VkTextureEntry fast = this.fastTex[(int)h];
-            if (fast != null) { return fast.DescriptorSet; }
+            if (fast != null && fast.View != 0UL) { return fast.View; }
         }
         VkTextureEntry te = null;
-        return (this.textures != null && this.textures.TryGetValue(h, out te) && te != null) ? te.DescriptorSet : this.whiteDescSet;
+        if (this.textures != null && this.textures.TryGetValue(h, out te) && te != null && te.View != 0UL) { return te.View; }
+        if (fallbackHandle > 0L && fallbackHandle < (long)FastTexCap && this.fastTex != null) {
+            VkTextureEntry fb = this.fastTex[(int)fallbackHandle];
+            if (fb != null) { return fb.View; }
+        }
+        return (this.textures != null && this.textures.TryGetValue(fallbackHandle, out te) && te != null) ? te.View : 0UL;
     }
 
-    public bool RenderFrame(List<VulkanDrawItem3D> items, float clearR, float clearG, float clearB, bool copyToReadback) {
-        if (!this.ready || items == null) { return false; }
+    private ulong ResolveMaterialDescSet(long albedoH, long normalH, long ormH) {
+        long aH = albedoH != 0L ? albedoH : this.whiteTexHandle;
+        long nH = normalH != 0L ? normalH : this.flatNormalTexHandle;
+        long oH = ormH != 0L ? ormH : this.whiteTexHandle;
+        long key = ((aH & 0xFFFFFL) << 40) | ((nH & 0xFFFFFL) << 20) | (oH & 0xFFFFFL);
+        ulong dset = 0UL;
+        if (this.materialDescSets != null && this.materialDescSets.TryGetValue(key, out dset) && dset != 0UL) {
+            return dset;
+        }
+        ulong aView = this.ResolveTexView(aH, this.whiteTexHandle);
+        ulong nView = this.ResolveTexView(nH, this.flatNormalTexHandle);
+        ulong oView = this.ResolveTexView(oH, this.whiteTexHandle);
+        if (aView == 0UL || nView == 0UL || oView == 0UL) { return this.defaultDescSet; }
+        dset = this.vk.AllocDescSet(this.descPool, this.descSetLayout);
+        if (dset == 0UL) { return this.defaultDescSet; }
+        ulong uboVk = this.vk.GetVkBufferHandle(this.frameUboBuf);
+        this.vk.UpdateSingleBufferDesc(dset, 0u, 6u, uboVk, (ulong)FrameUboBytes);
+        this.vk.UpdateSingleImageDesc(dset, 1u, 1u, this.sampler, aView, 5u);
+        this.vk.UpdateSingleImageDesc(dset, 2u, 1u, this.sampler, nView, 5u);
+        this.vk.UpdateSingleImageDesc(dset, 3u, 1u, this.sampler, oView, 5u);
+        this.vk.UpdateSingleImageDesc(dset, 4u, 1u, this.shadowSampler, this.shadowView, 4u);
+        if (this.materialDescSets != null) { this.materialDescSets[key] = dset; }
+        return dset;
+    }
+
+    // 构造带纹素对齐防抖的右手正交方向光视图投影矩阵（列主序，Vulkan [0,1] 深度）。
+    public static void BuildDirectionalShadowViewProjColMajor(VulkanDrawItem3D l, float[] outMat16) {
+        if (outMat16 == null || outMat16.Length < 16) { return; }
+        float lx = l.LightX; float ly = l.LightY; float lz = l.LightZ;
+        float ll = (float)Math.Sqrt((double)(lx * lx + ly * ly + lz * lz));
+        if (ll < 1e-5f) { lx = 0.35f; ly = 0.80f; lz = 0.48f; ll = (float)Math.Sqrt((double)(lx * lx + ly * ly + lz * lz)); }
+        lx = lx / ll; ly = ly / ll; lz = lz / ll;
+
+        float fx = -lx; float fy = -ly; float fz = -lz;
+        float upX = 0.0f; float upY = 1.0f; float upZ = 0.0f;
+        if (fy > 0.96f || fy < -0.96f) { upY = 0.0f; upZ = 1.0f; }
+        float rx = fy * upZ - fz * upY;
+        float ry = fz * upX - fx * upZ;
+        float rz = fx * upY - fy * upX;
+        float rl = (float)Math.Sqrt((double)(rx * rx + ry * ry + rz * rz));
+        if (rl < 1e-5f) { rx = 1.0f; ry = 0.0f; rz = 0.0f; rl = 1.0f; }
+        rx = rx / rl; ry = ry / rl; rz = rz / rl;
+        float ux = ry * fz - rz * fy;
+        float uy = rz * fx - rx * fz;
+        float uz = rx * fy - ry * fx;
+
+        float halfExt = l.ShadowHalfExtent > 1.0f ? l.ShadowHalfExtent : 28.0f;
+        float texelWorld = (halfExt * 2.0f) / (float)ShadowMapSize;
+        float cx = l.ShadowCenterX; float cy = l.ShadowCenterY; float cz = l.ShadowCenterZ;
+        float pr = rx * cx + ry * cy + rz * cz;
+        float pu = ux * cx + uy * cy + uz * cz;
+        float pf = fx * cx + fy * cy + fz * cz;
+        pr = (float)Math.Floor((double)(pr / texelWorld)) * texelWorld;
+        pu = (float)Math.Floor((double)(pu / texelWorld)) * texelWorld;
+        cx = rx * pr + ux * pu + fx * pf;
+        cy = ry * pr + uy * pu + fy * pf;
+        cz = rz * pr + uz * pu + fz * pf;
+
+        float dist = halfExt * 2.5f;
+        float ex = cx + lx * dist; float ey = cy + ly * dist; float ez = cz + lz * dist;
+        float zNear = 0.1f;
+        float zFar = halfExt * 5.2f;
+        float invExt = 1.0f / halfExt;
+        float invDepth = 1.0f / (zFar - zNear);
+
+        float tx = -(rx * ex + ry * ey + rz * ez);
+        float ty = -(ux * ex + uy * ey + uz * ez);
+        float tz = (fx * ex + fy * ey + fz * ez);
+
+        outMat16[0]  = rx * invExt;  outMat16[4]  = ry * invExt;  outMat16[8]  = rz * invExt;  outMat16[12] = tx * invExt;
+        outMat16[1]  = ux * invExt;  outMat16[5]  = uy * invExt;  outMat16[9]  = uz * invExt;  outMat16[13] = ty * invExt;
+        outMat16[2]  = fx * invDepth; outMat16[6] = fy * invDepth; outMat16[10] = fz * invDepth; outMat16[14] = (-tz - zNear) * invDepth;
+        outMat16[3]  = 0.0f;         outMat16[7]  = 0.0f;         outMat16[11] = 0.0f;         outMat16[15] = 1.0f;
+    }
+
+    private nint EnsureFrameScratch() {
         if (this.frameScratch == (nint)0) {
-            this.frameScratch = NativeMemory.Alloc(352);
-            if (this.frameScratch == (nint)0) { return false; }
-            NativeMemory.Fill(this.frameScratch, 0, 352);
+            this.frameScratch = NativeMemory.Alloc(768);
+            if (this.frameScratch == (nint)0) { return (nint)0; }
+            NativeMemory.Fill(this.frameScratch, 0, 768);
+
             nint initClear = this.frameScratch;
             NativeMemory.Write<float>(initClear + (nint)12, 1.0f);
             NativeMemory.Write<float>(initClear + (nint)16, 1.0f);
@@ -261,11 +433,94 @@ public sealed class VulkanRasterPipeline3D {
             NativeMemory.Write<uint>(initCopy + (nint)44, (uint)this.width);
             NativeMemory.Write<uint>(initCopy + (nint)48, (uint)this.height);
             NativeMemory.Write<uint>(initCopy + (nint)52, 1u);
+
+            nint shClear = this.frameScratch + (nint)352;
+            NativeMemory.Write<float>(shClear + (nint)0, 1.0f);
+            nint shRpbi = this.frameScratch + (nint)360;
+            NativeMemory.Write<uint>(shRpbi + (nint)0, 43u);
+            NativeMemory.Write<ulong>(shRpbi + (nint)16, this.shadowRenderPass);
+            NativeMemory.Write<ulong>(shRpbi + (nint)24, this.shadowFramebuffer);
+            NativeMemory.Write<uint>(shRpbi + (nint)40, (uint)ShadowMapSize);
+            NativeMemory.Write<uint>(shRpbi + (nint)44, (uint)ShadowMapSize);
+            NativeMemory.Write<uint>(shRpbi + (nint)48, 1u);
+            NativeMemory.Write<nint>(shRpbi + (nint)56, shClear);
+            nint shVp = this.frameScratch + (nint)424;
+            NativeMemory.Write<float>(shVp + (nint)8, (float)ShadowMapSize);
+            NativeMemory.Write<float>(shVp + (nint)12, (float)ShadowMapSize);
+            NativeMemory.Write<float>(shVp + (nint)20, 1.0f);
+            nint shSc = this.frameScratch + (nint)448;
+            NativeMemory.Write<uint>(shSc + (nint)8, (uint)ShadowMapSize);
+            NativeMemory.Write<uint>(shSc + (nint)12, (uint)ShadowMapSize);
         }
-        nint scratch = this.frameScratch;
+        return this.frameScratch;
+    }
+
+    public bool RenderFrame(List<VulkanDrawItem3D> items, float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
+        if (!this.ready || items == null) { return false; }
+        nint scratch = this.EnsureFrameScratch();
+        if (scratch == (nint)0) { return false; }
+
+        VulkanDrawItem3D firstItem = null;
+        VulkanDrawItem3D shadowItem = null;
+        for (int i = 0; i < items.Count; i++) {
+            VulkanDrawItem3D it = items[i];
+            if (it == null || it.IndexCount <= 0) { continue; }
+            if (firstItem == null) { firstItem = it; }
+            if (shadowItem == null && it.ShadowsEnabled && it.ModelColMajor != null && it.ModelColMajor.Length >= 16) {
+                shadowItem = it;
+            }
+        }
+
+        // 填充并上传 224B FrameUbo
+        nint uboPtr = scratch + (nint)464;
+        NativeMemory.Fill(uboPtr, 0, 224);
+        if (firstItem != null && firstItem.ViewProjColMajor != null && firstItem.ViewProjColMajor.Length >= 16) {
+            NativeMemory.Copy(uboPtr, (nint)firstItem.ViewProjColMajor, 64);
+        } else {
+            // 兼容旧版仅传 MvpColMajor 的调用方：uViewProj 置为单位矩阵
+            NativeMemory.At<float>(uboPtr, 0L) = 1.0f;
+            NativeMemory.At<float>(uboPtr, 5L) = 1.0f;
+            NativeMemory.At<float>(uboPtr, 10L) = 1.0f;
+            NativeMemory.At<float>(uboPtr, 15L) = 1.0f;
+        }
+        bool doShadow = shadowItem != null;
+        if (doShadow) {
+            if (this.lightVpScratch == null) { this.lightVpScratch = new float[16]; }
+            BuildDirectionalShadowViewProjColMajor(shadowItem, this.lightVpScratch);
+            NativeMemory.Copy(uboPtr + (nint)64, (nint)this.lightVpScratch, 64);
+        }
+        if (firstItem != null) {
+            NativeMemory.At<float>(uboPtr, 32L) = firstItem.LightX;
+            NativeMemory.At<float>(uboPtr, 33L) = firstItem.LightY;
+            NativeMemory.At<float>(uboPtr, 34L) = firstItem.LightZ;
+            NativeMemory.At<float>(uboPtr, 35L) = firstItem.WeatherStrength;
+            NativeMemory.At<float>(uboPtr, 36L) = firstItem.CamPosX;
+            NativeMemory.At<float>(uboPtr, 37L) = firstItem.CamPosY;
+            NativeMemory.At<float>(uboPtr, 38L) = firstItem.CamPosZ;
+            NativeMemory.At<float>(uboPtr, 39L) = firstItem.Exposure > 0.0f ? firstItem.Exposure : 1.0f;
+            NativeMemory.At<float>(uboPtr, 40L) = firstItem.LightR;
+            NativeMemory.At<float>(uboPtr, 41L) = firstItem.LightG;
+            NativeMemory.At<float>(uboPtr, 42L) = firstItem.LightB;
+            NativeMemory.At<float>(uboPtr, 43L) = firstItem.Ambient;
+            NativeMemory.At<float>(uboPtr, 44L) = firstItem.HemiSkyR;
+            NativeMemory.At<float>(uboPtr, 45L) = firstItem.HemiSkyG;
+            NativeMemory.At<float>(uboPtr, 46L) = firstItem.HemiSkyB;
+            NativeMemory.At<float>(uboPtr, 47L) = firstItem.HemiEnabled ? 1.0f : 0.0f;
+            NativeMemory.At<float>(uboPtr, 48L) = firstItem.HemiGroundR;
+            NativeMemory.At<float>(uboPtr, 49L) = firstItem.HemiGroundG;
+            NativeMemory.At<float>(uboPtr, 50L) = firstItem.HemiGroundB;
+            NativeMemory.At<float>(uboPtr, 51L) = 0.0f;
+            NativeMemory.At<float>(uboPtr, 52L) = doShadow ? 1.0f : 0.0f;
+            NativeMemory.At<float>(uboPtr, 53L) = doShadow ? shadowItem.ShadowStrength : 0.0f;
+            NativeMemory.At<float>(uboPtr, 54L) = 1.0f / (float)ShadowMapSize;
+            NativeMemory.At<float>(uboPtr, 55L) = 0.0014f;
+        }
+        if (!this.vk.UploadBuffer(this.frameUboBuf, uboPtr, FrameUboBytes, 0L)) { return false; }
+
         NativeMemory.Write<float>(scratch + (nint)0, clearR);
         NativeMemory.Write<float>(scratch + (nint)4, clearG);
         NativeMemory.Write<float>(scratch + (nint)8, clearB);
+        NativeMemory.Write<float>(scratch + (nint)12, clearA);
         nint rpbi = scratch + (nint)32;
         nint vpStruct = scratch + (nint)96;
         nint scStruct = scratch + (nint)120;
@@ -274,12 +529,53 @@ public sealed class VulkanRasterPipeline3D {
         nint vbOff = scratch + (nint)272;
         nint dsArr = scratch + (nint)280;
         nint copyRegion = scratch + (nint)288;
+        nint shRpbi = scratch + (nint)360;
+        nint shVp = scratch + (nint)424;
+        nint shSc = scratch + (nint)448;
 
         ulong rbVkBuf = copyToReadback ? this.vk.EnsureReadbackVkBuffer(ref this.readbackBuf, this.width, this.height) : 0UL;
         if (copyToReadback && rbVkBuf == 0UL) { return false; }
 
+        bool needClearShadowLayout = !doShadow && !this.shadowClearedValid;
         nint cmd = this.vk.RawCommandBuffer;
-        return this.vk.SubmitCommandInternal(() => {
+        bool ok = this.vk.SubmitCommandInternal(() => {
+            // Pass 1：方向光硬件深度阴影通道（或首次安全迁移阴影图像布局）
+            if (doShadow) {
+                NativeMemory.InvokeVoid(this.vk.FnCmdBeginRenderPass, cmd, shRpbi, 0u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 0u, this.shadowPipeline);
+                NativeMemory.InvokeVoid(this.vk.FnCmdSetViewport, cmd, 0u, 1u, shVp);
+                NativeMemory.InvokeVoid(this.vk.FnCmdSetScissor, cmd, 0u, 1u, shSc);
+                NativeMemory.Write<ulong>(dsArr, this.defaultDescSet);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 0u, this.pipeLayout, 0u, 1u, dsArr, 0u, (nint)0);
+                ulong sLastVb = 0UL; ulong sLastIb = 0UL;
+                long sLastV = 0L; long sLastI = 0L;
+                for (int i = 0; i < items.Count; i++) {
+                    VulkanDrawItem3D it = items[i];
+                    if (it == null || it.IndexCount <= 0 || it.ModelColMajor == null || it.ModelColMajor.Length < 16) { continue; }
+                    ulong vbuf = sLastVb != 0UL && it.VertexBuffer == sLastV ? sLastVb : this.vk.GetVkBufferHandle(it.VertexBuffer);
+                    ulong ibuf = sLastIb != 0UL && it.IndexBuffer == sLastI ? sLastIb : this.vk.GetVkBufferHandle(it.IndexBuffer);
+                    if (vbuf == 0UL || ibuf == 0UL) { continue; }
+                    sLastV = it.VertexBuffer; sLastI = it.IndexBuffer;
+                    NativeMemory.Copy(pcBuf, (nint)it.ModelColMajor, 64);
+                    NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.pipeLayout, 0x11u, 0u, 64u, pcBuf);
+                    if (vbuf != sLastVb) {
+                        NativeMemory.Write<ulong>(vbArr, vbuf);
+                        NativeMemory.InvokeVoid(this.vk.FnCmdBindVertexBuffers, cmd, 0u, 1u, vbArr, vbOff);
+                        sLastVb = vbuf;
+                    }
+                    if (ibuf != sLastIb) {
+                        NativeMemory.InvokeVoid(this.vk.FnCmdBindIndexBuffer, cmd, ibuf, 0UL, 1u);
+                        sLastIb = ibuf;
+                    }
+                    NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexed, cmd, (uint)it.IndexCount, 1u, 0u, 0, 0u);
+                }
+                NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
+            } else if (needClearShadowLayout) {
+                NativeMemory.InvokeVoid(this.vk.FnCmdBeginRenderPass, cmd, shRpbi, 0u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
+            }
+
+            // Pass 2：主 PBR + 3x3 PCF 软阴影通道
             NativeMemory.InvokeVoid(this.vk.FnCmdBeginRenderPass, cmd, rpbi, 0u);
             NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 0u, this.graphicsPipeline);
             NativeMemory.InvokeVoid(this.vk.FnCmdSetViewport, cmd, 0u, 1u, vpStruct);
@@ -287,51 +583,60 @@ public sealed class VulkanRasterPipeline3D {
             ulong lastBoundSet = 0UL;
             ulong lastVbuf = 0UL;
             ulong lastIbuf = 0UL;
-            long lastVertex = 0L; long lastIndex = 0L; long lastTexture = 0L;
+            long lastVertex = 0L; long lastIndex = 0L;
+            long lastAlb = -1L; long lastNrm = -1L; long lastOrm = -1L;
             bool tailValid = false;
-            float pLx = 0.0f; float pLy = 0.0f; float pLz = 0.0f; float pRough = 0.0f;
-            float pVx = 0.0f; float pVy = 0.0f; float pVz = 0.0f; float pMetal = 0.0f;
-            float pAr = 0.0f; float pAg = 0.0f; float pAb = 0.0f; float pAmb = 0.0f;
-            float pLr = 0.0f; float pLg = 0.0f; float pLb = 0.0f; float pSpec = 0.0f;
+            float pAr = 0.0f; float pAg = 0.0f; float pAb = 0.0f; float pRough = 0.0f;
+            float pMetal = 0.0f; float pNorm = 0.0f; float pAo = 0.0f; float pSpec = 0.0f;
+            float pVx = 0.0f; float pVy = 0.0f; float pVz = 0.0f; float pLeg = -1.0f;
             for (int i = 0; i < items.Count; i++) {
                 VulkanDrawItem3D it = items[i];
-                if (it == null || it.IndexCount <= 0 || it.MvpColMajor == null || it.MvpColMajor.Length < 16) { continue; }
+                if (it == null || it.IndexCount <= 0) { continue; }
+                bool hasModel = it.ModelColMajor != null && it.ModelColMajor.Length >= 16
+                             && it.ViewProjColMajor != null && it.ViewProjColMajor.Length >= 16;
+                float[] mat = hasModel ? it.ModelColMajor : it.MvpColMajor;
+                if (mat == null || mat.Length < 16) { continue; }
+
                 ulong vbuf = lastVbuf != 0UL && it.VertexBuffer == lastVertex ? lastVbuf : this.vk.GetVkBufferHandle(it.VertexBuffer);
                 ulong ibuf = lastIbuf != 0UL && it.IndexBuffer == lastIndex ? lastIbuf : this.vk.GetVkBufferHandle(it.IndexBuffer);
                 if (vbuf == 0UL || ibuf == 0UL) { continue; }
 
                 lastVertex = it.VertexBuffer;
                 lastIndex = it.IndexBuffer;
-                ulong dset = lastBoundSet != 0UL && it.TextureHandle == lastTexture ? lastBoundSet : this.ResolveDescriptorSet(it.TextureHandle);
-                if (dset != 0UL) { lastTexture = it.TextureHandle; }
+                ulong dset = (lastBoundSet != 0UL && it.TextureHandle == lastAlb
+                              && it.NormalTextureHandle == lastNrm && it.OrmTextureHandle == lastOrm)
+                    ? lastBoundSet
+                    : this.ResolveMaterialDescSet(it.TextureHandle, it.NormalTextureHandle, it.OrmTextureHandle);
+                if (dset != 0UL) {
+                    lastAlb = it.TextureHandle; lastNrm = it.NormalTextureHandle; lastOrm = it.OrmTextureHandle;
+                }
                 if (dset != 0UL && dset != lastBoundSet) {
                     NativeMemory.Write<ulong>(dsArr, dset);
                     NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 0u, this.pipeLayout, 0u, 1u, dsArr, 0u, (nint)0);
                     lastBoundSet = dset;
                 }
 
-                NativeMemory.Copy(pcBuf, (nint)it.MvpColMajor, 64);
+                float legF = hasModel ? 0.0f : 1.0f;
+                NativeMemory.Copy(pcBuf, (nint)mat, 64);
                 bool sameTail = tailValid
-                    && it.LightX == pLx && it.LightY == pLy && it.LightZ == pLz && it.Roughness == pRough
-                    && it.ViewX == pVx && it.ViewY == pVy && it.ViewZ == pVz && it.Metallic == pMetal
-                    && it.AlbedoR == pAr && it.AlbedoG == pAg && it.AlbedoB == pAb && it.Ambient == pAmb
-                    && it.LightR == pLr && it.LightG == pLg && it.LightB == pLb && it.SpecularStrength == pSpec;
+                    && it.AlbedoR == pAr && it.AlbedoG == pAg && it.AlbedoB == pAb && it.Roughness == pRough
+                    && it.Metallic == pMetal && it.NormalScale == pNorm && it.AoStrength == pAo && it.SpecularStrength == pSpec
+                    && it.ViewX == pVx && it.ViewY == pVy && it.ViewZ == pVz && legF == pLeg;
                 if (sameTail) {
                     NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.pipeLayout, 0x11u, 0u, 64u, pcBuf);
                 } else {
-                    pLx = it.LightX; pLy = it.LightY; pLz = it.LightZ; pRough = it.Roughness;
-                    pVx = it.ViewX; pVy = it.ViewY; pVz = it.ViewZ; pMetal = it.Metallic;
-                    pAr = it.AlbedoR; pAg = it.AlbedoG; pAb = it.AlbedoB; pAmb = it.Ambient;
-                    pLr = it.LightR; pLg = it.LightG; pLb = it.LightB; pSpec = it.SpecularStrength;
+                    pAr = it.AlbedoR; pAg = it.AlbedoG; pAb = it.AlbedoB; pRough = it.Roughness;
+                    pMetal = it.Metallic; pNorm = it.NormalScale; pAo = it.AoStrength; pSpec = it.SpecularStrength;
+                    pVx = it.ViewX; pVy = it.ViewY; pVz = it.ViewZ; pLeg = legF;
                     tailValid = true;
-                    NativeMemory.At<float>(pcBuf, 16L) = pLx;   NativeMemory.At<float>(pcBuf, 17L) = pLy;
-                    NativeMemory.At<float>(pcBuf, 18L) = pLz;   NativeMemory.At<float>(pcBuf, 19L) = pRough;
-                    NativeMemory.At<float>(pcBuf, 20L) = pVx;   NativeMemory.At<float>(pcBuf, 21L) = pVy;
-                    NativeMemory.At<float>(pcBuf, 22L) = pVz;   NativeMemory.At<float>(pcBuf, 23L) = pMetal;
-                    NativeMemory.At<float>(pcBuf, 24L) = pAr;   NativeMemory.At<float>(pcBuf, 25L) = pAg;
-                    NativeMemory.At<float>(pcBuf, 26L) = pAb;   NativeMemory.At<float>(pcBuf, 27L) = pAmb;
-                    NativeMemory.At<float>(pcBuf, 28L) = pLr;   NativeMemory.At<float>(pcBuf, 29L) = pLg;
-                    NativeMemory.At<float>(pcBuf, 30L) = pLb;   NativeMemory.At<float>(pcBuf, 31L) = pSpec;
+                    NativeMemory.At<float>(pcBuf, 16L) = pAr;    NativeMemory.At<float>(pcBuf, 17L) = pAg;
+                    NativeMemory.At<float>(pcBuf, 18L) = pAb;    NativeMemory.At<float>(pcBuf, 19L) = pRough;
+                    NativeMemory.At<float>(pcBuf, 20L) = pMetal; NativeMemory.At<float>(pcBuf, 21L) = pNorm;
+                    NativeMemory.At<float>(pcBuf, 22L) = pAo;    NativeMemory.At<float>(pcBuf, 23L) = pSpec;
+                    NativeMemory.At<float>(pcBuf, 24L) = pVx;    NativeMemory.At<float>(pcBuf, 25L) = pVy;
+                    NativeMemory.At<float>(pcBuf, 26L) = pVz;    NativeMemory.At<float>(pcBuf, 27L) = pLeg;
+                    NativeMemory.At<float>(pcBuf, 28L) = 0.0f;   NativeMemory.At<float>(pcBuf, 29L) = 0.0f;
+                    NativeMemory.At<float>(pcBuf, 30L) = 0.0f;   NativeMemory.At<float>(pcBuf, 31L) = 0.0f;
                     NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.pipeLayout, 0x11u, 0u, 128u, pcBuf);
                 }
                 if (vbuf != lastVbuf) {
@@ -352,6 +657,8 @@ public sealed class VulkanRasterPipeline3D {
                 this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x1000u, 0x2000u, 0x1000u, 0x4000u);
             }
         });
+        if (ok) { this.shadowClearedValid = true; }
+        return ok;
     }
 
     internal bool ReadbackBgra8(nint dst) {
@@ -374,21 +681,30 @@ public sealed class VulkanRasterPipeline3D {
                 }
                 this.textures.Clear();
             }
+            if (this.materialDescSets != null) { this.materialDescSets.Clear(); }
             if (this.fastTex != null) {
                 for (int i = 0; i < this.fastTex.Length; i++) { this.fastTex[i] = null; }
             }
             this.whiteTexHandle = 0L;
-            this.whiteDescSet = 0UL;
+            this.flatNormalTexHandle = 0L;
+            this.defaultDescSet = 0UL;
             if (this.readbackBuf != 0L) { this.vk.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
+            if (this.frameUboBuf != 0L) { this.vk.DestroyBuffer(this.frameUboBuf); this.frameUboBuf = 0L; }
             this.vk.DestroyPipeline(ref this.graphicsPipeline);
+            this.vk.DestroyPipeline(ref this.shadowPipeline);
             this.vk.DestroyPipelineLayout(ref this.pipeLayout);
-            this.vk.DestroyShaderModule(ref this.vertShader);
             this.vk.DestroyShaderModule(ref this.fragShader);
+            this.vk.DestroyShaderModule(ref this.vertShader);
+            this.vk.DestroyShaderModule(ref this.shadowVertShader);
             this.vk.DestroyDescPool(ref this.descPool);
             this.vk.DestroyDescSetLayout(ref this.descSetLayout);
             this.vk.DestroySampler(ref this.sampler);
             this.vk.DestroyFramebuffer(ref this.framebuffer);
             this.vk.DestroyRenderPass(ref this.renderPass);
+            this.vk.DestroyFramebuffer(ref this.shadowFramebuffer);
+            this.vk.DestroyRenderPass(ref this.shadowRenderPass);
+            this.vk.DestroySampler(ref this.shadowSampler);
+            this.vk.DestroyImageTriple(ref this.shadowImage, ref this.shadowMem, ref this.shadowView);
             this.vk.DestroyImageTriple(ref this.depthImage, ref this.depthMem, ref this.depthView);
             this.vk.DestroyImageTriple(ref this.colorImage, ref this.colorMem, ref this.colorView);
         }
@@ -396,6 +712,7 @@ public sealed class VulkanRasterPipeline3D {
             NativeMemory.Free(this.frameScratch);
             this.frameScratch = (nint)0;
         }
+        this.shadowClearedValid = false;
         this.ready = false;
     }
 }

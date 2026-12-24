@@ -994,7 +994,7 @@ public sealed class UniversalRenderer3D : IDisposable {
         if (this.FrustumCullingEnabled) { this.UpdateClipPlanes(l.ViewProjColMajor); }
 #if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) {
-            return this.RenderVulkanFrame(items, l, clearR, clearG, clearB, copyToReadback);
+            return this.RenderVulkanFrame(items, l, clearR, clearG, clearB, copyToReadback, clearA);
         }
 #endif
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
@@ -1019,7 +1019,7 @@ public sealed class UniversalRenderer3D : IDisposable {
     }
 
 #if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
-    private bool RenderVulkanFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb, bool copyRb) {
+    private bool RenderVulkanFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb, bool copyRb, float ca = 1.0f) {
         float vl = (float)Math.Sqrt((double)(l.CamPosX * l.CamPosX + l.CamPosY * l.CamPosY + l.CamPosZ * l.CamPosZ));
         if (vl < 1e-6f) { vl = 1.0f; }
         float vx = l.CamPosX / vl; float vy = l.CamPosY / vl; float vz = l.CamPosZ / vl;
@@ -1045,19 +1045,35 @@ public sealed class UniversalRenderer3D : IDisposable {
             it.IndexBuffer = e.GpuIb;
             it.IndexCount = e.IndexCount;
             it.TextureHandle = u.TextureHandle;
+            it.NormalTextureHandle = u.NormalTextureHandle;
+            it.OrmTextureHandle = u.OrmTextureHandle;
+            it.ViewProjColMajor = l.ViewProjColMajor;
+            it.ModelColMajor = mdl;
             if (it.MvpColMajor == null || it.MvpColMajor.Length < 16) { it.MvpColMajor = new float[16]; }
             UniversalLighting3D.MatMulColMajorInto(l.ViewProjColMajor, mdl, it.MvpColMajor);
             it.LightX = l.LightDirX; it.LightY = l.LightDirY; it.LightZ = l.LightDirZ;
             it.ViewX = vx; it.ViewY = vy; it.ViewZ = vz;
+            it.CamPosX = l.CamPosX; it.CamPosY = l.CamPosY; it.CamPosZ = l.CamPosZ;
             it.Roughness = u.Roughness >= 0.0f ? u.Roughness : l.Roughness;
             it.Metallic = u.Metallic >= 0.0f ? u.Metallic : l.Metallic;
             it.Ambient = l.Ambient;
+            it.Exposure = l.Exposure;
             it.LightR = l.LightR; it.LightG = l.LightG; it.LightB = l.LightB;
             it.AlbedoR = u.AlbedoR; it.AlbedoG = u.AlbedoG; it.AlbedoB = u.AlbedoB;
+            it.NormalScale = u.NormalScale;
+            it.AoStrength = u.AoStrength;
             it.SpecularStrength = 1.0f;
+            it.HemiSkyR = l.HemiSkyR;       it.HemiSkyG = l.HemiSkyG;       it.HemiSkyB = l.HemiSkyB;
+            it.HemiGroundR = l.HemiGroundR; it.HemiGroundG = l.HemiGroundG; it.HemiGroundB = l.HemiGroundB;
+            it.HemiEnabled = l.HemiEnabled;
+            it.WeatherStrength = l.WeatherStrength;
+            it.ShadowsEnabled = l.ShadowsEnabled;
+            it.ShadowStrength = l.ShadowStrength;
+            it.ShadowHalfExtent = l.ShadowHalfExtent;
+            it.ShadowCenterX = l.ShadowCenterX; it.ShadowCenterY = l.ShadowCenterY; it.ShadowCenterZ = l.ShadowCenterZ;
             list.Add(it);
         }
-        return this.vkPipe.RenderFrame(list, cr, cg, cb, copyRb);
+        return this.vkPipe.RenderFrame(list, cr, cg, cb, copyRb, ca);
     }
 
 #endif
