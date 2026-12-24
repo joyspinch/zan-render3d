@@ -289,6 +289,8 @@ public sealed class UniversalRenderer3D : IDisposable {
     private OpenGlLighting3D glLighting;
     private OpenGlDevice3D glDev;
     private OpenGlRasterPipeline3D glPipe;
+    private List<OpenGlDrawItem3D> glFrameList;
+    private List<OpenGlDrawItem3D> glItemPool;
 #endif
     private float[] clipPlanes = new float[28];
     private int culledMeshes;
@@ -1179,18 +1181,30 @@ public sealed class UniversalRenderer3D : IDisposable {
 #if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
     private bool RenderOpenGlFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb) {
         if (this.glLighting == null) { this.glLighting = new OpenGlLighting3D(); }
+        if (this.glFrameList == null) { this.glFrameList = new List<OpenGlDrawItem3D>(); this.glItemPool = new List<OpenGlDrawItem3D>(); }
         OpenGlLighting3D glLit = this.glLighting;
         glLit.ViewProjColMajor = l.ViewProjColMajor;
+        glLit.ModelColMajor = l.ModelColMajor;
         glLit.LightDirX = l.LightDirX; glLit.LightDirY = l.LightDirY; glLit.LightDirZ = l.LightDirZ;
         glLit.CamPosX = l.CamPosX;     glLit.CamPosY = l.CamPosY;     glLit.CamPosZ = l.CamPosZ;
         glLit.LightR = l.LightR;       glLit.LightG = l.LightG;       glLit.LightB = l.LightB;
         glLit.Roughness = l.Roughness; glLit.Metallic = l.Metallic;
         glLit.Ambient = l.Ambient;     glLit.Exposure = l.Exposure;
+        glLit.AlbedoR = l.AlbedoR;     glLit.AlbedoG = l.AlbedoG;     glLit.AlbedoB = l.AlbedoB;
+        glLit.HemiSkyR = l.HemiSkyR;       glLit.HemiSkyG = l.HemiSkyG;       glLit.HemiSkyB = l.HemiSkyB;
+        glLit.HemiGroundR = l.HemiGroundR; glLit.HemiGroundG = l.HemiGroundG; glLit.HemiGroundB = l.HemiGroundB;
+        glLit.HemiEnabled = l.HemiEnabled;
+        glLit.WeatherStrength = l.WeatherStrength;
+        glLit.ShadowsEnabled = l.ShadowsEnabled;
+        glLit.ShadowStrength = l.ShadowStrength;
+        glLit.ShadowHalfExtent = l.ShadowHalfExtent;
+        glLit.ShadowCenterX = l.ShadowCenterX;
+        glLit.ShadowCenterY = l.ShadowCenterY;
+        glLit.ShadowCenterZ = l.ShadowCenterZ;
         glLit.FlipYForVulkanViewProj = l.FlipYForVulkanViewProj;
 
-        bool begun = this.glPipe.BeginBatch(glLit, cr, cg, cb);
-        glLit.ViewProjColMajor = null;
-        if (!begun) { return false; }
+        List<OpenGlDrawItem3D> list = this.glFrameList;
+        list.Clear();
         UniversalMeshEntry3D e = null;
         for (int i = 0; i < items.Count; i = i + 1) {
             UniversalDrawItem3D u = items[i];
@@ -1201,11 +1215,25 @@ public sealed class UniversalRenderer3D : IDisposable {
             }
             float[] model = u.ModelColMajor != null && u.ModelColMajor.Length >= 16 ? u.ModelColMajor : l.ModelColMajor;
             if (this.CullMesh(e, model)) { continue; }
-            this.glPipe.DrawItem(e.GpuVb, u.TextureHandle, model,
-                                 u.AlbedoR * l.AlbedoR, u.AlbedoG * l.AlbedoG, u.AlbedoB * l.AlbedoB);
+            OpenGlDrawItem3D it;
+            if (list.Count < this.glItemPool.Count) { it = this.glItemPool[list.Count]; }
+            else { it = new OpenGlDrawItem3D(); this.glItemPool.Add(it); }
+            it.MeshHandle = e.GpuVb;
+            it.TextureHandle = u.TextureHandle;
+            it.NormalTextureHandle = u.NormalTextureHandle;
+            it.OrmTextureHandle = u.OrmTextureHandle;
+            it.ModelColMajor = model;
+            it.AlbedoR = u.AlbedoR; it.AlbedoG = u.AlbedoG; it.AlbedoB = u.AlbedoB;
+            it.Roughness = u.Roughness;
+            it.Metallic = u.Metallic;
+            it.NormalScale = u.NormalScale;
+            it.AoStrength = u.AoStrength;
+            list.Add(it);
         }
-        this.glPipe.EndBatch();
-        return true;
+        bool ok = this.glPipe.RenderFrame(list, glLit, cr, cg, cb);
+        glLit.ViewProjColMajor = null;
+        glLit.ModelColMajor = null;
+        return ok;
     }
 
 #endif

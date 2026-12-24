@@ -47,6 +47,8 @@ public sealed class OpenGlDevice3D {
     internal nint FnDepthFunc;
     internal nint FnPixelStorei;
     internal nint FnReadPixels;
+    internal nint FnDrawBuffer;
+    internal nint FnReadBuffer;
     internal nint FnDrawElements;
     internal nint FnGenTextures;
     internal nint FnDeleteTextures;
@@ -223,6 +225,8 @@ public sealed class OpenGlDevice3D {
         this.FnDepthFunc = this.GetGlProc("glDepthFunc");
         this.FnPixelStorei = this.GetGlProc("glPixelStorei");
         this.FnReadPixels = this.GetGlProc("glReadPixels");
+        this.FnDrawBuffer = this.GetGlProc("glDrawBuffer");
+        this.FnReadBuffer = this.GetGlProc("glReadBuffer");
         this.FnDrawElements = this.GetGlProc("glDrawElements");
         this.FnGenTextures = this.GetGlProc("glGenTextures");
         this.FnDeleteTextures = this.GetGlProc("glDeleteTextures");

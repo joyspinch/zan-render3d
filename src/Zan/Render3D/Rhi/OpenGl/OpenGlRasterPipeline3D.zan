@@ -1,8 +1,9 @@
 // OpenGlRasterPipeline3D.zan: 纯 Zan 零 C 胶水原生 OpenGL 3.3 Core / GLSL 330 PBR 离屏 FBO 与多物体合批管线。
 //
-// 1:1 对齐 VulkanRasterPipeline3D / D3D12RasterPipeline3D / MetalRasterPipeline3D：
+// 1:1 对齐 MetalRasterPipeline3D / D3D12RasterPipeline3D：
 //   - 统一 48B 顶点布局（pos3f + nrm3f + uv2f + col4f）+ UInt32 索引；
-//   - 支持 2D RGBA8 纹理采样、多物体同帧合批绘制（RenderFrame）、Cook-Torrance GGX PBR + ACES Filmic；
+//   - 支持 2D RGBA8 Albedo / Normal / ORM 三通道纹理采样、Cotangent TBN 法线扰动、坡度风化与半球 Sky/Ground IBL；
+//   - 支持 2-Pass 1024x1024 硬件深度方向阴影贴图与 9-tap PCF 软阴影（关闭阴影时零额外开销）；
 //   - 内置 Vulkan/D3D12 [0,1] 深度与 +Y 坐标系自动对齐（cp.z = cp.z * 2 - cp.w），像素回读坐标 100% 一致；
 //   - 支持 glBlitFramebuffer + SwapBuffers 零 CPU 拷贝直出绑定窗口。
 
@@ -14,7 +15,7 @@ using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.OpenGl;
 
-internal sealed class OpenGlLighting3D {
+public sealed class OpenGlLighting3D {
     public float[] ViewProjColMajor;
     public float[] ModelColMajor;
     public float LightDirX; public float LightDirY; public float LightDirZ;
@@ -25,6 +26,16 @@ internal sealed class OpenGlLighting3D {
     public float Metallic;
     public float Exposure;
     public float AlbedoR;   public float AlbedoG;   public float AlbedoB;
+    public float NormalScale;
+    public float AoStrength;
+    public float HemiSkyR;    public float HemiSkyG;    public float HemiSkyB;
+    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
+    public bool HemiEnabled;
+    public float WeatherStrength;
+    public bool ShadowsEnabled;
+    public float ShadowStrength;
+    public float ShadowHalfExtent;
+    public float ShadowCenterX; public float ShadowCenterY; public float ShadowCenterZ;
     public bool FlipYForVulkanViewProj;
 
     public OpenGlLighting3D() {
@@ -36,18 +47,38 @@ internal sealed class OpenGlLighting3D {
         this.Ambient = 0.22f; this.Roughness = 0.42f; this.Metallic = 0.08f;
         this.Exposure = 1.0f;
         this.AlbedoR = 1.0f; this.AlbedoG = 1.0f; this.AlbedoB = 1.0f;
+        this.NormalScale = 1.0f;
+        this.AoStrength = 1.0f;
+        this.HemiSkyR = 0.28f;    this.HemiSkyG = 0.34f;    this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.WeatherStrength = 0.0f;
+        this.ShadowsEnabled = false;
+        this.ShadowStrength = 0.72f;
+        this.ShadowHalfExtent = 28.0f;
+        this.ShadowCenterX = 0.0f; this.ShadowCenterY = 0.0f; this.ShadowCenterZ = 0.0f;
         this.FlipYForVulkanViewProj = true;
     }
 }
 
-internal sealed class OpenGlDrawItem3D {
+public sealed class OpenGlDrawItem3D {
     public long MeshHandle;
     public long TextureHandle;
+    public long NormalTextureHandle;
+    public long OrmTextureHandle;
     public float[] ModelColMajor;
     public float AlbedoR; public float AlbedoG; public float AlbedoB;
+    public float Roughness;
+    public float Metallic;
+    public float NormalScale;
+    public float AoStrength;
 
     public OpenGlDrawItem3D() {
         this.AlbedoR = 1.0f; this.AlbedoG = 1.0f; this.AlbedoB = 1.0f;
+        this.Roughness = -1.0f;
+        this.Metallic = -1.0f;
+        this.NormalScale = 1.0f;
+        this.AoStrength = 1.0f;
     }
 }
 
@@ -60,6 +91,7 @@ internal sealed class OpenGlMeshEntry {
 
 public sealed class OpenGlRasterPipeline3D {
     public const int VertexStrideBytes = 48;
+    private const int ShadowMapSize = 1024;
 
     private const uint GlColorBufferBit = 0x4000u;
     private const uint GlDepthBufferBit = 0x0100u;
@@ -78,14 +110,20 @@ public sealed class OpenGlRasterPipeline3D {
     private const uint GlLinkStatus = 0x8B82u;
     private const uint GlTexture2D = 0x0DE1u;
     private const uint GlTexture0 = 0x84C0u;
+    private const uint GlTexture1 = 0x84C1u;
+    private const uint GlTexture2 = 0x84C2u;
+    private const uint GlTexture3 = 0x84C3u;
     private const uint GlRgba = 0x1908u;
     private const uint GlBgra = 0x80E1u;
     private const uint GlRgba8 = 0x8058u;
+    private const uint GlDepthComponent = 0x1902u;
     private const uint GlTexMinFilter = 0x2801u;
     private const uint GlTexMagFilter = 0x2800u;
     private const uint GlTexWrapS = 0x2802u;
     private const uint GlTexWrapT = 0x2803u;
+    private const int GlNearest = 0x2600;
     private const int GlLinear = 0x2601;
+    private const int GlRepeat = 0x2901;
     private const int GlClampToEdge = 0x812F;
     private const uint GlFramebuffer = 0x8D40u;
     private const uint GlReadFramebuffer = 0x8CA8u;
@@ -97,6 +135,7 @@ public sealed class OpenGlRasterPipeline3D {
     private const uint GlFramebufferComplete = 0x8CD5u;
     private const uint GlPackAlignment = 0x0D05u;
     private const uint GlUnpackAlignment = 0x0CF5u;
+    private const uint GlNone = 0u;
 
     private OpenGlDevice3D gl;
     private int width;
@@ -105,27 +144,53 @@ public sealed class OpenGlRasterPipeline3D {
 
     private byte[] readbackRow;
     private float[] identity = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
-    // BeginBatch 通过清空 boundVao 使这一批的网格、纹理和颜色缓存同时失效。
+    private float[] lightVpScratch = new float[16];
+    // BeginBatch 通过清空 boundVao 使这一批的网格、纹理和材质状态缓存同时失效。
     private uint boundVao;
     private long boundMeshHandle;
     private int boundIndexCount;
     private long boundTextureHandle;
+    private long boundNormalTextureHandle;
+    private long boundOrmTextureHandle;
     private float boundR; private float boundG; private float boundB;
+    private float boundRough; private float boundMetal;
+    private float boundNormScale; private float boundAoStrength;
+    private float frameRough; private float frameMetal;
+    private float frameExposure; private float frameFlip;
+    private float frameWeather; private float frameHemiOn;
     private uint boundTexture;
+    private uint boundNormalTexture;
+    private uint boundOrmTexture;
+
     private uint program;
+    private uint shadowProgram;
     private uint fbo;
     private uint colorTex;
     private uint depthRbo;
+    private uint shadowFbo;
+    private uint shadowDepthTex;
     private uint defaultWhiteTex;
+    private uint defaultFlatNormalTex;
 
     private int locVp;
+    private int locLightVp;
     private int locModel;
     private int locLightDir;
     private int locCamPos;
     private int locLightColAmb;
     private int locPbrExpFlip;
     private int locAlbedo;
+    private int locNormAoWeather;
+    private int locHemiSky;
+    private int locHemiGround;
+    private int locShadowParams;
     private int locTex;
+    private int locNormalTex;
+    private int locOrmTex;
+    private int locShadowTex;
+
+    private int locShadowLightVp;
+    private int locShadowModel;
 
     private long nextHandle;
     private Dictionary<long, OpenGlMeshEntry> meshes;
@@ -143,6 +208,74 @@ public sealed class OpenGlRasterPipeline3D {
     public int Height { get { return this.height; } }
     internal uint ColorTextureId { get { return this.colorTex; } }
 
+    // 构造带纹素对齐防抖的右手正交方向光视图投影矩阵（列主序，[0,1] 深度；GLSL 中再映射至 [-1,1]）。
+    public static void BuildDirectionalShadowViewProjColMajor(OpenGlLighting3D l, float[] outMat16) {
+        if (l == null || outMat16 == null || outMat16.Length < 16) { return; }
+        float lx = l.LightDirX; float ly = l.LightDirY; float lz = l.LightDirZ;
+        float ll = (float)Math.Sqrt((double)(lx * lx + ly * ly + lz * lz));
+        if (ll < 1e-5f) { lx = 0.35f; ly = 0.80f; lz = 0.48f; ll = (float)Math.Sqrt((double)(lx * lx + ly * ly + lz * lz)); }
+        lx = lx / ll; ly = ly / ll; lz = lz / ll;
+
+        float fx = -lx; float fy = -ly; float fz = -lz;
+        float upX = 0.0f; float upY = 1.0f; float upZ = 0.0f;
+        if (fy > 0.96f || fy < -0.96f) { upY = 0.0f; upZ = 1.0f; }
+        float rx = fy * upZ - fz * upY;
+        float ry = fz * upX - fx * upZ;
+        float rz = fx * upY - fy * upX;
+        float rl = (float)Math.Sqrt((double)(rx * rx + ry * ry + rz * rz));
+        if (rl < 1e-5f) { rx = 1.0f; ry = 0.0f; rz = 0.0f; rl = 1.0f; }
+        rx = rx / rl; ry = ry / rl; rz = rz / rl;
+        float ux = ry * fz - rz * fy;
+        float uy = rz * fx - rx * fz;
+        float uz = rx * fy - ry * fx;
+
+        float halfExt = l.ShadowHalfExtent > 1.0f ? l.ShadowHalfExtent : 28.0f;
+        float texelWorld = (halfExt * 2.0f) / (float)ShadowMapSize;
+        float cx = l.ShadowCenterX; float cy = l.ShadowCenterY; float cz = l.ShadowCenterZ;
+        float pr = rx * cx + ry * cy + rz * cz;
+        float pu = ux * cx + uy * cy + uz * cz;
+        float pf = fx * cx + fy * cy + fz * cz;
+        pr = (float)Math.Floor((double)(pr / texelWorld)) * texelWorld;
+        pu = (float)Math.Floor((double)(pu / texelWorld)) * texelWorld;
+        cx = rx * pr + ux * pu + fx * pf;
+        cy = ry * pr + uy * pu + fy * pf;
+        cz = rz * pr + uz * pu + fz * pf;
+
+        float dist = halfExt * 2.5f;
+        float ex = cx + lx * dist; float ey = cy + ly * dist; float ez = cz + lz * dist;
+        float zNear = 0.1f;
+        float zFar = halfExt * 5.2f;
+        float invExt = 1.0f / halfExt;
+        float invDepth = 1.0f / (zFar - zNear);
+
+        float tx = -(rx * ex + ry * ey + rz * ez);
+        float ty = -(ux * ex + uy * ey + uz * ez);
+        float tz = (fx * ex + fy * ey + fz * ez);
+
+        outMat16[0]  = rx * invExt;   outMat16[4]  = ry * invExt;   outMat16[8]  = rz * invExt;   outMat16[12] = tx * invExt;
+        outMat16[1]  = ux * invExt;   outMat16[5]  = uy * invExt;   outMat16[9]  = uz * invExt;   outMat16[13] = ty * invExt;
+        outMat16[2]  = fx * invDepth; outMat16[6]  = fy * invDepth; outMat16[10] = fz * invDepth; outMat16[14] = (-tz - zNear) * invDepth;
+        outMat16[3]  = 0.0f;          outMat16[7]  = 0.0f;          outMat16[11] = 0.0f;          outMat16[15] = 1.0f;
+    }
+
+    public static string BuildShadowGlsl330Vertex() {
+        return "#version 330 core\n"
+             + "layout(location=0) in vec3 aPos;\n"
+             + "uniform mat4 uLightViewProj;\n"
+             + "uniform mat4 uModel;\n"
+             + "void main() {\n"
+             + "  vec4 wp = uModel * vec4(aPos, 1.0);\n"
+             + "  vec4 cp = uLightViewProj * wp;\n"
+             + "  cp.z = cp.z * 2.0 - cp.w;\n"
+             + "  gl_Position = cp;\n"
+             + "}\n";
+    }
+
+    public static string BuildShadowGlsl330Fragment() {
+        return "#version 330 core\n"
+             + "void main() {}\n";
+    }
+
     public static string BuildPbrGlsl330Vertex() {
         return "#version 330 core\n"
              + "layout(location=0) in vec3 aPos;\n"
@@ -150,22 +283,27 @@ public sealed class OpenGlRasterPipeline3D {
              + "layout(location=2) in vec2 aUv;\n"
              + "layout(location=3) in vec4 aCol;\n"
              + "uniform mat4 uViewProj;\n"
+             + "uniform mat4 uLightViewProj;\n"
              + "uniform mat4 uModel;\n"
              + "uniform vec4 uPbrExpFlip;\n"
              + "out vec3 vWPos;\n"
              + "out vec3 vWNrm;\n"
              + "out vec2 vUv;\n"
              + "out vec4 vCol;\n"
+             + "out vec4 vLightSpacePos;\n"
              + "void main() {\n"
              + "  vec4 wp = uModel * vec4(aPos, 1.0);\n"
              + "  vec4 cp = uViewProj * wp;\n"
              + "  if (uPbrExpFlip.w > 0.5) { cp.y = -cp.y; }\n"
              + "  cp.z = cp.z * 2.0 - cp.w;\n"
+             + "  vec3 wn = mat3(uModel) * aNrm;\n"
+             + "  vec3 wnUnit = normalize(wn + vec3(0.0, 1e-6, 0.0));\n"
              + "  gl_Position = cp;\n"
              + "  vWPos = wp.xyz;\n"
-             + "  vWNrm = mat3(uModel) * aNrm;\n"
+             + "  vWNrm = wn;\n"
              + "  vUv = aUv;\n"
              + "  vCol = aCol;\n"
+             + "  vLightSpacePos = uLightViewProj * vec4(wp.xyz + wnUnit * 0.045, 1.0);\n"
              + "}\n";
     }
 
@@ -175,15 +313,55 @@ public sealed class OpenGlRasterPipeline3D {
              + "in vec3 vWNrm;\n"
              + "in vec2 vUv;\n"
              + "in vec4 vCol;\n"
+             + "in vec4 vLightSpacePos;\n"
              + "uniform vec3 uLightDir;\n"
              + "uniform vec3 uCamPos;\n"
              + "uniform vec4 uLightColAmb;\n"
              + "uniform vec4 uPbrExpFlip;\n"
              + "uniform vec4 uAlbedo;\n"
+             + "uniform vec4 uNormAoWeather;\n"
+             + "uniform vec4 uHemiSky;\n"
+             + "uniform vec4 uHemiGround;\n"
+             + "uniform vec4 uShadowParams;\n"
              + "uniform sampler2D uAlbedoTex;\n"
+             + "uniform sampler2D uNormalTex;\n"
+             + "uniform sampler2D uOrmTex;\n"
+             + "uniform sampler2D uShadowTex;\n"
              + "out vec4 FragColor;\n"
              + "void main() {\n"
              + "  vec3 N = normalize(vWNrm);\n"
+             + "  float normScale = uNormAoWeather.x;\n"
+             + "  if (normScale > 0.001) {\n"
+             + "    vec3 tn = texture(uNormalTex, vUv).xyz * 2.0 - 1.0;\n"
+             + "    if (abs(tn.x) + abs(tn.y) > 0.015) {\n"
+             + "      vec3 dp1 = dFdx(vWPos);\n"
+             + "      vec3 dp2 = dFdy(vWPos);\n"
+             + "      vec2 duv1 = dFdx(vUv);\n"
+             + "      vec2 duv2 = dFdy(vUv);\n"
+             + "      vec3 dp2perp = cross(dp2, N);\n"
+             + "      vec3 dp1perp = cross(N, dp1);\n"
+             + "      vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;\n"
+             + "      vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;\n"
+             + "      float invMax = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-8);\n"
+             + "      if (invMax < 1e4) {\n"
+             + "        tn.xy *= normScale;\n"
+             + "        N = normalize(T * (tn.x * invMax) + B * (tn.y * invMax) + N * max(tn.z, 0.05));\n"
+             + "      }\n"
+             + "    }\n"
+             + "  }\n"
+             + "  vec4 texC = texture(uAlbedoTex, vUv);\n"
+             + "  vec3 orm = texture(uOrmTex, vUv).rgb;\n"
+             + "  float ao = mix(1.0, orm.r, clamp(uNormAoWeather.y, 0.0, 1.0));\n"
+             + "  float rough = clamp(uPbrExpFlip.x * orm.g, 0.04, 1.0);\n"
+             + "  float metal = clamp(uPbrExpFlip.y * orm.b, 0.0, 1.0);\n"
+             + "  vec3 baseCol = vCol.rgb * uAlbedo.rgb * texC.rgb;\n"
+             + "  float weather = uNormAoWeather.z;\n"
+             + "  if (weather > 0.001) {\n"
+             + "    float upMask = smoothstep(0.55, 0.92, N.y) * clamp(weather, 0.0, 1.0);\n"
+             + "    vec3 mossTint = vec3(0.24, 0.31, 0.21);\n"
+             + "    baseCol = mix(baseCol, baseCol * 0.55 + mossTint * 0.45, upMask * (1.0 - metal) * 0.45);\n"
+             + "    rough = clamp(rough + upMask * 0.18, 0.04, 1.0);\n"
+             + "  }\n"
              + "  vec3 L = normalize(uLightDir);\n"
              + "  vec3 V = normalize(uCamPos - vWPos);\n"
              + "  vec3 H = normalize(L + V);\n"
@@ -191,8 +369,26 @@ public sealed class OpenGlRasterPipeline3D {
              + "  float ndh = max(dot(N, H), 0.0);\n"
              + "  float ndv = max(dot(N, V), 0.001);\n"
              + "  float vdh = max(dot(V, H), 0.0);\n"
-             + "  float rough = clamp(uPbrExpFlip.x, 0.04, 1.0);\n"
-             + "  float metal = clamp(uPbrExpFlip.y, 0.0, 1.0);\n"
+             + "  float shadowVis = 1.0;\n"
+             + "  if (uShadowParams.x > 0.5 && ndl > 0.001) {\n"
+             + "    vec3 ls = vLightSpacePos.xyz / max(vLightSpacePos.w, 1e-6);\n"
+             + "    vec2 suv = vec2(ls.x * 0.5 + 0.5, ls.y * 0.5 + 0.5);\n"
+             + "    if (suv.x > 0.01 && suv.x < 0.99 && suv.y > 0.01 && suv.y < 0.99 && ls.z > 0.0 && ls.z < 1.0) {\n"
+             + "      float texel = uShadowParams.z;\n"
+             + "      float bias = max(uShadowParams.w * (1.0 - ndl) * 2.2, uShadowParams.w * 0.45);\n"
+             + "      float refD = ls.z - bias;\n"
+             + "      float pcf = 0.0;\n"
+             + "      for (int ox = -1; ox <= 1; ++ox) {\n"
+             + "        for (int oy = -1; oy <= 1; ++oy) {\n"
+             + "          float d = texture(uShadowTex, suv + vec2(float(ox), float(oy)) * texel).r;\n"
+             + "          pcf += (refD <= d) ? 1.0 : 0.0;\n"
+             + "        }\n"
+             + "      }\n"
+             + "      pcf *= (1.0 / 9.0);\n"
+             + "      float edgeFade = smoothstep(0.01, 0.06, min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y)));\n"
+             + "      shadowVis = mix(1.0, mix(1.0 - clamp(uShadowParams.y, 0.0, 0.95), 1.0, pcf), edgeFade);\n"
+             + "    }\n"
+             + "  }\n"
              + "  float a = rough * rough; float a2 = a * a;\n"
              + "  float dT = ndh * ndh * (a2 - 1.0) + 1.0;\n"
              + "  float ndf = a2 / max(3.14159265 * dT * dT, 1e-7);\n"
@@ -200,14 +396,24 @@ public sealed class OpenGlRasterPipeline3D {
              + "  float gv = ndv / (ndv * (1.0 - k) + k);\n"
              + "  float gl = ndl / (ndl * (1.0 - k) + k);\n"
              + "  float specSc = (ndf * gv * gl) / max(4.0 * ndv * ndl, 0.001);\n"
-             + "  vec4 texC = texture(uAlbedoTex, vUv);\n"
-             + "  vec3 baseCol = vCol.rgb * uAlbedo.rgb * texC.rgb;\n"
              + "  vec3 f0 = mix(vec3(0.04), baseCol, metal);\n"
              + "  float omv = 1.0 - vdh; float omv2 = omv * omv;\n"
              + "  vec3 F = f0 + (1.0 - f0) * (omv2 * omv2 * omv);\n"
              + "  vec3 kD = (1.0 - F) * (1.0 - metal);\n"
-             + "  vec3 direct = (kD * baseCol + F * specSc) * uLightColAmb.rgb * ndl;\n"
-             + "  vec3 hdr = (direct + baseCol * uLightColAmb.w) * max(uPbrExpFlip.z, 0.001);\n"
+             + "  vec3 direct = (kD * baseCol + F * specSc) * uLightColAmb.rgb * (ndl * shadowVis);\n"
+             + "  vec3 ambTerm = baseCol * uLightColAmb.w * ao;\n"
+             + "  if (uNormAoWeather.w > 0.5) {\n"
+             + "    float up = N.y * 0.5 + 0.5;\n"
+             + "    vec3 hemiDiff = mix(uHemiGround.rgb, uHemiSky.rgb, up);\n"
+             + "    vec3 R = reflect(-V, N);\n"
+             + "    float rUp = R.y * 0.5 + 0.5;\n"
+             + "    vec3 hemiSpec = mix(uHemiGround.rgb * 0.65, uHemiSky.rgb * 1.25, rUp);\n"
+             + "    float omNdv = 1.0 - ndv; float omNdv2 = omNdv * omNdv;\n"
+             + "    vec3 Fenv = f0 + (max(vec3(1.0 - rough), f0) - f0) * (omNdv2 * omNdv2 * omNdv);\n"
+             + "    float specFade = (1.0 - rough) * (1.0 - rough);\n"
+             + "    ambTerm = (baseCol * (1.0 - metal) * (uLightColAmb.w + hemiDiff) + Fenv * hemiSpec * (0.22 + 0.78 * specFade)) * ao;\n"
+             + "  }\n"
+             + "  vec3 hdr = (direct + ambTerm) * max(uPbrExpFlip.z, 0.001);\n"
              + "  vec3 ldr = clamp((hdr * (2.51 * hdr + 0.03)) / (hdr * (2.43 * hdr + 0.59) + 0.14), 0.0, 1.0);\n"
              + "  FragColor = vec4(ldr, vCol.a * texC.a);\n"
              + "}\n";
@@ -221,14 +427,26 @@ public sealed class OpenGlRasterPipeline3D {
         this.height = targetHeight;
 
         if (this.program == 0u && !this.CreateShaderProgram()) { return false; }
-        if (this.defaultWhiteTex == 0u) {
+        if (this.shadowProgram == 0u && !this.CreateShadowShaderProgram()) { return false; }
+        if (this.defaultWhiteTex == 0u || this.defaultFlatNormalTex == 0u) {
             nint wp = NativeMemory.Alloc(4);
-            NativeMemory.Write<uint>(wp, 0xFFFFFFFFu);
-            this.defaultWhiteTex = this.CreateGlTex2D(1, 1, wp);
-            NativeMemory.Free(wp);
-            if (this.defaultWhiteTex == 0u) { return false; }
+            if (wp == (nint)0) { return false; }
+            try {
+                if (this.defaultWhiteTex == 0u) {
+                    NativeMemory.Write<uint>(wp, 0xFFFFFFFFu);
+                    this.defaultWhiteTex = this.CreateGlTex2D(1, 1, wp);
+                }
+                if (this.defaultFlatNormalTex == 0u) {
+                    NativeMemory.Write<uint>(wp, 0xFFFF8080u);
+                    this.defaultFlatNormalTex = this.CreateGlTex2D(1, 1, wp);
+                }
+            } finally {
+                NativeMemory.Free(wp);
+            }
+            if (this.defaultWhiteTex == 0u || this.defaultFlatNormalTex == 0u) { return false; }
         }
         if (!this.CreateFboTargets()) { this.DestroyTargetsOnly(); return false; }
+        if (this.shadowFbo == 0u) { this.CreateShadowFboTarget(); }
         this.ready = true;
         return true;
     }
@@ -296,22 +514,72 @@ public sealed class OpenGlRasterPipeline3D {
     }
 
     public bool RenderFrame(List<OpenGlDrawItem3D> items, OpenGlLighting3D lit, float clearR, float clearG, float clearB) {
-        if (items == null || !this.BeginBatch(lit, clearR, clearG, clearB)) { return false; }
+        if (!this.ready || items == null || lit == null || !this.gl.MakeCurrent()) { return false; }
+
+        bool runShadow = lit.ShadowsEnabled && this.shadowFbo != 0u && this.shadowDepthTex != 0u && this.shadowProgram != 0u;
+        if (runShadow) {
+            BuildDirectionalShadowViewProjColMajor(lit, this.lightVpScratch);
+            NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlFramebuffer, this.shadowFbo);
+            NativeMemory.InvokeVoid(this.gl.FnViewport, 0, 0, ShadowMapSize, ShadowMapSize);
+            NativeMemory.InvokeVoid(this.gl.FnEnable, GlDepthTest);
+            NativeMemory.InvokeVoid(this.gl.FnDepthFunc, GlLequal);
+            NativeMemory.InvokeVoid(this.gl.FnClear, GlDepthBufferBit);
+            NativeMemory.InvokeVoid(this.gl.FnUseProgram, this.shadowProgram);
+            this.SetMatrix(this.locShadowLightVp, this.lightVpScratch);
+
+            uint sVao = 0u;
+            long sMesh = 0L;
+            int sIdxCount = 0;
+            for (int i = 0; i < items.Count; i = i + 1) {
+                OpenGlDrawItem3D it = items[i];
+                if (it == null) { continue; }
+                if (sVao == 0u || it.MeshHandle != sMesh) {
+                    OpenGlMeshEntry me;
+                    if (!this.meshes.TryGetValue(it.MeshHandle, out me) || me == null) { continue; }
+                    NativeMemory.InvokeVoid(this.gl.FnBindVertexArray, me.Vao);
+                    sVao = me.Vao;
+                    sMesh = it.MeshHandle;
+                    sIdxCount = me.IndexCount;
+                }
+                this.SetMatrix(this.locShadowModel, it.ModelColMajor != null ? it.ModelColMajor : lit.ModelColMajor);
+                NativeMemory.InvokeVoid(this.gl.FnDrawElements, GlTriangles, sIdxCount, GlUnsignedInt, (nint)0);
+            }
+            NativeMemory.InvokeVoid(this.gl.FnBindVertexArray, 0u);
+        }
+
+        if (!this.BeginBatchInternal(lit, clearR, clearG, clearB, runShadow)) { return false; }
         for (int i = 0; i < items.Count; i = i + 1) {
             OpenGlDrawItem3D it = items[i];
             if (it == null) { continue; }
-            this.DrawItem(it.MeshHandle, it.TextureHandle, it.ModelColMajor != null ? it.ModelColMajor : lit.ModelColMajor,
-                          it.AlbedoR * lit.AlbedoR, it.AlbedoG * lit.AlbedoG, it.AlbedoB * lit.AlbedoB);
+            float r = it.Roughness >= 0.0f ? it.Roughness : lit.Roughness;
+            float m = it.Metallic >= 0.0f ? it.Metallic : lit.Metallic;
+            this.DrawItemFull(it.MeshHandle, it.TextureHandle, it.NormalTextureHandle, it.OrmTextureHandle,
+                              it.ModelColMajor != null ? it.ModelColMajor : lit.ModelColMajor,
+                              it.AlbedoR * lit.AlbedoR, it.AlbedoG * lit.AlbedoG, it.AlbedoB * lit.AlbedoB,
+                              r, m, it.NormalScale, it.AoStrength);
         }
         this.EndBatch();
         return true;
     }
 
-    // 通用前端可直接逐项提交，避免为整帧再构造一套 OpenGlDrawItem3D。
+    // 保留旧逐项批处理入口以兼容直接调用方（默认不运行阴影预通道）。
     internal bool BeginBatch(OpenGlLighting3D lit, float clearR, float clearG, float clearB) {
         if (!this.ready || lit == null || !this.gl.MakeCurrent()) { return false; }
+        return this.BeginBatchInternal(lit, clearR, clearG, clearB, false);
+    }
+
+    private bool BeginBatchInternal(OpenGlLighting3D lit, float clearR, float clearG, float clearB, bool shadowReady) {
         this.boundVao = 0u;
         this.boundTexture = 0u;
+        this.boundNormalTexture = 0u;
+        this.boundOrmTexture = 0u;
+        this.frameRough = lit.Roughness;
+        this.frameMetal = lit.Metallic;
+        this.frameExposure = lit.Exposure;
+        this.frameFlip = lit.FlipYForVulkanViewProj ? 1.0f : 0.0f;
+        this.frameWeather = lit.WeatherStrength;
+        this.frameHemiOn = lit.HemiEnabled ? 1.0f : 0.0f;
+
         NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlFramebuffer, this.fbo);
         NativeMemory.InvokeVoid(this.gl.FnViewport, 0, 0, this.width, this.height);
         NativeMemory.InvokeVoid(this.gl.FnEnable, GlDepthTest);
@@ -321,11 +589,23 @@ public sealed class OpenGlRasterPipeline3D {
         NativeMemory.InvokeVoid(this.gl.FnUseProgram, this.program);
 
         this.SetMatrix(this.locVp, lit.ViewProjColMajor);
+        this.SetMatrix(this.locLightVp, shadowReady ? this.lightVpScratch : this.identity);
         NativeMemory.InvokeVoid(this.gl.FnUniform3f, this.locLightDir, lit.LightDirX, lit.LightDirY, lit.LightDirZ);
         NativeMemory.InvokeVoid(this.gl.FnUniform3f, this.locCamPos, lit.CamPosX, lit.CamPosY, lit.CamPosZ);
         NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locLightColAmb, lit.LightR, lit.LightG, lit.LightB, lit.Ambient);
-        NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locPbrExpFlip, lit.Roughness, lit.Metallic, lit.Exposure, lit.FlipYForVulkanViewProj ? 1.0f : 0.0f);
+        NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locPbrExpFlip, this.frameRough, this.frameMetal, this.frameExposure, this.frameFlip);
+        NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locNormAoWeather, lit.NormalScale, lit.AoStrength, this.frameWeather, this.frameHemiOn);
+        NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locHemiSky, lit.HemiSkyR, lit.HemiSkyG, lit.HemiSkyB, this.frameHemiOn);
+        NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locHemiGround, lit.HemiGroundR, lit.HemiGroundG, lit.HemiGroundB, lit.ShadowStrength);
+        NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locShadowParams, shadowReady ? 1.0f : 0.0f, lit.ShadowStrength, 1.0f / (float)ShadowMapSize, 0.0014f);
+
         NativeMemory.InvokeVoid(this.gl.FnUniform1i, this.locTex, 0);
+        NativeMemory.InvokeVoid(this.gl.FnUniform1i, this.locNormalTex, 1);
+        NativeMemory.InvokeVoid(this.gl.FnUniform1i, this.locOrmTex, 2);
+        NativeMemory.InvokeVoid(this.gl.FnUniform1i, this.locShadowTex, 3);
+
+        NativeMemory.InvokeVoid(this.gl.FnActiveTexture, GlTexture3);
+        NativeMemory.InvokeVoid(this.gl.FnBindTexture, GlTexture2D, this.shadowDepthTex != 0u ? this.shadowDepthTex : this.defaultWhiteTex);
         NativeMemory.InvokeVoid(this.gl.FnActiveTexture, GlTexture0);
 
         return true;
@@ -333,11 +613,18 @@ public sealed class OpenGlRasterPipeline3D {
 
     // glUniformMatrix4fv 在调用时复制数据，矩阵的托管引用保持到调用结束。
     private void SetMatrix(int location, float[] matrix) {
+        if (location < 0) { return; }
         float[] values = matrix != null && matrix.Length >= 16 ? matrix : this.identity;
         NativeMemory.InvokeVoid(this.gl.FnUniformMatrix4fv, location, 1, (byte)0, (nint)values);
     }
 
     internal void DrawItem(long meshHandle, long textureHandle, float[] model, float r, float g, float b) {
+        this.DrawItemFull(meshHandle, textureHandle, 0L, 0L, model, r, g, b, this.frameRough, this.frameMetal, 1.0f, 1.0f);
+    }
+
+    internal void DrawItemFull(long meshHandle, long textureHandle, long normalTextureHandle, long ormTextureHandle,
+                               float[] model, float r, float g, float b,
+                               float rough, float metal, float normScale, float aoStrength) {
         bool first = this.boundVao == 0u;
         if (first || meshHandle != this.boundMeshHandle) {
             OpenGlMeshEntry me;
@@ -352,25 +639,55 @@ public sealed class OpenGlRasterPipeline3D {
             NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locAlbedo, r, g, b, 1.0f);
             this.boundR = r; this.boundG = g; this.boundB = b;
         }
+        if (first || rough != this.boundRough || metal != this.boundMetal) {
+            NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locPbrExpFlip, rough, metal, this.frameExposure, this.frameFlip);
+            this.boundRough = rough; this.boundMetal = metal;
+        }
+        if (first || normScale != this.boundNormScale || aoStrength != this.boundAoStrength) {
+            NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locNormAoWeather, normScale, aoStrength, this.frameWeather, this.frameHemiOn);
+            this.boundNormScale = normScale; this.boundAoStrength = aoStrength;
+        }
         if (first || textureHandle != this.boundTextureHandle) {
-            uint tex = this.defaultWhiteTex;
-            if (textureHandle != 0L) {
-                uint found;
-                if (this.textures.TryGetValue(textureHandle, out found) && found != 0u) { tex = found; }
-            }
+            uint tex = this.ResolveTextureId(textureHandle, this.defaultWhiteTex);
             if (tex != this.boundTexture) {
+                NativeMemory.InvokeVoid(this.gl.FnActiveTexture, GlTexture0);
                 NativeMemory.InvokeVoid(this.gl.FnBindTexture, GlTexture2D, tex);
                 this.boundTexture = tex;
             }
             this.boundTextureHandle = textureHandle;
         }
+        if (first || normalTextureHandle != this.boundNormalTextureHandle) {
+            uint ntex = this.ResolveTextureId(normalTextureHandle, this.defaultFlatNormalTex);
+            if (ntex != this.boundNormalTexture) {
+                NativeMemory.InvokeVoid(this.gl.FnActiveTexture, GlTexture1);
+                NativeMemory.InvokeVoid(this.gl.FnBindTexture, GlTexture2D, ntex);
+                this.boundNormalTexture = ntex;
+            }
+            this.boundNormalTextureHandle = normalTextureHandle;
+        }
+        if (first || ormTextureHandle != this.boundOrmTextureHandle) {
+            uint otex = this.ResolveTextureId(ormTextureHandle, this.defaultWhiteTex);
+            if (otex != this.boundOrmTexture) {
+                NativeMemory.InvokeVoid(this.gl.FnActiveTexture, GlTexture2);
+                NativeMemory.InvokeVoid(this.gl.FnBindTexture, GlTexture2D, otex);
+                this.boundOrmTexture = otex;
+            }
+            this.boundOrmTextureHandle = ormTextureHandle;
+        }
         NativeMemory.InvokeVoid(this.gl.FnDrawElements, GlTriangles, this.boundIndexCount, GlUnsignedInt, (nint)0);
+    }
+
+    private uint ResolveTextureId(long handle, uint fallback) {
+        if (handle != 0L) {
+            uint found;
+            if (this.textures.TryGetValue(handle, out found) && found != 0u) { return found; }
+        }
+        return fallback;
     }
 
     internal void EndBatch() {
         NativeMemory.InvokeVoid(this.gl.FnBindVertexArray, 0u);
         NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlFramebuffer, 0u);
-        // 同一上下文中的后续 blit、绘制和回读按顺序执行。仅 CPU 读取像素时才需要等待。
     }
 
     public bool ReadbackRgba8(nint dstRgbaPtr) {
@@ -392,7 +709,6 @@ public sealed class OpenGlRasterPipeline3D {
         NativeMemory.InvokeVoid(this.gl.FnPixelStorei, GlPackAlignment, 1);
         NativeMemory.InvokeVoid(this.gl.FnReadPixels, 0, 0, this.width, this.height, format, GlUnsignedByte, dst);
         NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlFramebuffer, 0u);
-        // 直接回读到目标缓冲，以一行临时空间翻转上下行。奇数高度的中间行保持不动。
         nint tmp = (nint)this.readbackRow;
         for (int y = 0; y < this.height / 2; y = y + 1) {
             nint top = dst + (nint)((long)y * (long)rowBytes);
@@ -422,8 +738,8 @@ public sealed class OpenGlRasterPipeline3D {
         NativeMemory.InvokeVoid(this.gl.FnPixelStorei, GlUnpackAlignment, 1);
         NativeMemory.InvokeVoid(this.gl.FnTexParameteri, GlTexture2D, GlTexMinFilter, GlLinear);
         NativeMemory.InvokeVoid(this.gl.FnTexParameteri, GlTexture2D, GlTexMagFilter, GlLinear);
-        NativeMemory.InvokeVoid(this.gl.FnTexParameteri, GlTexture2D, GlTexWrapS, GlClampToEdge);
-        NativeMemory.InvokeVoid(this.gl.FnTexParameteri, GlTexture2D, GlTexWrapT, GlClampToEdge);
+        NativeMemory.InvokeVoid(this.gl.FnTexParameteri, GlTexture2D, GlTexWrapS, GlRepeat);
+        NativeMemory.InvokeVoid(this.gl.FnTexParameteri, GlTexture2D, GlTexWrapT, GlRepeat);
         NativeMemory.InvokeVoid(this.gl.FnTexImage2D, GlTexture2D, 0, (int)GlRgba8, w, h, 0, GlRgba, GlUnsignedByte, rgbaPtr);
         NativeMemory.InvokeVoid(this.gl.FnBindTexture, GlTexture2D, 0u);
         return t;
@@ -446,6 +762,38 @@ public sealed class OpenGlRasterPipeline3D {
         if (st != GlFramebufferComplete) { return false; }
         this.fbo = fb; this.colorTex = ct; this.depthRbo = rb;
         return true;
+    }
+
+    private void CreateShadowFboTarget() {
+        uint sfb = 0u; uint stex = 0u;
+        NativeMemory.InvokeVoid(this.gl.FnGenFramebuffers, 1, ref sfb);
+        NativeMemory.InvokeVoid(this.gl.FnGenTextures, 1, ref stex);
+        if (sfb == 0u || stex == 0u) {
+            if (sfb != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteFramebuffers, 1, ref sfb); }
+            if (stex != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteTextures, 1, ref stex); }
+            return;
+        }
+        NativeMemory.InvokeVoid(this.gl.FnBindTexture, GlTexture2D, stex);
+        NativeMemory.InvokeVoid(this.gl.FnTexParameteri, GlTexture2D, GlTexMinFilter, GlNearest);
+        NativeMemory.InvokeVoid(this.gl.FnTexParameteri, GlTexture2D, GlTexMagFilter, GlNearest);
+        NativeMemory.InvokeVoid(this.gl.FnTexParameteri, GlTexture2D, GlTexWrapS, GlClampToEdge);
+        NativeMemory.InvokeVoid(this.gl.FnTexParameteri, GlTexture2D, GlTexWrapT, GlClampToEdge);
+        NativeMemory.InvokeVoid(this.gl.FnTexImage2D, GlTexture2D, 0, (int)GlDepthComponent24, ShadowMapSize, ShadowMapSize, 0, GlDepthComponent, GlFloat, (nint)0);
+        NativeMemory.InvokeVoid(this.gl.FnBindTexture, GlTexture2D, 0u);
+
+        NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlFramebuffer, sfb);
+        NativeMemory.InvokeVoid(this.gl.FnFramebufferTexture2D, GlFramebuffer, GlDepthAttachment, GlTexture2D, stex, 0);
+        if (this.gl.FnDrawBuffer != (nint)0) { NativeMemory.InvokeVoid(this.gl.FnDrawBuffer, GlNone); }
+        if (this.gl.FnReadBuffer != (nint)0) { NativeMemory.InvokeVoid(this.gl.FnReadBuffer, GlNone); }
+        uint st = NativeMemory.Invoke<uint>(this.gl.FnCheckFramebufferStatus, GlFramebuffer);
+        NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlFramebuffer, 0u);
+        if (st != GlFramebufferComplete) {
+            NativeMemory.InvokeVoid(this.gl.FnDeleteFramebuffers, 1, ref sfb);
+            NativeMemory.InvokeVoid(this.gl.FnDeleteTextures, 1, ref stex);
+            return;
+        }
+        this.shadowFbo = sfb;
+        this.shadowDepthTex = stex;
     }
 
     private uint CompileShader(uint stage, string src) {
@@ -480,20 +828,51 @@ public sealed class OpenGlRasterPipeline3D {
         NativeMemory.InvokeVoid(this.gl.FnGetProgramiv, pr, GlLinkStatus, ref ok);
         if (ok == 0) { NativeMemory.InvokeVoid(this.gl.FnDeleteProgram, pr); return false; }
         this.program = pr;
-        this.locVp = this.GetUni("uViewProj");
-        this.locModel = this.GetUni("uModel");
-        this.locLightDir = this.GetUni("uLightDir");
-        this.locCamPos = this.GetUni("uCamPos");
-        this.locLightColAmb = this.GetUni("uLightColAmb");
-        this.locPbrExpFlip = this.GetUni("uPbrExpFlip");
-        this.locAlbedo = this.GetUni("uAlbedo");
-        this.locTex = this.GetUni("uAlbedoTex");
+        this.locVp = this.GetUni(this.program, "uViewProj");
+        this.locLightVp = this.GetUni(this.program, "uLightViewProj");
+        this.locModel = this.GetUni(this.program, "uModel");
+        this.locLightDir = this.GetUni(this.program, "uLightDir");
+        this.locCamPos = this.GetUni(this.program, "uCamPos");
+        this.locLightColAmb = this.GetUni(this.program, "uLightColAmb");
+        this.locPbrExpFlip = this.GetUni(this.program, "uPbrExpFlip");
+        this.locAlbedo = this.GetUni(this.program, "uAlbedo");
+        this.locNormAoWeather = this.GetUni(this.program, "uNormAoWeather");
+        this.locHemiSky = this.GetUni(this.program, "uHemiSky");
+        this.locHemiGround = this.GetUni(this.program, "uHemiGround");
+        this.locShadowParams = this.GetUni(this.program, "uShadowParams");
+        this.locTex = this.GetUni(this.program, "uAlbedoTex");
+        this.locNormalTex = this.GetUni(this.program, "uNormalTex");
+        this.locOrmTex = this.GetUni(this.program, "uOrmTex");
+        this.locShadowTex = this.GetUni(this.program, "uShadowTex");
         return true;
     }
 
-    private int GetUni(string name) {
+    private bool CreateShadowShaderProgram() {
+        uint vs = this.CompileShader(GlVertexShader, BuildShadowGlsl330Vertex());
+        uint fs = this.CompileShader(GlFragmentShader, BuildShadowGlsl330Fragment());
+        if (vs == 0u || fs == 0u) {
+            if (vs != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteShader, vs); }
+            if (fs != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteShader, fs); }
+            return false;
+        }
+        uint pr = NativeMemory.Invoke<uint>(this.gl.FnCreateProgram);
+        NativeMemory.InvokeVoid(this.gl.FnAttachShader, pr, vs);
+        NativeMemory.InvokeVoid(this.gl.FnAttachShader, pr, fs);
+        NativeMemory.InvokeVoid(this.gl.FnLinkProgram, pr);
+        NativeMemory.InvokeVoid(this.gl.FnDeleteShader, vs);
+        NativeMemory.InvokeVoid(this.gl.FnDeleteShader, fs);
+        int ok = 0;
+        NativeMemory.InvokeVoid(this.gl.FnGetProgramiv, pr, GlLinkStatus, ref ok);
+        if (ok == 0) { NativeMemory.InvokeVoid(this.gl.FnDeleteProgram, pr); return false; }
+        this.shadowProgram = pr;
+        this.locShadowLightVp = this.GetUni(this.shadowProgram, "uLightViewProj");
+        this.locShadowModel = this.GetUni(this.shadowProgram, "uModel");
+        return true;
+    }
+
+    private int GetUni(uint prog, string name) {
         nint s = Marshal.StringToHGlobalUtf8(name);
-        int loc = NativeMemory.Invoke<int>(this.gl.FnGetUniformLocation, this.program, s);
+        int loc = NativeMemory.Invoke<int>(this.gl.FnGetUniformLocation, prog, s);
         Marshal.FreeHGlobal(s);
         return loc;
     }
@@ -530,7 +909,11 @@ public sealed class OpenGlRasterPipeline3D {
                 this.textures.Clear();
             }
             this.DestroyTargetsOnly();
+            if (this.shadowFbo != 0u) { uint sf = this.shadowFbo; NativeMemory.InvokeVoid(this.gl.FnDeleteFramebuffers, 1, ref sf); this.shadowFbo = 0u; }
+            if (this.shadowDepthTex != 0u) { uint st = this.shadowDepthTex; NativeMemory.InvokeVoid(this.gl.FnDeleteTextures, 1, ref st); this.shadowDepthTex = 0u; }
+            if (this.defaultFlatNormalTex != 0u) { uint fn = this.defaultFlatNormalTex; NativeMemory.InvokeVoid(this.gl.FnDeleteTextures, 1, ref fn); this.defaultFlatNormalTex = 0u; }
             if (this.defaultWhiteTex != 0u) { uint w = this.defaultWhiteTex; NativeMemory.InvokeVoid(this.gl.FnDeleteTextures, 1, ref w); this.defaultWhiteTex = 0u; }
+            if (this.shadowProgram != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteProgram, this.shadowProgram); this.shadowProgram = 0u; }
             if (this.program != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteProgram, this.program); this.program = 0u; }
         }
         this.ready = false;

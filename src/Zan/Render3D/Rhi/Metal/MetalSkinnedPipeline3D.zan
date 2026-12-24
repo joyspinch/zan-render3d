@@ -28,6 +28,12 @@ public sealed class MetalSkinnedMaterial3D {
     public float NormalStrength;
     public bool UseAlbedoTexture;
     public bool UseNormalTexture;
+    public bool UseOrmTexture;
+    public float AoStrength;
+    public float HemiSkyR;    public float HemiSkyG;    public float HemiSkyB;
+    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
+    public bool HemiEnabled;
+    public float RimStrength;
     public float Exposure;
     public bool FlipYForVulkanViewProj;
 
@@ -44,6 +50,12 @@ public sealed class MetalSkinnedMaterial3D {
         this.NormalStrength = 1.0f;
         this.UseAlbedoTexture = true;
         this.UseNormalTexture = true;
+        this.UseOrmTexture = true;
+        this.AoStrength = 1.0f;
+        this.HemiSkyR = 0.28f;    this.HemiSkyG = 0.34f;    this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.RimStrength = 0.0f;
         this.Exposure = 1.0f;
         this.FlipYForVulkanViewProj = true;
     }
@@ -66,6 +78,7 @@ public sealed class MetalSkinnedPipeline3D : IDisposable {
     private nint depthTex;
     private nint albedoTex;
     private nint normalTex;
+    private nint ormTex;
     private long cbBuf;
     private long bonesBuf;
     private nint cpuBonePalette;
@@ -237,6 +250,7 @@ public sealed class MetalSkinnedPipeline3D : IDisposable {
              + "  float4x4 uViewProj; float4x4 uModel;\n"
              + "  float4 uLightDirRough; float4 uCamPosMetal;\n"
              + "  float4 uLightColAmb; float4 uSkinFlags; float4 uExtra;\n"
+             + "  float4 uHemiSky; float4 uHemiGround;\n"
              + "};\n"
              + "struct PSIn {\n"
              + "  float4 svPos [[position]]; float3 wPos; float3 wNrm; float4 wTan; float2 uv; float4 col;\n"
@@ -268,7 +282,8 @@ public sealed class MetalSkinnedPipeline3D : IDisposable {
              + "fragment float4 PSMain(PSIn i [[stage_in]],\n"
              + "                       constant SkinCB& cb [[buffer(1)]],\n"
              + "                       texture2d<float> uAlbedoTex [[texture(0)]],\n"
-             + "                       texture2d<float> uNormalTex [[texture(1)]]) {\n"
+             + "                       texture2d<float> uNormalTex [[texture(1)]],\n"
+             + "                       texture2d<float> uOrmTex [[texture(2)]]) {\n"
              + "  constexpr sampler uLinearSamp(mag_filter::linear, min_filter::linear, address::repeat);\n"
              + "  float3 N = normalize(i.wNrm);\n"
              + "  if (cb.uSkinFlags.w > 0.5) {\n"
@@ -283,8 +298,15 @@ public sealed class MetalSkinnedPipeline3D : IDisposable {
              + "  float3 H = normalize(L + V);\n"
              + "  float ndl = max(dot(N, L), 0.0); float ndh = max(dot(N, H), 0.0);\n"
              + "  float ndv = max(dot(N, V), 0.001); float vdh = max(dot(V, H), 0.0);\n"
+             + "  float ao = 1.0;\n"
              + "  float rough = clamp(cb.uLightDirRough.w, 0.04, 1.0);\n"
              + "  float metal = clamp(cb.uCamPosMetal.w, 0.0, 1.0);\n"
+             + "  if (cb.uExtra.w > 0.5) {\n"
+             + "    float3 orm = uOrmTex.sample(uLinearSamp, i.uv).rgb;\n"
+             + "    ao = mix(1.0, orm.r, clamp(cb.uExtra.z, 0.0, 1.0));\n"
+             + "    rough = clamp(cb.uLightDirRough.w * orm.g, 0.04, 1.0);\n"
+             + "    metal = clamp(cb.uCamPosMetal.w * orm.b, 0.0, 1.0);\n"
+             + "  }\n"
              + "  float a = rough * rough; float a2 = a * a;\n"
              + "  float dT = ndh * ndh * (a2 - 1.0) + 1.0;\n"
              + "  float ndf = a2 / max(3.14159265 * dT * dT, 1e-7);\n"
@@ -299,7 +321,23 @@ public sealed class MetalSkinnedPipeline3D : IDisposable {
              + "  float3 F = f0 + (1.0 - f0) * (omv2 * omv2 * omv);\n"
              + "  float3 kD = (1.0 - F) * (1.0 - metal);\n"
              + "  float3 direct = (kD * baseCol + F * specSc) * cb.uLightColAmb.rgb * ndl;\n"
-             + "  float3 hdr = (direct + baseCol * cb.uLightColAmb.w) * max(cb.uExtra.x, 0.001);\n"
+             + "  float3 amb = baseCol * cb.uLightColAmb.w * ao;\n"
+             + "  if (cb.uHemiSky.w > 0.5) {\n"
+             + "    float hemiT = N.y * 0.5 + 0.5;\n"
+             + "    float3 hemiCol = mix(cb.uHemiGround.rgb, cb.uHemiSky.rgb, hemiT);\n"
+             + "    float3 R = reflect(-V, N);\n"
+             + "    float envT = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);\n"
+             + "    float3 envCol = mix(cb.uHemiGround.rgb * 0.7, cb.uHemiSky.rgb * 1.45, envT);\n"
+             + "    float3 envF = f0 + (max(float3(1.0 - rough), f0) - f0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);\n"
+             + "    amb += (baseCol * (1.0 - metal) * hemiCol + envF * envCol * (1.0 - rough * 0.65)) * ao;\n"
+             + "  }\n"
+             + "  float rimS = max(cb.uHemiGround.w, 0.0);\n"
+             + "  if (rimS > 0.001) {\n"
+             + "    float rim = pow(clamp(1.0 - ndv, 0.0, 1.0), 3.0) * rimS;\n"
+             + "    float3 rimCol = (cb.uHemiSky.w > 0.5) ? (cb.uHemiSky.rgb * 1.4 + cb.uLightColAmb.rgb * 0.35) : cb.uLightColAmb.rgb;\n"
+             + "    direct += rimCol * rim * ao;\n"
+             + "  }\n"
+             + "  float3 hdr = (direct + amb) * max(cb.uExtra.x, 0.001);\n"
              + "  float3 ldr = saturate((hdr * (2.51 * hdr + 0.03)) / (hdr * (2.43 * hdr + 0.59) + 0.14));\n"
              + "  return float4(ldr, i.col.a);\n"
              + "}\n";
@@ -373,13 +411,14 @@ public sealed class MetalSkinnedPipeline3D : IDisposable {
         try {
             NativeMemory.Write<uint>(px, 0xFFFFFFFFu);
             this.SetAlbedoTextureRgba8(1, 1, px);
+            this.SetOrmTextureRgba8(1, 1, px);
             NativeMemory.Write<byte>(px + (nint)0, (byte)128); NativeMemory.Write<byte>(px + (nint)1, (byte)128);
             NativeMemory.Write<byte>(px + (nint)2, (byte)255); NativeMemory.Write<byte>(px + (nint)3, (byte)255);
             this.SetNormalTextureRgba8(1, 1, px);
         } finally {
             NativeMemory.Free(px);
         }
-        if (this.albedoTex == (nint)0 || this.normalTex == (nint)0) {
+        if (this.albedoTex == (nint)0 || this.normalTex == (nint)0 || this.ormTex == (nint)0) {
             this.Dispose();
             return false;
         }
@@ -422,6 +461,10 @@ public sealed class MetalSkinnedPipeline3D : IDisposable {
 
     public bool SetNormalTextureRgba8(int texW, int texH, nint rgbaPtr) {
         return this.UploadTex(ref this.normalTex, texW, texH, rgbaPtr);
+    }
+
+    public bool SetOrmTextureRgba8(int texW, int texH, nint rgbaPtr) {
+        return this.UploadTex(ref this.ormTex, texW, texH, rgbaPtr);
     }
 
     private bool UploadTex(ref nint field, int texW, int texH, nint rgbaPtr) {
@@ -493,6 +536,12 @@ public sealed class MetalSkinnedPipeline3D : IDisposable {
             NativeMemory.At<float>(p, 47L) = mat.UseNormalTexture ? 1.0f : 0.0f;
             NativeMemory.At<float>(p, 48L) = mat.Exposure;
             NativeMemory.At<float>(p, 49L) = mat.FlipYForVulkanViewProj ? 1.0f : 0.0f;
+            NativeMemory.At<float>(p, 50L) = mat.AoStrength;
+            NativeMemory.At<float>(p, 51L) = mat.UseOrmTexture ? 1.0f : 0.0f;
+            NativeMemory.At<float>(p, 52L) = mat.HemiSkyR;    NativeMemory.At<float>(p, 53L) = mat.HemiSkyG;
+            NativeMemory.At<float>(p, 54L) = mat.HemiSkyB;    NativeMemory.At<float>(p, 55L) = mat.HemiEnabled ? 1.0f : 0.0f;
+            NativeMemory.At<float>(p, 56L) = mat.HemiGroundR; NativeMemory.At<float>(p, 57L) = mat.HemiGroundG;
+            NativeMemory.At<float>(p, 58L) = mat.HemiGroundB; NativeMemory.At<float>(p, 59L) = mat.RimStrength;
             upOk = this.mtl.UploadBuffer(this.cbBuf, p, 256L, 0L);
         } finally {
             NativeMemory.Free(p);
@@ -527,6 +576,7 @@ public sealed class MetalSkinnedPipeline3D : IDisposable {
                     NativeMemory.InvokeVoid(fnSend, enc, selSetFb, cbObj, 0UL, 1UL);
                     NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, this.albedoTex, 0UL);
                     NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, this.normalTex, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, this.ormTex, 2UL);
                     NativeMemory.InvokeVoid(fnSend, enc, selDrawIndexed, 3UL, (ulong)indexCount, 1UL, ibObj, 0UL);
                     NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
                     NativeMemory.InvokeVoid(fnSend, cb, selCommit);
@@ -568,6 +618,7 @@ public sealed class MetalSkinnedPipeline3D : IDisposable {
         }
         if (this.cpuBonePalette != (nint)0) { NativeMemory.Free(this.cpuBonePalette); this.cpuBonePalette = (nint)0; }
 #if (MACOS || IOS) && ARM64
+        if (this.ormTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.ormTex, selRelease); this.ormTex = (nint)0; }
         if (this.normalTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.normalTex, selRelease); this.normalTex = (nint)0; }
         if (this.albedoTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.albedoTex, selRelease); this.albedoTex = (nint)0; }
         if (this.depthTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.depthTex, selRelease); this.depthTex = (nint)0; }

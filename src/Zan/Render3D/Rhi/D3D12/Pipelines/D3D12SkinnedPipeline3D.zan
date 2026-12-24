@@ -27,6 +27,12 @@ public sealed class D3D12SkinnedMaterial3D {
     public float NormalStrength;
     public bool UseAlbedoTexture;
     public bool UseNormalTexture;
+    public bool UseOrmTexture;
+    public float AoStrength;
+    public float HemiSkyR;    public float HemiSkyG;    public float HemiSkyB;
+    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
+    public bool HemiEnabled;
+    public float RimStrength;
     public float Exposure;
     public bool FlipYForVulkanViewProj;
 
@@ -43,6 +49,12 @@ public sealed class D3D12SkinnedMaterial3D {
         this.NormalStrength = 1.0f;
         this.UseAlbedoTexture = true;
         this.UseNormalTexture = true;
+        this.UseOrmTexture = true;
+        this.AoStrength = 1.0f;
+        this.HemiSkyR = 0.28f;    this.HemiSkyG = 0.34f;    this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.RimStrength = 0.0f;
         this.Exposure = 1.0f;
         this.FlipYForVulkanViewProj = true;
     }
@@ -82,6 +94,7 @@ public sealed class D3D12SkinnedPipeline3D {
     private nint depthTex;
     private nint albedoTex;
     private nint normalTex;
+    private nint ormTex;
     private long cbBuf;
     private long bonesBuf;
     private long readbackBuf;
@@ -132,17 +145,18 @@ public sealed class D3D12SkinnedPipeline3D {
         this.ResetBonePaletteToIdentity();
         if (!this.UploadBonePalette()) { this.Dispose(); return false; }
 
-        // 默认 1x1 纯白 Albedo 与 1x1 平坦法线 (128, 128, 255, 255)
+        // 默认 1x1 纯白 Albedo/ORM 与 1x1 平坦法线 (128, 128, 255, 255)
         nint px = NativeMemory.Alloc(4);
         NativeMemory.Write<uint>(px, 0xFFFFFFFFu);
         bool okA = this.SetAlbedoTextureRgba8(1, 1, px);
+        bool okO = this.SetOrmTextureRgba8(1, 1, px);
         NativeMemory.Write<byte>(px + (nint)0, (byte)128);
         NativeMemory.Write<byte>(px + (nint)1, (byte)128);
         NativeMemory.Write<byte>(px + (nint)2, (byte)255);
         NativeMemory.Write<byte>(px + (nint)3, (byte)255);
         bool okN = this.SetNormalTextureRgba8(1, 1, px);
         NativeMemory.Free(px);
-        if (!okA || !okN) { this.Dispose(); return false; }
+        if (!okA || !okN || !okO) { this.Dispose(); return false; }
         return true;
     }
 
@@ -179,6 +193,10 @@ public sealed class D3D12SkinnedPipeline3D {
 
     public bool SetNormalTextureRgba8(int texWidth, int texHeight, nint rgbaPtr) {
         return this.UploadSrvTexture(1, ref this.normalTex, texWidth, texHeight, rgbaPtr);
+    }
+
+    public bool SetOrmTextureRgba8(int texWidth, int texHeight, nint rgbaPtr) {
+        return this.UploadSrvTexture(2, ref this.ormTex, texWidth, texHeight, rgbaPtr);
     }
 
     private bool UploadSrvTexture(int slotIdx, ref nint texField, int texW, int texH, nint rgbaPtr) {
@@ -283,6 +301,12 @@ public sealed class D3D12SkinnedPipeline3D {
         NativeMemory.At<float>(cbData, 47L) = mat.UseNormalTexture ? 1.0f : 0.0f;
         NativeMemory.At<float>(cbData, 48L) = mat.Exposure;
         NativeMemory.At<float>(cbData, 49L) = mat.FlipYForVulkanViewProj ? 1.0f : 0.0f;
+        NativeMemory.At<float>(cbData, 50L) = mat.AoStrength;
+        NativeMemory.At<float>(cbData, 51L) = mat.UseOrmTexture ? 1.0f : 0.0f;
+        NativeMemory.At<float>(cbData, 52L) = mat.HemiSkyR;    NativeMemory.At<float>(cbData, 53L) = mat.HemiSkyG;
+        NativeMemory.At<float>(cbData, 54L) = mat.HemiSkyB;    NativeMemory.At<float>(cbData, 55L) = mat.HemiEnabled ? 1.0f : 0.0f;
+        NativeMemory.At<float>(cbData, 56L) = mat.HemiGroundR; NativeMemory.At<float>(cbData, 57L) = mat.HemiGroundG;
+        NativeMemory.At<float>(cbData, 58L) = mat.HemiGroundB; NativeMemory.At<float>(cbData, 59L) = mat.RimStrength;
         if (!this.d3d.UploadBuffer(this.cbBuf, cbData, 256L, 0L)) { return false; }
 
         ulong vbGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(vbRes, 11), vbRes);
@@ -362,7 +386,7 @@ public sealed class D3D12SkinnedPipeline3D {
             this.width, this.height, this.readbackRowPitch);
     }
 
-    private static string BuildSkinnedPbrHlsl() {
+    public static string BuildSkinnedPbrHlsl() {
         return "cbuffer SkinCB : register(b0) {\n"
              + "  column_major float4x4 uViewProj;\n"
              + "  column_major float4x4 uModel;\n"
@@ -371,11 +395,14 @@ public sealed class D3D12SkinnedPipeline3D {
              + "  float4 uLightColAmb;\n"
              + "  float4 uSkinFlags;\n"
              + "  float4 uExtra;\n"
+             + "  float4 uHemiSky;\n"
+             + "  float4 uHemiGround;\n"
              + "};\n"
              + "struct BoneMat { column_major float4x4 m; };\n"
              + "StructuredBuffer<BoneMat> uBones : register(t0);\n"
              + "Texture2D<float4> uAlbedoTex : register(t1);\n"
              + "Texture2D<float4> uNormalTex : register(t2);\n"
+             + "Texture2D<float4> uOrmTex : register(t3);\n"
              + "SamplerState uLinearSamp : register(s0);\n"
              + "struct VSIn {\n"
              + "  float3 pos : POSITION;\n"
@@ -431,8 +458,15 @@ public sealed class D3D12SkinnedPipeline3D {
              + "  float ndh = max(dot(N, H), 0.0);\n"
              + "  float ndv = max(dot(N, V), 0.001);\n"
              + "  float vdh = max(dot(V, H), 0.0);\n"
+             + "  float ao = 1.0;\n"
              + "  float rough = clamp(uLightDirRough.w, 0.04, 1.0);\n"
              + "  float metal = clamp(uCamPosMetal.w, 0.0, 1.0);\n"
+             + "  if (uExtra.w > 0.5) {\n"
+             + "    float3 orm = uOrmTex.Sample(uLinearSamp, i.uv).rgb;\n"
+             + "    ao = lerp(1.0, orm.r, clamp(uExtra.z, 0.0, 1.0));\n"
+             + "    rough = clamp(uLightDirRough.w * orm.g, 0.04, 1.0);\n"
+             + "    metal = clamp(uCamPosMetal.w * orm.b, 0.0, 1.0);\n"
+             + "  }\n"
              + "  float a = rough * rough; float a2 = a * a;\n"
              + "  float dT = ndh * ndh * (a2 - 1.0) + 1.0;\n"
              + "  float ndf = a2 / max(3.14159265 * dT * dT, 1e-7);\n"
@@ -447,7 +481,23 @@ public sealed class D3D12SkinnedPipeline3D {
              + "  float3 F = f0 + (1.0 - f0) * (omv2 * omv2 * omv);\n"
              + "  float3 kD = (1.0 - F) * (1.0 - metal);\n"
              + "  float3 direct = (kD * baseCol + F * specSc) * uLightColAmb.rgb * ndl;\n"
-             + "  float3 hdr = (direct + baseCol * uLightColAmb.w) * max(uExtra.x, 0.001);\n"
+             + "  float3 amb = baseCol * uLightColAmb.w * ao;\n"
+             + "  if (uHemiSky.w > 0.5) {\n"
+             + "    float hemiT = N.y * 0.5 + 0.5;\n"
+             + "    float3 hemiCol = lerp(uHemiGround.rgb, uHemiSky.rgb, hemiT);\n"
+             + "    float3 R = reflect(-V, N);\n"
+             + "    float envT = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);\n"
+             + "    float3 envCol = lerp(uHemiGround.rgb * 0.7, uHemiSky.rgb * 1.45, envT);\n"
+             + "    float3 envF = f0 + (max(float3(1.0 - rough, 1.0 - rough, 1.0 - rough), f0) - f0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);\n"
+             + "    amb += (baseCol * (1.0 - metal) * hemiCol + envF * envCol * (1.0 - rough * 0.65)) * ao;\n"
+             + "  }\n"
+             + "  float rimS = max(uHemiGround.w, 0.0);\n"
+             + "  if (rimS > 0.001) {\n"
+             + "    float rim = pow(clamp(1.0 - ndv, 0.0, 1.0), 3.0) * rimS;\n"
+             + "    float3 rimCol = (uHemiSky.w > 0.5) ? (uHemiSky.rgb * 1.4 + uLightColAmb.rgb * 0.35) : uLightColAmb.rgb;\n"
+             + "    direct += rimCol * rim * ao;\n"
+             + "  }\n"
+             + "  float3 hdr = (direct + amb) * max(uExtra.x, 0.001);\n"
              + "  float3 ldr = saturate((hdr * (2.51 * hdr + 0.03)) / (hdr * (2.43 * hdr + 0.59) + 0.14));\n"
              + "  return float4(ldr, i.col.a);\n"
              + "}\n";
@@ -457,7 +507,7 @@ public sealed class D3D12SkinnedPipeline3D {
         nint dev = this.d3d.RawDevice;
         nint rng = NativeMemory.Alloc(20); NativeMemory.Fill(rng, 0, 20);
         NativeMemory.Write<uint>(rng + (nint)0, 0u); // SRV
-        NativeMemory.Write<uint>(rng + (nint)4, 2u); // 2 descriptors: t1 (Albedo) + t2 (Normal)
+        NativeMemory.Write<uint>(rng + (nint)4, 3u); // 3 descriptors: t1 (Albedo) + t2 (Normal) + t3 (ORM)
         NativeMemory.Write<uint>(rng + (nint)8, 1u); // base register t1
 
         nint rps = NativeMemory.Alloc(96); NativeMemory.Fill(rps, 0, 96);
@@ -509,7 +559,7 @@ public sealed class D3D12SkinnedPipeline3D {
         nint dev = this.d3d.RawDevice;
         this.rtvHeap = D3D12Helper.CreateDescHeap(dev, 2u, 1u, 0u);
         this.dsvHeap = D3D12Helper.CreateDescHeap(dev, 3u, 1u, 0u);
-        this.srvHeap = D3D12Helper.CreateDescHeap(dev, 0u, 2u, 1u);
+        this.srvHeap = D3D12Helper.CreateDescHeap(dev, 0u, 3u, 1u);
         if (this.rtvHeap == (nint)0 || this.dsvHeap == (nint)0 || this.srvHeap == (nint)0) { return false; }
         this.srvIncrement = NativeMemory.Invoke<uint>(D3D12Com.VtblSlot(dev, 15), dev, 0u);
         this.srvCpuBase = D3D12Helper.GetCpuDescHandle(this.srvHeap);
@@ -535,6 +585,7 @@ public sealed class D3D12SkinnedPipeline3D {
         }
         if (this.frameScratch != (nint)0) { NativeMemory.Free(this.frameScratch); this.frameScratch = (nint)0; }
         if (this.cpuBonePalette != (nint)0) { NativeMemory.Free(this.cpuBonePalette); this.cpuBonePalette = (nint)0; }
+        D3D12Com.Release(ref this.ormTex);
         D3D12Com.Release(ref this.normalTex);
         D3D12Com.Release(ref this.albedoTex);
         D3D12Com.Release(ref this.depthTex);
