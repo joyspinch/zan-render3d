@@ -45,6 +45,10 @@ public sealed class UniversalLighting3D {
     public float Ambient;
     public float Exposure;
     public float AlbedoR;   public float AlbedoG;   public float AlbedoB;
+    public float HemiSkyR;    public float HemiSkyG;    public float HemiSkyB;
+    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
+    public bool HemiEnabled;
+    public float WeatherStrength;
     public bool FlipYForVulkanViewProj; // true: 输入矩阵为 Vulkan 翻转 Y 投影（D3D12/Metal/SoftRaster 自动对齐）
 
     public UniversalLighting3D() {
@@ -62,6 +66,10 @@ public sealed class UniversalLighting3D {
         this.Ambient = 0.22f;
         this.Exposure = 1.0f;
         this.AlbedoR = 1.0f;    this.AlbedoG = 1.0f;    this.AlbedoB = 1.0f;
+        this.HemiSkyR = 0.28f;    this.HemiSkyG = 0.34f;    this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.WeatherStrength = 0.0f;
         this.FlipYForVulkanViewProj = true;
     }
 
@@ -136,13 +144,17 @@ public sealed class UniversalLighting3D {
 
 public sealed class UniversalDrawItem3D {
     public long MeshHandle;
-    public float[] ModelColMajor; // 16 floats，可为 null（默认使用帧级 ModelColMajor）
-    public long TextureHandle;    // 0 = 纯白默认纹理
+    public float[] ModelColMajor;     // 16 floats，可为 null（默认使用帧级 ModelColMajor）
+    public long TextureHandle;        // 0 = 纯白默认纹理
+    public long NormalTextureHandle;  // 0 = 平坦法线
+    public long OrmTextureHandle;     // 0 = 中性 ORM
     public float AlbedoR;
     public float AlbedoG;
     public float AlbedoB;
     public float Roughness;
     public float Metallic;
+    public float NormalScale;
+    public float AoStrength;
 
     public UniversalDrawItem3D() {
         this.AlbedoR = 1.0f;
@@ -150,6 +162,8 @@ public sealed class UniversalDrawItem3D {
         this.AlbedoB = 1.0f;
         this.Roughness = -1.0f; // <0 表示沿用帧级 Roughness
         this.Metallic = -1.0f;  // <0 表示沿用帧级 Metallic
+        this.NormalScale = 1.0f;
+        this.AoStrength = 1.0f;
     }
 }
 
@@ -1111,6 +1125,12 @@ public sealed class UniversalRenderer3D : IDisposable {
             ml.Metallic = u.Metallic >= 0.0f ? u.Metallic : l.Metallic;
             ml.Ambient = l.Ambient;     ml.Exposure = l.Exposure;
             ml.AlbedoR = u.AlbedoR;     ml.AlbedoG = u.AlbedoG;     ml.AlbedoB = u.AlbedoB;
+            ml.NormalScale = u.NormalScale;
+            ml.AoStrength = u.AoStrength;
+            ml.HemiSkyR = l.HemiSkyR;       ml.HemiSkyG = l.HemiSkyG;       ml.HemiSkyB = l.HemiSkyB;
+            ml.HemiGroundR = l.HemiGroundR; ml.HemiGroundG = l.HemiGroundG; ml.HemiGroundB = l.HemiGroundB;
+            ml.HemiEnabled = l.HemiEnabled;
+            ml.WeatherStrength = l.WeatherStrength;
             ml.FlipYForVulkanViewProj = l.FlipYForVulkanViewProj;
 
             it.VertexBuffer = e.GpuVb;
@@ -1118,6 +1138,8 @@ public sealed class UniversalRenderer3D : IDisposable {
             it.IndexBuffer = e.GpuIb;
             it.IndexCount = e.IndexCount;
             it.TextureHandle = u.TextureHandle;
+            it.NormalTextureHandle = u.NormalTextureHandle;
+            it.OrmTextureHandle = u.OrmTextureHandle;
             it.Lighting = ml;
             list.Add(it);
         }
@@ -1165,7 +1187,11 @@ public sealed class UniversalRenderer3D : IDisposable {
         int argb = unchecked((int)(0xFF000000u | ((uint)r8 << 16) | ((uint)g8 << 8) | (uint)b8));
         this.softRaster.Clear(argb);
         this.softRaster.ClearLights();
-        this.softRaster.Ambient = l.Ambient;
+        float softAmb = l.Ambient;
+        if (l.HemiEnabled) {
+            softAmb = softAmb + ((l.HemiSkyR + l.HemiSkyG + l.HemiSkyB) + (l.HemiGroundR + l.HemiGroundG + l.HemiGroundB)) / 12.0f;
+        }
+        this.softRaster.Ambient = softAmb;
         float lum = (l.LightR + l.LightG + l.LightB) / 3.0f;
         this.softRaster.AddDirectionalLight(l.LightDirX, l.LightDirY, l.LightDirZ, lum > 0.0f ? lum : 1.0f, 0.0f);
 

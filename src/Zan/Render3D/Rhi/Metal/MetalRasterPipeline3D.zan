@@ -26,6 +26,12 @@ public sealed class MetalRasterLighting3D {
     public float Ambient;
     public float Exposure;
     public float AlbedoR; public float AlbedoG; public float AlbedoB;
+    public float NormalScale;
+    public float AoStrength;
+    public float HemiSkyR; public float HemiSkyG; public float HemiSkyB;
+    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
+    public bool HemiEnabled;
+    public float WeatherStrength;
     public bool FlipYForVulkanViewProj; // true: 直接复用 Vulkan Y 翻转投影矩阵；false: 原生 Metal +Y 向上矩阵
 
     public MetalRasterLighting3D() {
@@ -40,6 +46,12 @@ public sealed class MetalRasterLighting3D {
         this.Ambient = 0.24f;
         this.Exposure = 1.0f;
         this.AlbedoR = 1.0f; this.AlbedoG = 1.0f; this.AlbedoB = 1.0f;
+        this.NormalScale = 1.0f;
+        this.AoStrength = 1.0f;
+        this.HemiSkyR = 0.28f; this.HemiSkyG = 0.34f; this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.WeatherStrength = 0.0f;
         this.FlipYForVulkanViewProj = true;
     }
 }
@@ -49,7 +61,9 @@ public sealed class MetalDrawItem3D {
     public int VertexCount;
     public long IndexBuffer;
     public int IndexCount;
-    public long TextureHandle; // 0 = 内置 1x1 纯白纹理
+    public long TextureHandle;       // 0 = 内置 1x1 纯白纹理
+    public long NormalTextureHandle; // 0 = 内置 1x1 平坦法线 (128,128,255,255)
+    public long OrmTextureHandle;    // 0 = 内置 1x1 中性 ORM (1,1,1)
     public MetalRasterLighting3D Lighting;
 }
 
@@ -60,8 +74,8 @@ internal sealed class MetalTexEntry {
 
 public sealed class MetalRasterPipeline3D : IDisposable {
     public const int VertexStrideBytes = 48; // pos(12) + normal(12) + uv(8) + color(16)
-    public const long InstanceStrideBytes = 96L; // uModel(64) + uAlbedoRough(16) + uMetalExp(16)
-    private const long FrameUniformBytes = 112L; // uViewProj(64) + uLightDirFlip(16) + uCamPos(16) + uLightColAmb(16)
+    public const long InstanceStrideBytes = 96L; // uModel(64) + uAlbedoRough(16) + uMetalExpNormAo(16)
+    private const long FrameUniformBytes = 144L; // uViewProj(64) + uLightDirFlip(16) + uCamPosWeather(16) + uLightColAmb(16) + uHemiSkyOn(16) + uHemiGround(16)
     // 保留旧常量以兼容调用方。此值只决定初始容量，RenderFrame 可按需扩容。
     public const int MaxDrawsPerFrame = RasterInstanceBuffer3D.InitialCapacity;
     private const int FastTexCap = 1024;
@@ -90,6 +104,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     private nint[] fastTexObjs;
     private long nextTexHandle = 1L;
     private long whiteTexHandle;
+    private long flatNormalTexHandle;
 
 #if (MACOS || IOS) && ARM64
     private static bool selsLoaded;
@@ -258,8 +273,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     public int Height { get { return this.height; } }
     internal nint ColorTextureObj { get { return this.colorTex; } }
 
-    // 与 VulkanRasterPipeline3D / D3D12RasterPipeline3D 数值等价的 MSL 2.x 纹理采样 Cook-Torrance GGX PBR + ACES Filmic 着色器。
-    // 帧级相机与光照常量绑定至 [[buffer(2)]]（112B），单实例 [[buffer(1)]] 精简为 96B（16B 对齐），单实例常量带宽压降 53.8%。
+    // MSL 2.x 完整 Cook-Torrance GGX PBR + 切线空间法线贴图(dfdx/dfdy Cotangent TBN) + 打包 ORM(AO/Roughness/Metallic) + 半球 IBL + ACES Filmic 着色器。
+    // 帧级相机与光照常量绑定至 [[buffer(2)]]（144B），单实例 [[buffer(1)]] 保持 96B（16B 对齐），复用末尾 8B 打包 NormalScale/AoStrength。
     public static string BuildPbrMslSource() {
         return "#include <metal_stdlib>\n"
              + "using namespace metal;\n"
@@ -272,13 +287,15 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "struct FrameUniforms {\n"
              + "  float4x4 uViewProj;\n"
              + "  float4 uLightDirFlip;\n"
-             + "  float4 uCamPos;\n"
+             + "  float4 uCamPosWeather;\n"
              + "  float4 uLightColAmb;\n"
+             + "  float4 uHemiSkyOn;\n"
+             + "  float4 uHemiGround;\n"
              + "};\n"
              + "struct InstanceData {\n"
              + "  float4x4 uModel;\n"
              + "  float4 uAlbedoRough;\n"
-             + "  float4 uMetalExp;\n"
+             + "  float4 uMetalExpNormAo;\n"
              + "};\n"
              + "struct VSOut {\n"
              + "  float4 svPos [[position]];\n"
@@ -286,6 +303,9 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  float4 camPosMetal [[flat]];\n"
              + "  float4 lightColAmb [[flat]];\n"
              + "  float4 tintExposure [[flat]];\n"
+             + "  float4 normAoWeather [[flat]];\n"
+             + "  float4 hemiSky [[flat]];\n"
+             + "  float4 hemiGround [[flat]];\n"
              + "  float3 wPos;\n"
              + "  float3 wNrm;\n"
              + "  float2 uv;\n"
@@ -307,15 +327,52 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  o.uv = float2(v.uv);\n"
              + "  o.col = float4(v.col);\n"
              + "  o.lightDirRough = float4(frame.uLightDirFlip.xyz, cb.uAlbedoRough.w);\n"
-             + "  o.camPosMetal = float4(frame.uCamPos.xyz, cb.uMetalExp.x);\n"
+             + "  o.camPosMetal = float4(frame.uCamPosWeather.xyz, cb.uMetalExpNormAo.x);\n"
              + "  o.lightColAmb = frame.uLightColAmb;\n"
-             + "  o.tintExposure = float4(cb.uAlbedoRough.rgb, cb.uMetalExp.y);\n"
+             + "  o.tintExposure = float4(cb.uAlbedoRough.rgb, cb.uMetalExpNormAo.y);\n"
+             + "  o.normAoWeather = float4(cb.uMetalExpNormAo.z, cb.uMetalExpNormAo.w, frame.uCamPosWeather.w, frame.uHemiSkyOn.w);\n"
+             + "  o.hemiSky = frame.uHemiSkyOn;\n"
+             + "  o.hemiGround = frame.uHemiGround;\n"
              + "  return o;\n"
              + "}\n"
              + "fragment float4 PSMain(VSOut i [[stage_in]],\n"
-             + "                       texture2d<float> uAlbedoTex [[texture(0)]]) {\n"
+             + "                       texture2d<float> uAlbedoTex [[texture(0)]],\n"
+             + "                       texture2d<float> uNormalTex [[texture(1)]],\n"
+             + "                       texture2d<float> uOrmTex [[texture(2)]]) {\n"
              + "  constexpr sampler uLinearSamp(mag_filter::linear, min_filter::linear, address::repeat);\n"
              + "  float3 N = normalize(i.wNrm);\n"
+             + "  float normScale = i.normAoWeather.x;\n"
+             + "  if (normScale > 0.001) {\n"
+             + "    float3 tn = uNormalTex.sample(uLinearSamp, i.uv).xyz * 2.0 - 1.0;\n"
+             + "    if (abs(tn.x) + abs(tn.y) > 0.015) {\n"
+             + "      float3 dp1 = dfdx(i.wPos);\n"
+             + "      float3 dp2 = dfdy(i.wPos);\n"
+             + "      float2 duv1 = dfdx(i.uv);\n"
+             + "      float2 duv2 = dfdy(i.uv);\n"
+             + "      float3 dp2perp = cross(dp2, N);\n"
+             + "      float3 dp1perp = cross(N, dp1);\n"
+             + "      float3 T = dp2perp * duv1.x + dp1perp * duv2.x;\n"
+             + "      float3 B = dp2perp * duv1.y + dp1perp * duv2.y;\n"
+             + "      float invMax = rsqrt(max(dot(T, T), dot(B, B)) + 1e-8);\n"
+             + "      if (invMax < 1e4) {\n"
+             + "        tn.xy *= normScale;\n"
+             + "        N = normalize(T * (tn.x * invMax) + B * (tn.y * invMax) + N * max(tn.z, 0.05));\n"
+             + "      }\n"
+             + "    }\n"
+             + "  }\n"
+             + "  float4 texCol = uAlbedoTex.sample(uLinearSamp, i.uv);\n"
+             + "  float3 orm = uOrmTex.sample(uLinearSamp, i.uv).rgb;\n"
+             + "  float ao = mix(1.0, orm.r, clamp(i.normAoWeather.y, 0.0, 1.0));\n"
+             + "  float rough = clamp(i.lightDirRough.w * orm.g, 0.04, 1.0);\n"
+             + "  float metal = clamp(i.camPosMetal.w * orm.b, 0.0, 1.0);\n"
+             + "  float3 baseCol = i.col.rgb * texCol.rgb * i.tintExposure.rgb;\n"
+             + "  float weather = i.normAoWeather.z;\n"
+             + "  if (weather > 0.001) {\n"
+             + "    float upMask = smoothstep(0.55, 0.92, N.y) * clamp(weather, 0.0, 1.0);\n"
+             + "    float3 mossTint = float3(0.24, 0.31, 0.21);\n"
+             + "    baseCol = mix(baseCol, baseCol * 0.55 + mossTint * 0.45, upMask * (1.0 - metal) * 0.45);\n"
+             + "    rough = clamp(rough + upMask * 0.18, 0.04, 1.0);\n"
+             + "  }\n"
              + "  float3 L = normalize(i.lightDirRough.xyz);\n"
              + "  float3 V = normalize(i.camPosMetal.xyz - i.wPos);\n"
              + "  float3 H = normalize(L + V);\n"
@@ -323,8 +380,6 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  float ndh = max(dot(N, H), 0.0);\n"
              + "  float ndv = max(dot(N, V), 0.001);\n"
              + "  float vdh = max(dot(V, H), 0.0);\n"
-             + "  float rough = clamp(i.lightDirRough.w, 0.04, 1.0);\n"
-             + "  float metal = clamp(i.camPosMetal.w, 0.0, 1.0);\n"
              + "  float a = rough * rough;\n"
              + "  float a2 = a * a;\n"
              + "  float dT = ndh * ndh * (a2 - 1.0) + 1.0;\n"
@@ -334,15 +389,26 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  float gv = ndv / (ndv * (1.0 - k) + k);\n"
              + "  float gl = ndl / (ndl * (1.0 - k) + k);\n"
              + "  float specSc = (ndf * gv * gl) / max(4.0 * ndv * ndl, 0.001);\n"
-             + "  float4 texCol = uAlbedoTex.sample(uLinearSamp, i.uv);\n"
-             + "  float3 baseCol = i.col.rgb * texCol.rgb * i.tintExposure.rgb;\n"
              + "  float3 f0 = mix(float3(0.04, 0.04, 0.04), baseCol, metal);\n"
              + "  float omv = 1.0 - vdh;\n"
              + "  float omv2 = omv * omv;\n"
              + "  float3 F = f0 + (1.0 - f0) * (omv2 * omv2 * omv);\n"
              + "  float3 kD = (1.0 - F) * (1.0 - metal);\n"
              + "  float3 direct = (kD * baseCol + F * specSc) * i.lightColAmb.rgb * ndl;\n"
-             + "  float3 hdr = (direct + baseCol * i.lightColAmb.w) * max(i.tintExposure.w, 0.001);\n"
+             + "  float3 ambTerm = baseCol * i.lightColAmb.w * ao;\n"
+             + "  if (i.normAoWeather.w > 0.5) {\n"
+             + "    float up = N.y * 0.5 + 0.5;\n"
+             + "    float3 hemiDiff = mix(i.hemiGround.rgb, i.hemiSky.rgb, up);\n"
+             + "    float3 R = reflect(-V, N);\n"
+             + "    float rUp = R.y * 0.5 + 0.5;\n"
+             + "    float3 hemiSpec = mix(i.hemiGround.rgb * 0.65, i.hemiSky.rgb * 1.25, rUp);\n"
+             + "    float omNdv = 1.0 - ndv;\n"
+             + "    float omNdv2 = omNdv * omNdv;\n"
+             + "    float3 Fenv = f0 + (max(float3(1.0 - rough), f0) - f0) * (omNdv2 * omNdv2 * omNdv);\n"
+             + "    float specFade = (1.0 - rough) * (1.0 - rough);\n"
+             + "    ambTerm = (baseCol * (1.0 - metal) * (i.lightColAmb.w + hemiDiff) + Fenv * hemiSpec * (0.22 + 0.78 * specFade)) * ao;\n"
+             + "  }\n"
+             + "  float3 hdr = (direct + ambTerm) * max(i.tintExposure.w, 0.001);\n"
              + "  float3 ldr = saturate((hdr * (2.51 * hdr + 0.03)) / (hdr * (2.43 * hdr + 0.59) + 0.14));\n"
              + "  return float4(ldr, i.col.a * texCol.a);\n"
              + "}\n";
@@ -429,7 +495,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
             if (!stageOk) { this.Dispose(); }
         }
 
-        this.regionScratch = NativeMemory.Alloc(160);
+        this.regionScratch = NativeMemory.Alloc(256);
         this.cbRing = new RasterInstanceBuffer3D[CbRing];
         this.cbFence = new nint[CbRing];
         this.cbIdx = 0;
@@ -449,10 +515,12 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         try {
             NativeMemory.Write<uint>(whitePx, 0xFFFFFFFFu);
             this.whiteTexHandle = this.CreateTextureRgba8(1, 1, whitePx);
+            NativeMemory.Write<uint>(whitePx, 0xFFFF8080u);
+            this.flatNormalTexHandle = this.CreateTextureRgba8(1, 1, whitePx);
         } finally {
             NativeMemory.Free(whitePx);
         }
-        if (this.whiteTexHandle == 0L) { this.Dispose(); return false; }
+        if (this.whiteTexHandle == 0L || this.flatNormalTexHandle == 0L) { this.Dispose(); return false; }
         return true;
 #else
         return false;
@@ -505,7 +573,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     }
 
     public void DestroyTexture(long texHandle) {
-        if (texHandle == 0L || texHandle == this.whiteTexHandle || this.textures == null) { return; }
+        if (texHandle == 0L || texHandle == this.whiteTexHandle || texHandle == this.flatNormalTexHandle || this.textures == null) { return; }
         MetalTexEntry te;
         if (!this.textures.TryGetValue(texHandle, out te) || te == null) { return; }
         this.textures.Remove(texHandle);
@@ -517,19 +585,28 @@ public sealed class MetalRasterPipeline3D : IDisposable {
 
     [AlwaysInline]
     private nint ResolveTexObj(long texHandle) {
-        long h = texHandle != 0L ? texHandle : this.whiteTexHandle;
+        return this.ResolveTexObjWithFallback(texHandle, this.whiteTexHandle);
+    }
+
+    [AlwaysInline]
+    private nint ResolveNormalTexObj(long texHandle) {
+        return this.ResolveTexObjWithFallback(texHandle, this.flatNormalTexHandle);
+    }
+
+    [AlwaysInline]
+    private nint ResolveTexObjWithFallback(long texHandle, long fallbackHandle) {
+        long h = texHandle != 0L ? texHandle : fallbackHandle;
         if (h > 0L && h < (long)FastTexCap) {
             nint fast = this.fastTexObjs[(int)h];
             if (fast != (nint)0) { return fast; }
         }
         MetalTexEntry te = null;
         if (this.textures != null && this.textures.TryGetValue(h, out te) && te != null) { return te.TexObj; }
-        long wh = this.whiteTexHandle;
-        if (wh > 0L && wh < (long)FastTexCap) {
-            nint fastW = this.fastTexObjs[(int)wh];
-            if (fastW != (nint)0) { return fastW; }
+        if (fallbackHandle > 0L && fallbackHandle < (long)FastTexCap) {
+            nint fastF = this.fastTexObjs[(int)fallbackHandle];
+            if (fastF != (nint)0) { return fastF; }
         }
-        if (this.textures != null && this.textures.TryGetValue(wh, out te) && te != null) { return te.TexObj; }
+        if (this.textures != null && this.textures.TryGetValue(fallbackHandle, out te) && te != null) { return te.TexObj; }
         return (nint)0;
     }
 
@@ -546,8 +623,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         NativeMemory.At<float>(p, 19L) = l.Roughness;
         NativeMemory.At<float>(p, 20L) = l.Metallic;
         NativeMemory.At<float>(p, 21L) = l.Exposure;
-        NativeMemory.At<float>(p, 22L) = 0.0f;
-        NativeMemory.At<float>(p, 23L) = 0.0f;
+        NativeMemory.At<float>(p, 22L) = l.NormalScale;
+        NativeMemory.At<float>(p, 23L) = l.AoStrength;
     }
 
     private static void WriteFrameUniforms(nint p, MetalRasterLighting3D l) {
@@ -563,11 +640,19 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         NativeMemory.At<float>(p, 20L) = l.CamPosX;
         NativeMemory.At<float>(p, 21L) = l.CamPosY;
         NativeMemory.At<float>(p, 22L) = l.CamPosZ;
-        NativeMemory.At<float>(p, 23L) = 0.0f;
+        NativeMemory.At<float>(p, 23L) = l.WeatherStrength;
         NativeMemory.At<float>(p, 24L) = l.LightR;
         NativeMemory.At<float>(p, 25L) = l.LightG;
         NativeMemory.At<float>(p, 26L) = l.LightB;
         NativeMemory.At<float>(p, 27L) = l.Ambient;
+        NativeMemory.At<float>(p, 28L) = l.HemiSkyR;
+        NativeMemory.At<float>(p, 29L) = l.HemiSkyG;
+        NativeMemory.At<float>(p, 30L) = l.HemiSkyB;
+        NativeMemory.At<float>(p, 31L) = l.HemiEnabled ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 32L) = l.HemiGroundR;
+        NativeMemory.At<float>(p, 33L) = l.HemiGroundG;
+        NativeMemory.At<float>(p, 34L) = l.HemiGroundB;
+        NativeMemory.At<float>(p, 35L) = 0.0f;
     }
 
     [AlwaysInline]
@@ -577,7 +662,10 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         if (a.FlipYForVulkanViewProj != b.FlipYForVulkanViewProj ||
             a.LightDirX != b.LightDirX || a.LightDirY != b.LightDirY || a.LightDirZ != b.LightDirZ ||
             a.CamPosX != b.CamPosX || a.CamPosY != b.CamPosY || a.CamPosZ != b.CamPosZ ||
-            a.LightR != b.LightR || a.LightG != b.LightG || a.LightB != b.LightB || a.Ambient != b.Ambient) {
+            a.LightR != b.LightR || a.LightG != b.LightG || a.LightB != b.LightB || a.Ambient != b.Ambient ||
+            a.WeatherStrength != b.WeatherStrength || a.HemiEnabled != b.HemiEnabled ||
+            a.HemiSkyR != b.HemiSkyR || a.HemiSkyG != b.HemiSkyG || a.HemiSkyB != b.HemiSkyB ||
+            a.HemiGroundR != b.HemiGroundR || a.HemiGroundG != b.HemiGroundG || a.HemiGroundB != b.HemiGroundB) {
             return false;
         }
         float[] va = a.ViewProjColMajor;
@@ -640,6 +728,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                 NativeMemory.InvokeVoid(fnSend, enc, selSetDss, this.depthStencilState);
                 NativeMemory.InvokeVoid(fnSend, enc, selSetCullMode, 0UL);
                 nint lastTex = (nint)0;
+                nint lastNormTex = (nint)0;
+                nint lastOrmTex = (nint)0;
                 nint lastVb = (nint)0;
                 bool cbBound = false;
                 bool frameBound = false;
@@ -672,11 +762,22 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                         NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, texObj, 0UL);
                         lastTex = texObj;
                     }
+                    nint normObj = this.ResolveNormalTexObj(it.NormalTextureHandle);
+                    if (normObj != (nint)0 && normObj != lastNormTex) {
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, normObj, 1UL);
+                        lastNormTex = normObj;
+                    }
+                    nint ormObj = this.ResolveTexObj(it.OrmTextureHandle);
+                    if (ormObj != (nint)0 && ormObj != lastOrmTex) {
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, ormObj, 2UL);
+                        lastOrmTex = ormObj;
+                    }
                     // 仅合并相邻且绑定与帧常量完全一致的实例，保持绘制顺序和无效项的边界。
                     int end = i + 1;
                     while (end < drawCount) {
                         MetalDrawItem3D next = items[end];
                         if (next == null || next.Lighting == null || next.TextureHandle != it.TextureHandle ||
+                            next.NormalTextureHandle != it.NormalTextureHandle || next.OrmTextureHandle != it.OrmTextureHandle ||
                             next.VertexBuffer != it.VertexBuffer || next.VertexCount != it.VertexCount ||
                             next.IndexBuffer != it.IndexBuffer || next.IndexCount != it.IndexCount ||
                             !SameFrameUniforms(it.Lighting, next.Lighting)) { break; }
@@ -768,6 +869,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
 #endif
         if (this.regionScratch != (nint)0) { NativeMemory.Free(this.regionScratch); this.regionScratch = (nint)0; }
         this.whiteTexHandle = 0L;
+        this.flatNormalTexHandle = 0L;
         this.ready = false;
     }
 }
