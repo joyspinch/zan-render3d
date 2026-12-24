@@ -1,10 +1,9 @@
-// MetalCsmPipeline3D.zan: 纯 Zan Apple Metal 2.x 原生 3-级联阴影图集（3-Cascade CSM）+ 硬件实例化 PBR 管线（零 C 胶水）。
-// 对齐 VulkanCsmPipeline3D 与 D3D12CsmPipeline3D，Apple Silicon (macOS / iOS arm64) 运行，全平台开放 MSL 2.x 与切分矩阵检验。
+// MetalCsmPipeline3D.zan: 纯 Zan Apple Metal 2.x 原生 3-级联阴影图集（3-Cascade CSM）+ 硬件实例化/GPU-Driven PBR 管线（零 C 胶水）。
+// 对齐 VulkanCsmPipeline3D 与 D3D12CsmPipeline3D，Apple Silicon (macOS / iOS arm64) 全速原生运行，全平台开放 MSL 2.x 与切分矩阵检验。
 
 using System;
+using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.D3D12.Pipelines;
-using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.Metal;
 
@@ -27,6 +26,7 @@ internal sealed class MetalCsmScene3D {
     public float ShadowStrength;
     public float Exposure;
     public bool EnableShadows;
+    public bool FlipYForVulkanViewProj;
 
     public MetalCsmScene3D() {
         this.ViewProjColMajor   = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
@@ -41,26 +41,232 @@ internal sealed class MetalCsmScene3D {
         this.Ambient = 0.22f; this.Roughness = 0.45f; this.Metallic = 0.08f;
         this.ShadowBias = 0.0020f; this.ShadowStrength = 0.84f; this.Exposure = 1.0f;
         this.EnableShadows = true;
+        this.FlipYForVulkanViewProj = true;
+    }
+
+    public void ComputeCascadeSplitsAndMatrices(
+        float camPosX, float camPosY, float camPosZ,
+        float camFwdX, float camFwdY, float camFwdZ,
+        float fovYRad, float aspect, float nearPlane, float farPlane,
+        float lambda, int cascadeTileSize) {
+        this.CamPosX = camPosX;
+        this.CamPosY = camPosY;
+        this.CamPosZ = camPosZ;
+        PixelTransfer3D.ComputeCascadeSplitsAndMatrices(
+            this.LightDirX, this.LightDirY, this.LightDirZ,
+            camPosX, camPosY, camPosZ,
+            camFwdX, camFwdY, camFwdZ,
+            fovYRad, aspect, nearPlane, farPlane,
+            lambda, cascadeTileSize,
+            ref this.CascadeVp0ColMajor, ref this.CascadeVp1ColMajor, ref this.CascadeVp2ColMajor,
+            out this.CamForwardX, out this.CamForwardY, out this.CamForwardZ,
+            out this.Split0, out this.Split1, out this.Split2);
     }
 }
 
-public sealed class MetalCsmPipeline3D {
+public sealed class MetalCsmPipeline3D : IDisposable {
+    public const int VertexStrideBytes = 48;
+    public const int InstanceStrideBytes = 80;
     public const int CascadeCount = 3;
+    public const int MaxInstances = 65536;
+    private const int CbRing = 3;
+    private const int CbSlotBytes = 512;
 
     private MetalDevice3D mtl;
     private int width;
     private int height;
     private int cascadeTileSize;
+    private int atlasWidth;
+    private int maxInstCap;
     private bool ready;
+
+    private nint library;
+    private nint shadowPso;
+    private nint litPso;
+    private nint depthStencilState;
+    private nint shadowAtlasTex;
+    private nint colorTex;
+    private nint mainDepthTex;
+    private long cbBuf;
+    private long cascadeIdxBuf;
+    private long instanceBuf;
+    private long readbackBuf;
+    private nint vpScratch;
+    private nint[] cbFence;
+    private int cbIdx;
+
+#if (MACOS || IOS) && ARM64
+    private static bool selsLoaded;
+    private static nint fnSend;
+    private static nint fnGetClass;
+    private static nint fnSelReg;
+    private static nint fnPoolPush;
+    private static nint fnPoolPop;
+    private static nint clsNsString;
+    private static nint clsTexDesc;
+    private static nint clsRpd;
+    private static nint clsDsd;
+    private static nint clsPassDesc;
+
+    private static nint selAlloc;
+    private static nint selInit;
+    private static nint selRelease;
+    private static nint selRetain;
+    private static nint selStringUtf8;
+    private static nint selNewLibSrc;
+    private static nint selNewFuncName;
+    private static nint selSetVertexFunc;
+    private static nint selSetFragFunc;
+    private static nint selColorAtts;
+    private static nint selObjAtIdx;
+    private static nint selSetPixelFmt;
+    private static nint selSetDepthFmt;
+    private static nint selNewPso;
+    private static nint selSetDepthCmp;
+    private static nint selSetDepthWrite;
+    private static nint selNewDss;
+    private static nint selTex2DDesc;
+    private static nint selSetUsage;
+    private static nint selSetStorageMode;
+    private static nint selNewTex;
+    private static nint selRenderPassDesc;
+    private static nint selSetTexture;
+    private static nint selSetLoadAction;
+    private static nint selSetStoreAction;
+    private static nint selSetClearColor;
+    private static nint selDepthAtt;
+    private static nint selSetClearDepth;
+    private static nint selCmdBuffer;
+    private static nint selRenderEncoder;
+    private static nint selBlitEncoder;
+    private static nint selCopyTexToBuf;
+    private static nint selSetPso;
+    private static nint selSetDss;
+    private static nint selSetCullMode;
+    private static nint selSetDepthBias;
+    private static nint selSetViewport;
+    private static nint selSetScissorRect;
+    private static nint selSetVb;
+    private static nint selSetFb;
+    private static nint selSetFragTex;
+    private static nint selDrawIndexedInst;
+    private static nint selDrawIndexedIndirect;
+    private static nint selEndEncoding;
+    private static nint selCommit;
+    private static nint selWaitCompleted;
+
+    private static nint RegSel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnSelReg, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static nint GetCls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnGetClass, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static nint MakeNsString(string text) {
+        nint p = Marshal.StringToHGlobalUtf8(text);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnSend, clsNsString, selStringUtf8, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static bool LoadSelectors() {
+        if (selsLoaded) { return fnSend != (nint)0 && clsRpd != (nint)0; }
+        selsLoaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objc == (nint)0) { return false; }
+        fnSend = Interop.Symbol(objc, "objc_msgSend");
+        fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnSend == (nint)0 || fnGetClass == (nint)0 || fnSelReg == (nint)0) { return false; }
+        clsNsString = GetCls("NSString");
+        clsTexDesc = GetCls("MTLTextureDescriptor");
+        clsRpd = GetCls("MTLRenderPipelineDescriptor");
+        clsDsd = GetCls("MTLDepthStencilDescriptor");
+        clsPassDesc = GetCls("MTLRenderPassDescriptor");
+        if (clsNsString == (nint)0 || clsTexDesc == (nint)0 || clsRpd == (nint)0 || clsDsd == (nint)0 || clsPassDesc == (nint)0) {
+            return false;
+        }
+        selAlloc = RegSel("alloc");
+        selInit = RegSel("init");
+        selRelease = RegSel("release");
+        selRetain = RegSel("retain");
+        selStringUtf8 = RegSel("stringWithUTF8String:");
+        selNewLibSrc = RegSel("newLibraryWithSource:options:error:");
+        selNewFuncName = RegSel("newFunctionWithName:");
+        selSetVertexFunc = RegSel("setVertexFunction:");
+        selSetFragFunc = RegSel("setFragmentFunction:");
+        selColorAtts = RegSel("colorAttachments");
+        selObjAtIdx = RegSel("objectAtIndexedSubscript:");
+        selSetPixelFmt = RegSel("setPixelFormat:");
+        selSetDepthFmt = RegSel("setDepthAttachmentPixelFormat:");
+        selNewPso = RegSel("newRenderPipelineStateWithDescriptor:error:");
+        selSetDepthCmp = RegSel("setDepthCompareFunction:");
+        selSetDepthWrite = RegSel("setDepthWriteEnabled:");
+        selNewDss = RegSel("newDepthStencilStateWithDescriptor:");
+        selTex2DDesc = RegSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
+        selSetUsage = RegSel("setUsage:");
+        selSetStorageMode = RegSel("setStorageMode:");
+        selNewTex = RegSel("newTextureWithDescriptor:");
+        selRenderPassDesc = RegSel("renderPassDescriptor");
+        selSetTexture = RegSel("setTexture:");
+        selSetLoadAction = RegSel("setLoadAction:");
+        selSetStoreAction = RegSel("setStoreAction:");
+        selSetClearColor = RegSel("setClearColor:");
+        selDepthAtt = RegSel("depthAttachment");
+        selSetClearDepth = RegSel("setClearDepth:");
+        selCmdBuffer = RegSel("commandBuffer");
+        selRenderEncoder = RegSel("renderCommandEncoderWithDescriptor:");
+        selBlitEncoder = RegSel("blitCommandEncoder");
+        selCopyTexToBuf = RegSel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:");
+        selSetPso = RegSel("setRenderPipelineState:");
+        selSetDss = RegSel("setDepthStencilState:");
+        selSetCullMode = RegSel("setCullMode:");
+        selSetDepthBias = RegSel("setDepthBias:slopeScale:clamp:");
+        selSetViewport = RegSel("setViewport:");
+        selSetScissorRect = RegSel("setScissorRect:");
+        selSetVb = RegSel("setVertexBuffer:offset:atIndex:");
+        selSetFb = RegSel("setFragmentBuffer:offset:atIndex:");
+        selSetFragTex = RegSel("setFragmentTexture:atIndex:");
+        selDrawIndexedInst = RegSel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:");
+        selDrawIndexedIndirect = RegSel("drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:");
+        selEndEncoding = RegSel("endEncoding");
+        selCommit = RegSel("commit");
+        selWaitCompleted = RegSel("waitUntilCompleted");
+        return true;
+    }
+#endif
 
     public MetalCsmPipeline3D(MetalDevice3D device) {
         this.mtl = device;
+        this.cbFence = new nint[CbRing];
     }
 
     public bool IsReady { get { return this.ready; } }
     public int Width { get { return this.width; } }
     public int Height { get { return this.height; } }
     public int CascadeTileSize { get { return this.cascadeTileSize; } }
+    public int ShadowAtlasWidth { get { return this.atlasWidth; } }
+    public int MaxCapacity { get { return this.maxInstCap; } }
+    internal nint ColorTextureObj { get { return this.colorTex; } }
+    internal nint DepthTextureObj { get { return this.mainDepthTex; } }
 
     public static string BuildCsmMsl() {
         return "#include <metal_stdlib>\n"
@@ -135,12 +341,401 @@ public sealed class MetalCsmPipeline3D {
     }
 
     public bool Initialize(int targetWidth, int targetHeight, int tileRes) {
+        return this.Initialize(targetWidth, targetHeight, tileRes, 16384);
+    }
+
+    public bool Initialize(int targetWidth, int targetHeight, int tileRes, int maxInstanceCapacity) {
+#if (MACOS || IOS) && ARM64
+        if (this.mtl == null || !this.mtl.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
+        if (!LoadSelectors()) { return false; }
+        this.Dispose();
+
+        this.width = targetWidth;
+        this.height = targetHeight;
+        this.cascadeTileSize = tileRes >= 256 ? tileRes : 1024;
+        if (this.cascadeTileSize > 4096) { this.cascadeTileSize = 4096; }
+        this.atlasWidth = this.cascadeTileSize * CascadeCount;
+        this.maxInstCap = maxInstanceCapacity > 0 ? maxInstanceCapacity : 16384;
+        if (this.maxInstCap > MaxInstances) { this.maxInstCap = MaxInstances; }
+
+        nint dev = this.mtl.RawDevice;
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint shVs = (nint)0;
+        nint ltVs = (nint)0;
+        nint ltFs = (nint)0;
+        nint shDesc = (nint)0;
+        nint ltDesc = (nint)0;
+        nint dsd = (nint)0;
+        try {
+            nint err = (nint)0;
+            this.library = NativeMemory.Invoke<nint>(fnSend, dev, selNewLibSrc, MakeNsString(BuildCsmMsl()), (nint)0, ref err);
+            if (this.library == (nint)0) { return false; }
+
+            shVs = NativeMemory.Invoke<nint>(fnSend, this.library, selNewFuncName, MakeNsString("CsmShadowVS"));
+            ltVs = NativeMemory.Invoke<nint>(fnSend, this.library, selNewFuncName, MakeNsString("CsmLitVS"));
+            ltFs = NativeMemory.Invoke<nint>(fnSend, this.library, selNewFuncName, MakeNsString("CsmLitFS"));
+
+            shDesc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsRpd, selAlloc), selInit);
+            NativeMemory.InvokeVoid(fnSend, shDesc, selSetVertexFunc, shVs);
+            NativeMemory.InvokeVoid(fnSend, shDesc, selSetDepthFmt, 252UL);
+            nint shErr = (nint)0;
+            this.shadowPso = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, shDesc, ref shErr);
+
+            ltDesc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsRpd, selAlloc), selInit);
+            NativeMemory.InvokeVoid(fnSend, ltDesc, selSetVertexFunc, ltVs);
+            NativeMemory.InvokeVoid(fnSend, ltDesc, selSetFragFunc, ltFs);
+            nint ca0 = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, ltDesc, selColorAtts), selObjAtIdx, 0UL);
+            NativeMemory.InvokeVoid(fnSend, ca0, selSetPixelFmt, 70UL);
+            NativeMemory.InvokeVoid(fnSend, ltDesc, selSetDepthFmt, 252UL);
+            nint ltErr = (nint)0;
+            this.litPso = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, ltDesc, ref ltErr);
+
+            dsd = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsDsd, selAlloc), selInit);
+            NativeMemory.InvokeVoid(fnSend, dsd, selSetDepthCmp, 3UL);
+            NativeMemory.InvokeVoid(fnSend, dsd, selSetDepthWrite, 1);
+            this.depthStencilState = NativeMemory.Invoke<nint>(fnSend, dev, selNewDss, dsd);
+
+            // 水平 3 瓦片深度图集 (3*tileSize x tileSize, Depth32Float, Private)
+            nint std = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 252UL, (ulong)this.atlasWidth, (ulong)this.cascadeTileSize, 0);
+            NativeMemory.InvokeVoid(fnSend, std, selSetUsage, 5UL);       // ShaderRead | RenderTarget
+            NativeMemory.InvokeVoid(fnSend, std, selSetStorageMode, 2UL); // MTLStorageModePrivate
+            this.shadowAtlasTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, std);
+
+            nint ctd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 70UL, (ulong)this.width, (ulong)this.height, 0);
+            NativeMemory.InvokeVoid(fnSend, ctd, selSetUsage, 5UL);
+            NativeMemory.InvokeVoid(fnSend, ctd, selSetStorageMode, 2UL);
+            this.colorTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, ctd);
+
+            nint dtd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 252UL, (ulong)this.width, (ulong)this.height, 0);
+            NativeMemory.InvokeVoid(fnSend, dtd, selSetUsage, 5UL);
+            NativeMemory.InvokeVoid(fnSend, dtd, selSetStorageMode, 2UL);
+            this.mainDepthTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, dtd);
+        } finally {
+            if (dsd != (nint)0) { NativeMemory.InvokeVoid(fnSend, dsd, selRelease); }
+            if (ltDesc != (nint)0) { NativeMemory.InvokeVoid(fnSend, ltDesc, selRelease); }
+            if (shDesc != (nint)0) { NativeMemory.InvokeVoid(fnSend, shDesc, selRelease); }
+            if (ltFs != (nint)0) { NativeMemory.InvokeVoid(fnSend, ltFs, selRelease); }
+            if (ltVs != (nint)0) { NativeMemory.InvokeVoid(fnSend, ltVs, selRelease); }
+            if (shVs != (nint)0) { NativeMemory.InvokeVoid(fnSend, shVs, selRelease); }
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+
+        this.cbBuf = this.mtl.CreateBuffer((long)(CbSlotBytes * CbRing), GpuBufferUsage3D.Upload);
+        this.cascadeIdxBuf = this.mtl.CreateBuffer(768L, GpuBufferUsage3D.Upload);
+        this.instanceBuf = this.mtl.CreateBuffer((long)this.maxInstCap * (long)InstanceStrideBytes, GpuBufferUsage3D.Upload);
+        this.vpScratch = NativeMemory.Alloc(240); // 3 * 48B MTLViewport + 3 * 32B MTLScissorRect
+        this.readbackBuf = 0L;
+        this.cbFence = new nint[CbRing];
+        this.cbIdx = 0;
+
+        if (this.shadowPso == (nint)0 || this.litPso == (nint)0 || this.depthStencilState == (nint)0
+            || this.shadowAtlasTex == (nint)0 || this.colorTex == (nint)0 || this.mainDepthTex == (nint)0
+            || this.cbBuf == 0L || this.cascadeIdxBuf == 0L || this.instanceBuf == 0L || this.vpScratch == (nint)0) {
+            this.Dispose();
+            return false;
+        }
+
+        // 预写 3 个 256B 对齐级联索引常量 (0u, 1u, 2u)
+        nint idxPtr = this.mtl.MappedPointerUnsynced(this.cascadeIdxBuf);
+        if (idxPtr == (nint)0) { this.Dispose(); return false; }
+        NativeMemory.Fill(idxPtr, 0, 768);
+        NativeMemory.At<uint>(idxPtr, 0L) = 0u;
+        NativeMemory.At<uint>(idxPtr, 64L) = 1u;
+        NativeMemory.At<uint>(idxPtr, 128L) = 2u;
+
+        // 预写 3 个 48B MTLViewport + 3 个 32B MTLScissorRect（AAPCS64 非 HFA >16B 结构体按指针传入）
+        for (int c = 0; c < CascadeCount; c = c + 1) {
+            nint vp = this.vpScratch + (nint)(c * 48);
+            NativeMemory.Write<double>(vp + (nint)0,  (double)(c * this.cascadeTileSize));
+            NativeMemory.Write<double>(vp + (nint)8,  0.0);
+            NativeMemory.Write<double>(vp + (nint)16, (double)this.cascadeTileSize);
+            NativeMemory.Write<double>(vp + (nint)24, (double)this.cascadeTileSize);
+            NativeMemory.Write<double>(vp + (nint)32, 0.0);
+            NativeMemory.Write<double>(vp + (nint)40, 1.0);
+
+            nint sc = this.vpScratch + (nint)(144 + c * 32);
+            NativeMemory.Write<ulong>(sc + (nint)0,  (ulong)(c * this.cascadeTileSize));
+            NativeMemory.Write<ulong>(sc + (nint)8,  0UL);
+            NativeMemory.Write<ulong>(sc + (nint)16, (ulong)this.cascadeTileSize);
+            NativeMemory.Write<ulong>(sc + (nint)24, (ulong)this.cascadeTileSize);
+        }
+
+        this.ready = true;
+        return true;
+#else
         if (this.mtl == null || !this.mtl.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
         this.width = targetWidth; this.height = targetHeight;
         this.cascadeTileSize = tileRes >= 256 ? tileRes : 1024;
+        this.atlasWidth = this.cascadeTileSize * CascadeCount;
         this.ready = false;
         return false;
+#endif
     }
 
-    public void Dispose() { this.ready = false; }
+    public bool UploadInstances(nint instancesPtr, int instanceCount) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || instancesPtr == (nint)0 || instanceCount <= 0 || instanceCount > this.maxInstCap) { return false; }
+        return this.mtl.UploadBuffer(this.instanceBuf, instancesPtr, (long)instanceCount * (long)InstanceStrideBytes, 0L);
+#else
+        return false;
+#endif
+    }
+
+    private static bool ValidateScene(MetalCsmScene3D s) {
+        return s != null
+            && s.ViewProjColMajor != null && s.ViewProjColMajor.Length >= 16
+            && s.CascadeVp0ColMajor != null && s.CascadeVp0ColMajor.Length >= 16
+            && s.CascadeVp1ColMajor != null && s.CascadeVp1ColMajor.Length >= 16
+            && s.CascadeVp2ColMajor != null && s.CascadeVp2ColMajor.Length >= 16;
+    }
+
+    internal bool RenderCsm(long vertexBuf, int vertexCount, long indexBuf, int indexCount,
+                            int instanceCount, MetalCsmScene3D scene,
+                            float clearR, float clearG, float clearB) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || !ValidateScene(scene) || vertexCount <= 0 || indexCount <= 0
+            || instanceCount <= 0 || instanceCount > this.maxInstCap) {
+            return false;
+        }
+        return this.SubmitCsmInternal(vertexBuf, indexBuf, indexCount, instanceCount,
+                                      this.instanceBuf, 0L, scene, clearR, clearG, clearB);
+#else
+        return false;
+#endif
+    }
+
+    internal bool RenderCsmGpuDriven(MetalGpuCuller3D culler, long vertexBuf, int vertexCount,
+                                     long indexBuf, int indexCount, int totalInstances,
+                                     float[] frustumPlanes24, MetalCsmScene3D scene,
+                                     float clearR, float clearG, float clearB) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || culler == null || !culler.IsReady || !ValidateScene(scene)
+            || vertexCount <= 0 || indexCount <= 0 || totalInstances <= 0) {
+            return false;
+        }
+        if (!culler.DispatchCull(frustumPlanes24, totalInstances, indexCount)) { return false; }
+        return this.SubmitCsmInternal(vertexBuf, indexBuf, indexCount, 0,
+                                      culler.VisibleInstanceBuffer, culler.IndirectArgsBuffer,
+                                      scene, clearR, clearG, clearB);
+#else
+        return false;
+#endif
+    }
+
+#if (MACOS || IOS) && ARM64
+    private bool SubmitCsmInternal(long vertexBuf, long indexBuf, int indexCount, int instanceCount,
+                                   long instBufHandle, long indirectBufHandle,
+                                   MetalCsmScene3D scene, float clearR, float clearG, float clearB) {
+        nint vbObj = this.mtl.GetBufferObj(vertexBuf);
+        nint ibObj = this.mtl.GetBufferObj(indexBuf);
+        nint cbObj = this.mtl.GetBufferObj(this.cbBuf);
+        nint idxObj = this.mtl.GetBufferObj(this.cascadeIdxBuf);
+        nint instObj = this.mtl.GetBufferObj(instBufHandle);
+        nint indirectObj = indirectBufHandle != 0L ? this.mtl.GetBufferObj(indirectBufHandle) : (nint)0;
+        if (vbObj == (nint)0 || ibObj == (nint)0 || cbObj == (nint)0 || idxObj == (nint)0 || instObj == (nint)0) {
+            return false;
+        }
+        bool useIndirect = indirectObj != (nint)0;
+
+        int slot = this.cbIdx;
+        this.WaitSlot(slot);
+        nint cbMap = this.mtl.MappedPointerUnsynced(this.cbBuf);
+        if (cbMap == (nint)0) { return false; }
+        ulong cbOff = (ulong)(slot * CbSlotBytes);
+        nint p = cbMap + (nint)cbOff;
+        NativeMemory.Fill(p, 0, CbSlotBytes);
+        for (int k = 0; k < 16; k = k + 1) {
+            NativeMemory.At<float>(p, (long)k) = scene.ViewProjColMajor[k];
+            NativeMemory.At<float>(p, 16L + (long)k) = scene.CascadeVp0ColMajor[k];
+            NativeMemory.At<float>(p, 32L + (long)k) = scene.CascadeVp1ColMajor[k];
+            NativeMemory.At<float>(p, 48L + (long)k) = scene.CascadeVp2ColMajor[k];
+        }
+        NativeMemory.At<float>(p, 64L) = scene.Split0;
+        NativeMemory.At<float>(p, 65L) = scene.Split1;
+        NativeMemory.At<float>(p, 66L) = scene.Split2;
+        NativeMemory.At<float>(p, 67L) = scene.EnableShadows ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 68L) = scene.CamPosX;
+        NativeMemory.At<float>(p, 69L) = scene.CamPosY;
+        NativeMemory.At<float>(p, 70L) = scene.CamPosZ;
+        NativeMemory.At<float>(p, 71L) = scene.ShadowStrength;
+        NativeMemory.At<float>(p, 72L) = scene.CamForwardX;
+        NativeMemory.At<float>(p, 73L) = scene.CamForwardY;
+        NativeMemory.At<float>(p, 74L) = scene.CamForwardZ;
+        NativeMemory.At<float>(p, 75L) = scene.ShadowBias;
+        NativeMemory.At<float>(p, 76L) = scene.LightDirX;
+        NativeMemory.At<float>(p, 77L) = scene.LightDirY;
+        NativeMemory.At<float>(p, 78L) = scene.LightDirZ;
+        NativeMemory.At<float>(p, 79L) = scene.Roughness;
+        NativeMemory.At<float>(p, 80L) = scene.LightR;
+        NativeMemory.At<float>(p, 81L) = scene.LightG;
+        NativeMemory.At<float>(p, 82L) = scene.LightB;
+        NativeMemory.At<float>(p, 83L) = scene.Ambient;
+        NativeMemory.At<float>(p, 84L) = scene.Metallic;
+        NativeMemory.At<float>(p, 85L) = 1.0f / (float)this.cascadeTileSize;
+        NativeMemory.At<float>(p, 86L) = scene.FlipYForVulkanViewProj ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 87L) = scene.Exposure;
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        bool ok = false;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                // Pass 1: 3-Cascade Horizontal Atlas Depth Pass
+                if (scene.EnableShadows) {
+                    nint shPass = NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selRenderPassDesc);
+                    nint sda = NativeMemory.Invoke<nint>(fnSend, shPass, selDepthAtt);
+                    NativeMemory.InvokeVoid(fnSend, sda, selSetTexture, this.shadowAtlasTex);
+                    NativeMemory.InvokeVoid(fnSend, sda, selSetLoadAction, 2UL);
+                    NativeMemory.InvokeVoid(fnSend, sda, selSetStoreAction, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, sda, selSetClearDepth, 1.0);
+                    nint shEnc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, shPass);
+                    if (shEnc != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, shEnc, selSetPso, this.shadowPso);
+                        NativeMemory.InvokeVoid(fnSend, shEnc, selSetDss, this.depthStencilState);
+                        NativeMemory.InvokeVoid(fnSend, shEnc, selSetCullMode, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, shEnc, selSetDepthBias, 1.25f, 1.75f, 0.0f);
+                        NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, vbObj, 0UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, cbObj, cbOff, 1UL);
+                        NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, instObj, 0UL, 3UL);
+                        for (int c = 0; c < CascadeCount; c = c + 1) {
+                            NativeMemory.InvokeVoid(fnSend, shEnc, selSetViewport, this.vpScratch + (nint)(c * 48));
+                            NativeMemory.InvokeVoid(fnSend, shEnc, selSetScissorRect, this.vpScratch + (nint)(144 + c * 32));
+                            NativeMemory.InvokeVoid(fnSend, shEnc, selSetVb, idxObj, (ulong)(c * 256), 2UL);
+                            if (useIndirect) {
+                                NativeMemory.InvokeVoid(fnSend, shEnc, selDrawIndexedIndirect, 3UL, 1UL, ibObj, 0UL, indirectObj, 0UL);
+                            } else {
+                                NativeMemory.InvokeVoid(fnSend, shEnc, selDrawIndexedInst, 3UL, (ulong)indexCount, 1UL, ibObj, 0UL, (ulong)instanceCount);
+                            }
+                        }
+                        NativeMemory.InvokeVoid(fnSend, shEnc, selEndEncoding);
+                    }
+                }
+
+                // Pass 2: Main Lit PBR + 3-Cascade 3x3 PCF Pass
+                nint ltPass = NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selRenderPassDesc);
+                nint ca0 = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, ltPass, selColorAtts), selObjAtIdx, 0UL);
+                NativeMemory.InvokeVoid(fnSend, ca0, selSetTexture, this.colorTex);
+                NativeMemory.InvokeVoid(fnSend, ca0, selSetLoadAction, 2UL);
+                NativeMemory.InvokeVoid(fnSend, ca0, selSetStoreAction, 1UL);
+                NativeMemory.InvokeVoid(fnSend, ca0, selSetClearColor, (double)clearR, (double)clearG, (double)clearB, 1.0);
+                nint mda = NativeMemory.Invoke<nint>(fnSend, ltPass, selDepthAtt);
+                NativeMemory.InvokeVoid(fnSend, mda, selSetTexture, this.mainDepthTex);
+                NativeMemory.InvokeVoid(fnSend, mda, selSetLoadAction, 2UL);
+                NativeMemory.InvokeVoid(fnSend, mda, selSetStoreAction, 1UL);
+                NativeMemory.InvokeVoid(fnSend, mda, selSetClearDepth, 1.0);
+
+                nint ltEnc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, ltPass);
+                if (ltEnc != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetPso, this.litPso);
+                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetDss, this.depthStencilState);
+                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetCullMode, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetVb, vbObj, 0UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetVb, cbObj, cbOff, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetVb, instObj, 0UL, 3UL);
+                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFb, cbObj, cbOff, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, this.shadowAtlasTex, 0UL);
+                    if (useIndirect) {
+                        NativeMemory.InvokeVoid(fnSend, ltEnc, selDrawIndexedIndirect, 3UL, 1UL, ibObj, 0UL, indirectObj, 0UL);
+                    } else {
+                        NativeMemory.InvokeVoid(fnSend, ltEnc, selDrawIndexedInst, 3UL, (ulong)indexCount, 1UL, ibObj, 0UL, (ulong)instanceCount);
+                    }
+                    NativeMemory.InvokeVoid(fnSend, ltEnc, selEndEncoding);
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+                    this.cbFence[slot] = cb;
+                    this.mtl.NoteSubmitted(cb);
+                    this.cbIdx = (slot + 1) % CbRing;
+                    ok = true;
+                }
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        return ok;
+    }
+#endif
+
+    private void WaitSlot(int slot) {
+#if (MACOS || IOS) && ARM64
+        nint f = this.cbFence != null ? this.cbFence[slot] : (nint)0;
+        if (f == (nint)0) { return; }
+        this.cbFence[slot] = (nint)0;
+        NativeMemory.InvokeVoid(fnSend, f, selWaitCompleted);
+        NativeMemory.InvokeVoid(fnSend, f, selRelease);
+#endif
+    }
+
+    private void WaitAllSlots() {
+        if (this.cbFence == null) { return; }
+        for (int r = 0; r < CbRing; r = r + 1) { this.WaitSlot(r); }
+    }
+
+    public bool ReadbackRgba8(nint dstRgbaPtr) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || dstRgbaPtr == (nint)0 || this.colorTex == (nint)0) { return false; }
+        this.WaitAllSlots();
+        long rbBytes = (long)this.width * (long)this.height * 4L;
+        if (this.readbackBuf == 0L) {
+            this.readbackBuf = this.mtl.CreateBuffer(rbBytes, GpuBufferUsage3D.Readback);
+            if (this.readbackBuf == 0L) { return false; }
+        }
+        nint rbObj = this.mtl.GetBufferObj(this.readbackBuf);
+        if (rbObj == (nint)0) { return false; }
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint originSize = (nint)0;
+        bool copied = false;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                nint blit = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
+                if (blit != (nint)0) {
+                    originSize = NativeMemory.Alloc(48);
+                    if (originSize == (nint)0) { return false; }
+                    NativeMemory.Write<ulong>(originSize + (nint)0,  0UL);
+                    NativeMemory.Write<ulong>(originSize + (nint)8,  0UL);
+                    NativeMemory.Write<ulong>(originSize + (nint)16, 0UL);
+                    NativeMemory.Write<ulong>(originSize + (nint)24, (ulong)this.width);
+                    NativeMemory.Write<ulong>(originSize + (nint)32, (ulong)this.height);
+                    NativeMemory.Write<ulong>(originSize + (nint)40, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, blit, selCopyTexToBuf,
+                        this.colorTex, 0UL, 0UL, originSize, originSize + (nint)24,
+                        rbObj, 0UL, (ulong)(this.width * 4), (ulong)rbBytes);
+                    NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+                    copied = true;
+                }
+            }
+        } finally {
+            if (originSize != (nint)0) { NativeMemory.Free(originSize); }
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        if (!copied) { return false; }
+        return this.mtl.ReadbackBuffer(this.readbackBuf, dstRgbaPtr, rbBytes, 0L);
+#else
+        return false;
+#endif
+    }
+
+    public void Dispose() {
+        this.WaitAllSlots();
+        if (this.vpScratch != (nint)0) { NativeMemory.Free(this.vpScratch); this.vpScratch = (nint)0; }
+        if (this.mtl != null && this.mtl.IsReady) {
+            if (this.readbackBuf != 0L) { this.mtl.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
+            if (this.instanceBuf != 0L) { this.mtl.DestroyBuffer(this.instanceBuf); this.instanceBuf = 0L; }
+            if (this.cascadeIdxBuf != 0L) { this.mtl.DestroyBuffer(this.cascadeIdxBuf); this.cascadeIdxBuf = 0L; }
+            if (this.cbBuf != 0L) { this.mtl.DestroyBuffer(this.cbBuf); this.cbBuf = 0L; }
+        }
+#if (MACOS || IOS) && ARM64
+        if (this.mainDepthTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.mainDepthTex, selRelease); this.mainDepthTex = (nint)0; }
+        if (this.colorTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.colorTex, selRelease); this.colorTex = (nint)0; }
+        if (this.shadowAtlasTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.shadowAtlasTex, selRelease); this.shadowAtlasTex = (nint)0; }
+        if (this.depthStencilState != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.depthStencilState, selRelease); this.depthStencilState = (nint)0; }
+        if (this.litPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.litPso, selRelease); this.litPso = (nint)0; }
+        if (this.shadowPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.shadowPso, selRelease); this.shadowPso = (nint)0; }
+        if (this.library != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.library, selRelease); this.library = (nint)0; }
+#endif
+        this.ready = false;
+    }
 }

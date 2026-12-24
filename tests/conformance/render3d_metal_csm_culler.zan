@@ -1,0 +1,169 @@
+// render3d_metal_csm_culler.zan: Apple Silicon Metal GPU Compute 视锥剔除（MetalGpuCuller3D）与 3-Cascade CSM 管线（MetalCsmPipeline3D）契约与实机测试。
+// 在具备 Metal GPU 访问权限的 Apple Silicon 宿主机上执行完整 GPU 剔除压缩回读与 3-级联图集管线初始化/上传验证；
+// 在无 GPU 权限的沙盒/无头 CI 环境下执行 MSL 契约、Practical Log-Linear 切分矩阵、非法参数防御与幂等 Dispose 零泄漏验证。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Metal;
+
+static class Program {
+    private static void WriteInstance(nint dst, int idx, float tx, float ty, float tz, float r, float g, float b) {
+        long f = (long)idx * 20L;
+        for (int k = 0; k < 20; k = k + 1) { NativeMemory.At<float>(dst, f + (long)k) = 0.0f; }
+        NativeMemory.At<float>(dst, f + 0L) = 1.0f;
+        NativeMemory.At<float>(dst, f + 5L) = 1.0f;
+        NativeMemory.At<float>(dst, f + 10L) = 1.0f;
+        NativeMemory.At<float>(dst, f + 12L) = tx;
+        NativeMemory.At<float>(dst, f + 13L) = ty;
+        NativeMemory.At<float>(dst, f + 14L) = tz;
+        NativeMemory.At<float>(dst, f + 15L) = 1.0f;
+        NativeMemory.At<float>(dst, f + 16L) = r;
+        NativeMemory.At<float>(dst, f + 17L) = g;
+        NativeMemory.At<float>(dst, f + 18L) = b;
+        NativeMemory.At<float>(dst, f + 19L) = 1.0f;
+    }
+
+    private static void WriteSphere(nint dst, int idx, float x, float y, float z, float radius) {
+        long f = (long)idx * 4L;
+        NativeMemory.At<float>(dst, f + 0L) = x;
+        NativeMemory.At<float>(dst, f + 1L) = y;
+        NativeMemory.At<float>(dst, f + 2L) = z;
+        NativeMemory.At<float>(dst, f + 3L) = radius;
+    }
+
+    public static int Main() {
+        string cullMsl = MetalGpuCuller3D.BuildCullMsl();
+        if (cullMsl == null || !cullMsl.Contains("CullMain") || !cullMsl.Contains("struct CullCB")
+            || !cullMsl.Contains("atomic_fetch_add_explicit") || !cullMsl.Contains("uVisInst")) {
+            Console.WriteLine("FAIL:CULL_MSL");
+            return 1;
+        }
+        string csmMsl = MetalCsmPipeline3D.BuildCsmMsl();
+        if (csmMsl == null || !csmMsl.Contains("CsmShadowVS") || !csmMsl.Contains("CsmLitVS")
+            || !csmMsl.Contains("CsmLitFS") || !csmMsl.Contains("uShadowAtlas") || !csmMsl.Contains("sample_compare")) {
+            Console.WriteLine("FAIL:CSM_MSL");
+            return 2;
+        }
+
+        // Practical Log-Linear 3-Cascade 切分矩阵验证
+        float[] vp0 = new float[16];
+        float[] vp1 = new float[16];
+        float[] vp2 = new float[16];
+        float fx = 0.0f; float fy = 0.0f; float fz = 0.0f;
+        float s0 = 0.0f; float s1 = 0.0f; float s2 = 0.0f;
+        PixelTransfer3D.ComputeCascadeSplitsAndMatrices(
+            0.35f, 0.85f, 0.40f,
+            0.0f, 4.0f, 10.0f,
+            0.0f, 0.0f, -1.0f,
+            60.0f * 3.14159265f / 180.0f, 1.5f, 0.5f, 120.0f,
+            0.65f, 512,
+            ref vp0, ref vp1, ref vp2,
+            out fx, out fy, out fz,
+            out s0, out s1, out s2);
+        if (!(s0 > 0.5f && s1 > s0 && s2 > s1 && s2 <= 120.1f)) {
+            Console.WriteLine("FAIL:CSM_SPLITS");
+            return 3;
+        }
+
+        // 空设备防御与幂等 Dispose 契约
+        MetalGpuCuller3D dummyCuller = new MetalGpuCuller3D(null);
+        MetalCsmPipeline3D dummyCsm = new MetalCsmPipeline3D(null);
+        int outCnt = -1;
+        if (dummyCuller.Initialize(64) || dummyCuller.IsReady
+            || dummyCuller.UploadInstances((nint)0, (nint)0, 1)
+            || dummyCuller.DispatchCull(new float[24], 1, 6)
+            || dummyCuller.ReadbackVisibleInstances((nint)0, 4, out outCnt)) {
+            Console.WriteLine("FAIL:CULLER_GUARD");
+            dummyCuller.Dispose(); dummyCsm.Dispose();
+            return 4;
+        }
+        if (dummyCsm.Initialize(128, 128, 512) || dummyCsm.Initialize(128, 128, 512, 64)
+            || dummyCsm.IsReady || dummyCsm.UploadInstances((nint)0, 1)
+            || dummyCsm.ReadbackRgba8((nint)0)) {
+            Console.WriteLine("FAIL:CSM_GUARD");
+            dummyCuller.Dispose(); dummyCsm.Dispose();
+            return 5;
+        }
+        dummyCuller.Dispose(); dummyCuller.Dispose();
+        dummyCsm.Dispose(); dummyCsm.Dispose();
+
+        // 实机 Metal GPU 路径验证（沙盒无 GPU 权限时安全跳过）
+        MetalDevice3D dev = new MetalDevice3D();
+        MetalGpuCuller3D culler = null;
+        MetalCsmPipeline3D csm = null;
+        nint insts = (nint)0;
+        nint spheres = (nint)0;
+        nint visOut = (nint)0;
+        try {
+            if (dev.Initialize()) {
+                insts = NativeMemory.Alloc(4L * 80L);
+                spheres = NativeMemory.Alloc(4L * 16L);
+                visOut = NativeMemory.Alloc(4L * 80L);
+                if (insts == (nint)0 || spheres == (nint)0 || visOut == (nint)0) {
+                    Console.WriteLine("FAIL:ALLOC");
+                    return 6;
+                }
+                // 2 个在 [-10, 10]^3 视锥内，2 个在视锥外
+                WriteInstance(insts, 0,  0.0f, 0.0f,  0.0f, 1.0f, 0.2f, 0.2f);
+                WriteInstance(insts, 1,  2.0f, 1.0f, -2.0f, 0.2f, 1.0f, 0.2f);
+                WriteInstance(insts, 2, 50.0f, 0.0f,  0.0f, 0.2f, 0.2f, 1.0f);
+                WriteInstance(insts, 3, -40.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.2f);
+                WriteSphere(spheres, 0,  0.0f, 0.0f,  0.0f, 1.0f);
+                WriteSphere(spheres, 1,  2.0f, 1.0f, -2.0f, 1.0f);
+                WriteSphere(spheres, 2, 50.0f, 0.0f,  0.0f, 1.0f);
+                WriteSphere(spheres, 3, -40.0f, 0.0f, 0.0f, 1.0f);
+
+                // 6 平面轴对齐盒子 [-10, 10]^3: dot(n, p) + d >= -r
+                float[] planes = new float[] {
+                     1.0f,  0.0f,  0.0f, 10.0f,
+                    -1.0f,  0.0f,  0.0f, 10.0f,
+                     0.0f,  1.0f,  0.0f, 10.0f,
+                     0.0f, -1.0f,  0.0f, 10.0f,
+                     0.0f,  0.0f,  1.0f, 10.0f,
+                     0.0f,  0.0f, -1.0f, 10.0f
+                };
+
+                culler = new MetalGpuCuller3D(dev);
+                if (!culler.Initialize(64) || !culler.IsReady || culler.MaxCapacity != 64) {
+                    Console.WriteLine("FAIL:CULLER_INIT");
+                    return 7;
+                }
+                if (!culler.UploadInstances(insts, spheres, 4)
+                    || !culler.DispatchCull(planes, 4, 36)
+                    || culler.LastVisibleCount != 2) {
+                    Console.WriteLine("FAIL:CULLER_DISPATCH");
+                    return 8;
+                }
+                int readCnt = 0;
+                if (!culler.ReadbackVisibleInstances(visOut, 4, out readCnt) || readCnt != 2) {
+                    Console.WriteLine("FAIL:CULLER_READBACK");
+                    return 9;
+                }
+
+                csm = new MetalCsmPipeline3D(dev);
+                if (!csm.Initialize(128, 128, 256, 64) || !csm.IsReady
+                    || csm.Width != 128 || csm.Height != 128
+                    || csm.CascadeTileSize != 256 || csm.ShadowAtlasWidth != 768
+                    || csm.MaxCapacity != 64) {
+                    Console.WriteLine("FAIL:CSM_INIT");
+                    return 10;
+                }
+                if (!csm.UploadInstances(insts, 4)) {
+                    Console.WriteLine("FAIL:CSM_UPLOAD");
+                    return 11;
+                }
+            }
+        } finally {
+            if (csm != null) { csm.Dispose(); }
+            if (culler != null) { culler.Dispose(); }
+            if (visOut != (nint)0) { NativeMemory.Free(visOut); }
+            if (spheres != (nint)0) { NativeMemory.Free(spheres); }
+            if (insts != (nint)0) { NativeMemory.Free(insts); }
+            dev.Dispose();
+        }
+
+        Console.WriteLine("METAL_CSM_CULLER_OK");
+        return 0;
+    }
+}
