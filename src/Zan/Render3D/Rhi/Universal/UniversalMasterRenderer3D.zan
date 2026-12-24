@@ -133,6 +133,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     private VulkanSsao3D vkSsao;
     private VulkanSsrTaa3D vkSsrTaa;
     private VulkanPostProcess3D vkPost;
+    private VulkanFrameRing3D vkRing;
     private VulkanGpuProfiler3D vkProfiler;
 
     private D3D12Device3D d3dDev;
@@ -175,6 +176,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     private MetalPostConfig3D reuseMetalPost;
     private MetalMeshletCuller3D mtlMeshletCuller;
     private MetalAsyncCopyQueue3D mtlAsyncCopy;
+    private MetalFrameRing3D mtlRing;
     private MetalGpuProfiler3D mtlProfiler;
 
     private SoftRaster3D softRaster;
@@ -238,7 +240,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     public bool SsaoReady { get { return this.ssaoReady; } }
     public bool SsrTaaReady { get { return this.ssrTaaReady; } }
     public bool WindowAttached { get { return this.windowAttached; } }
-    public bool TripleFrameRingReady { get { return this.d3dRing != null && this.d3dRing.IsReady; } }
+    public bool TripleFrameRingReady { get { return (this.d3dRing != null && this.d3dRing.IsReady) || (this.vkRing != null && this.vkRing.IsReady) || (this.mtlRing != null && this.mtlRing.IsReady); } }
     public bool GpuProfilerReady { get { return (this.d3dProfiler != null && this.d3dProfiler.IsReady) || (this.vkProfiler != null && this.vkProfiler.IsReady) || (this.mtlProfiler != null && this.mtlProfiler.IsReady); } }
     public bool VolumetricWboitReady { get { return this.d3dVolWboit != null && this.d3dVolWboit.IsReady; } }
     public bool RayTracingReady { get { return this.d3dRayTracing != null && this.d3dRayTracing.IsReady; } }
@@ -303,6 +305,9 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             return 0.0;
         }
     }
+    public D3D12FrameRing3D FrameRing { get { return this.d3dRing; } }
+    public VulkanFrameRing3D VulkanFrameRing { get { return this.vkRing; } }
+    public MetalFrameRing3D MetalFrameRing { get { return this.mtlRing; } }
     public D3D12GpuProfiler3D GpuProfiler { get { return this.d3dProfiler; } }
     public VulkanGpuProfiler3D VulkanGpuProfiler { get { return this.vkProfiler; } }
     public MetalGpuProfiler3D MetalGpuProfiler { get { return this.mtlProfiler; } }
@@ -530,10 +535,12 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             int sSize = shadowSize >= 256 ? shadowSize : (tier == RenderDeviceTier3D.DesktopHigh ? 2048 : 1024);
             VulkanInstancedShadowPipeline3D vs = new VulkanInstancedShadowPipeline3D(vd);
             if (!vs.Initialize(targetWidth, targetHeight, sSize, this.maxInstances)) { vs.Dispose(); vd.Dispose(); return false; }
+            VulkanFrameRing3D vring = new VulkanFrameRing3D(vd);
+            if (!vring.Initialize(16384)) { vring.Dispose(); vring = null; }
             VulkanGpuProfiler3D vprof = new VulkanGpuProfiler3D(vd);
             if (!vprof.Initialize(32)) { vprof.Dispose(); vprof = null; }
             // Deferred / SSAO / SSR+TAA / PostProcess 按需懒初始化（启动零多余显存与编译耗时）
-            this.vkDev = vd; this.vkShadow = vs; this.vkProfiler = vprof;
+            this.vkDev = vd; this.vkShadow = vs; this.vkRing = vring; this.vkProfiler = vprof;
             this.vkDeferred = null; this.vkSsao = null; this.vkSsrTaa = null; this.vkPost = null;
             this.activeBackend = GpuBackendKind3D.Vulkan;
             this.activeDeviceName = vd.Capabilities.RendererName;
@@ -608,11 +615,13 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             int sSize = shadowSize >= 256 ? shadowSize : 2048;
             MetalInstancedShadowPipeline3D ms = new MetalInstancedShadowPipeline3D(md);
             if (!ms.Initialize(targetWidth, targetHeight, sSize, this.maxInstances)) { ms.Dispose(); md.Dispose(); return false; }
+            MetalFrameRing3D mring = new MetalFrameRing3D(md);
+            if (!mring.Initialize(16384)) { mring.Dispose(); mring = null; }
             MetalGpuProfiler3D mprof = new MetalGpuProfiler3D(md);
             if (!mprof.Initialize(32)) { mprof.Dispose(); mprof = null; }
             this.mtlDev = md; this.mtlShadow = ms; this.mtlDeferred = null;
             this.mtlSsao = null; this.mtlSsrTaa = null; this.mtlPost = null;
-            this.mtlProfiler = mprof;
+            this.mtlRing = mring; this.mtlProfiler = mprof;
             this.activeBackend = GpuBackendKind3D.Metal;
             this.activeDeviceName = md.Capabilities.RendererName;
             this.activeVendorName = md.Capabilities.VendorName;
@@ -1957,6 +1966,9 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.vkProfiler != null) { this.vkProfiler.Dispose(); this.vkProfiler = null; }
 #endif
 #if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.vkRing != null) { this.vkRing.Dispose(); this.vkRing = null; }
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.vkShadow != null) { this.vkShadow.Dispose(); this.vkShadow = null; }
 #endif
 #if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
@@ -2015,6 +2027,9 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.mtlProfiler != null) { this.mtlProfiler.Dispose(); this.mtlProfiler = null; }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.mtlRing != null) { this.mtlRing.Dispose(); this.mtlRing = null; }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.mtlAsyncCopy != null) { this.mtlAsyncCopy.Dispose(); this.mtlAsyncCopy = null; }

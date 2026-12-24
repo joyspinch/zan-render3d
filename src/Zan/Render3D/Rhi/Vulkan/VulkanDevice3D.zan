@@ -377,6 +377,11 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
         return e != null ? e.Buffer : 0UL;
     }
 
+    internal nint GetBufferMappedPtr(long bufferHandle) {
+        VkBufferEntry e = this.ResolveBuffer(bufferHandle);
+        return e != null ? e.MappedPtr : (nint)0;
+    }
+
 
     // 创建可用于顶点/索引缓冲的 Vulkan 显存缓冲（同时兼容 Upload/DeviceLocal/Transfer）
     public long CreateGeometryBuffer(long sizeBytes, bool isIndexBuffer, bool hostVisible) {

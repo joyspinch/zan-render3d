@@ -1,0 +1,148 @@
+// Conformance test: MetalFrameRing3D / VulkanFrameRing3D 三帧并发指令与常驻映射常量环 + 三后端 TripleFrameRingReady 齐平验证。
+// 验证对齐策略、空设备防御、9 帧连续流水线提交与 256B 对齐常量切片分配零泄漏，以及 UniversalMasterRenderer3D 统一入口。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.Universal;
+
+class Program {
+    static int Main() {
+        // 1. 静态对齐契约与空设备防御（跨平台无条件执行）
+        if (MetalFrameRing3D.AlignSliceBytes(0) != 65536) { Console.WriteLine("FAIL mtlAlign0"); return 1; }
+        if (MetalFrameRing3D.AlignSliceBytes(128) != 4096) { Console.WriteLine("FAIL mtlAlignMin"); return 2; }
+        if (MetalFrameRing3D.AlignSliceBytes(4100) != 4352) { Console.WriteLine("FAIL mtlAlign256"); return 3; }
+
+        if (VulkanFrameRing3D.AlignSliceBytes(0) != 65536) { Console.WriteLine("FAIL vkAlign0"); return 4; }
+        if (VulkanFrameRing3D.AlignSliceBytes(128) != 4096) { Console.WriteLine("FAIL vkAlignMin"); return 5; }
+        if (VulkanFrameRing3D.AlignSliceBytes(4100) != 4352) { Console.WriteLine("FAIL vkAlign256"); return 6; }
+
+        MetalFrameRing3D badMtl = new MetalFrameRing3D(null);
+        if (badMtl.Initialize(8192) || badMtl.IsReady) { badMtl.Dispose(); Console.WriteLine("FAIL badMtl"); return 7; }
+        badMtl.Dispose();
+
+        VulkanFrameRing3D badVk = new VulkanFrameRing3D(null);
+        if (badVk.Initialize(8192) || badVk.IsReady) { badVk.Dispose(); Console.WriteLine("FAIL badVk"); return 8; }
+        badVk.Dispose();
+
+        // 2. Apple Silicon Metal 真实硬件三帧并发环 + 9 帧流水线提交验证
+        if (MetalDevice3D.IsRuntimeAvailable()) {
+            MetalDevice3D mdev = new MetalDevice3D();
+            if (mdev.Initialize()) {
+                MetalFrameRing3D mring = new MetalFrameRing3D(mdev);
+                if (!mring.Initialize(8192) || !mring.IsReady || mring.SliceBytes != 8192 || mring.ConstantBufferObj == (nint)0) {
+                    mring.Dispose();
+                    mdev.Dispose();
+                    Console.WriteLine("FAIL mtlRingInit");
+                    return 10;
+                }
+                for (int f = 0; f < 9; f = f + 1) {
+                    int expectedSlot = f % 3;
+                    int gotSlot = -1;
+                    bool ok = mring.SubmitPipelined((int slot, nint cb) => {
+                        gotSlot = slot;
+                        nint p0 = (nint)0; ulong off0 = 0UL;
+                        nint p1 = (nint)0; ulong off1 = 0UL;
+                        if (mring.AllocateConstants(slot, 64, out p0, out off0)
+                            && mring.AllocateConstants(slot, 300, out p1, out off1)) {
+                            NativeMemory.Write<int>(p0, f);
+                            NativeMemory.Write<int>(p1, f * 17);
+                            if ((off0 & 255UL) != 0UL || (off1 & 255UL) != 0UL || off1 != off0 + 256UL) {
+                                gotSlot = -99;
+                            }
+                        } else {
+                            gotSlot = -98;
+                        }
+                    });
+                    if (!ok || gotSlot != expectedSlot) {
+                        mring.Dispose();
+                        mdev.Dispose();
+                        Console.WriteLine("FAIL mtlSubmit");
+                        return 11;
+                    }
+                }
+                mring.FlushAll();
+                if (mring.SubmittedFrameCount != 9L || mring.CurrentSlot != 0) {
+                    mring.Dispose();
+                    mdev.Dispose();
+                    Console.WriteLine("FAIL mtlStats");
+                    return 12;
+                }
+                mring.Dispose();
+            }
+            mdev.Dispose();
+        }
+
+        // 3. 若本机 Vulkan 运行时可用，执行真实硬件三帧并发环 + 9 帧流水线提交验证
+        if (VulkanDevice3D.IsRuntimeAvailable()) {
+            VulkanDevice3D vdev = new VulkanDevice3D();
+            if (vdev.Initialize()) {
+                VulkanFrameRing3D vring = new VulkanFrameRing3D(vdev);
+                if (!vring.Initialize(8192) || !vring.IsReady || vring.SliceBytes != 8192 || vring.ConstantVkBuffer == 0UL) {
+                    vring.Dispose();
+                    vdev.Dispose();
+                    Console.WriteLine("FAIL vkRingInit");
+                    return 13;
+                }
+                for (int f = 0; f < 9; f = f + 1) {
+                    int expectedSlot = f % 3;
+                    int gotSlot = -1;
+                    bool ok = vring.SubmitPipelined((int slot, nint cb) => {
+                        gotSlot = slot;
+                        nint p0 = (nint)0; ulong off0 = 0UL;
+                        nint p1 = (nint)0; ulong off1 = 0UL;
+                        if (vring.AllocateConstants(slot, 64, out p0, out off0)
+                            && vring.AllocateConstants(slot, 300, out p1, out off1)) {
+                            NativeMemory.Write<int>(p0, f);
+                            NativeMemory.Write<int>(p1, f * 19);
+                            if ((off0 & 255UL) != 0UL || (off1 & 255UL) != 0UL || off1 != off0 + 256UL) {
+                                gotSlot = -99;
+                            }
+                        } else {
+                            gotSlot = -98;
+                        }
+                    });
+                    if (!ok || gotSlot != expectedSlot) {
+                        vring.Dispose();
+                        vdev.Dispose();
+                        Console.WriteLine("FAIL vkSubmit");
+                        return 14;
+                    }
+                }
+                vring.FlushAll();
+                if (vring.SubmittedFrameCount != 9L || vring.CurrentSlot != 0) {
+                    vring.Dispose();
+                    vdev.Dispose();
+                    Console.WriteLine("FAIL vkStats");
+                    return 15;
+                }
+                vring.Dispose();
+            }
+            vdev.Dispose();
+        }
+
+        // 4. UniversalMasterRenderer3D 三后端 TripleFrameRingReady 统一验证
+        UniversalMasterRenderer3D master = new UniversalMasterRenderer3D();
+        if (master.InitializeAuto(64, 64, 256, 64)) {
+            if (master.ActiveBackend == GpuBackendKind3D.Metal) {
+                if (!master.TripleFrameRingReady || master.MetalFrameRing == null || !master.MetalFrameRing.IsReady) {
+                    master.Dispose();
+                    Console.WriteLine("FAIL masterMtlRing");
+                    return 16;
+                }
+            } else if (master.ActiveBackend == GpuBackendKind3D.Vulkan) {
+                if (!master.TripleFrameRingReady || master.VulkanFrameRing == null || !master.VulkanFrameRing.IsReady) {
+                    master.Dispose();
+                    Console.WriteLine("FAIL masterVkRing");
+                    return 17;
+                }
+            }
+        }
+        master.Dispose();
+
+        Console.WriteLine("TRIPLE_FRAME_RING_OK");
+        return 0;
+    }
+}

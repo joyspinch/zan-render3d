@@ -1,0 +1,249 @@
+// MetalFrameRing3D.zan: 纯 Zan Apple Silicon Metal 三帧并行（Triple Frames-in-Flight）异步指令环与常驻映射常量环（零 C 胶水）。
+//
+// 对齐 D3D12FrameRing3D 架构：
+//   - 3 槽在途 MTLCommandBuffer 环形追踪：仅当第 N 帧复用 (N - 3) 槽位且该槽位 GPU 尚未完成时才 waitUntilCompleted；
+//   - 内置 3 切片 Unified Memory 常驻映射（MTLResourceStorageModeShared）256B 对齐常量环，每帧零 Map/Unmap 与零托管堆分配；
+//   - 正常吞吐下 CPU 命令编码与 Apple GPU 瓦片执行完全重叠。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+public sealed class MetalFrameRing3D : IDisposable {
+    public const int FrameCount = 3;
+    private const ulong MtlCmdBufStatusCompleted = 4UL;
+
+    private MetalDevice3D mtl;
+    private bool ready;
+
+    private nint[] slotCbs;
+    private nint[] activeCbs;
+    private int cursor;
+    private long submittedFrames;
+    private long waitCount;
+
+    // 3 切片常驻映射 Unified Memory 常量环（256B 对齐）
+    private long cbRingHandle;
+    private nint cbRingObj;
+    private nint cbMappedBase;
+    private int sliceBytes;
+    private int[] sliceCursor;
+
+#if (MACOS || IOS) && ARM64
+    private static bool selsLoaded;
+    private static nint fnSend;
+    private static nint fnSelReg;
+    private static nint fnPoolPush;
+    private static nint fnPoolPop;
+
+    private static nint selRetain;
+    private static nint selRelease;
+    private static nint selCmdBuffer;
+    private static nint selCommit;
+    private static nint selWaitCompleted;
+    private static nint selStatus;
+
+    private static nint RegSel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnSelReg, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static bool LoadSelectors() {
+        if (selsLoaded) { return fnSend != (nint)0 && selCmdBuffer != (nint)0; }
+        selsLoaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objc == (nint)0) { return false; }
+        fnSend = Interop.Symbol(objc, "objc_msgSend");
+        fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnSend == (nint)0 || fnSelReg == (nint)0) { return false; }
+
+        selRetain = RegSel("retain");
+        selRelease = RegSel("release");
+        selCmdBuffer = RegSel("commandBuffer");
+        selCommit = RegSel("commit");
+        selWaitCompleted = RegSel("waitUntilCompleted");
+        selStatus = RegSel("status");
+        return selCmdBuffer != (nint)0 && selCommit != (nint)0 && selWaitCompleted != (nint)0;
+    }
+#endif
+
+    public MetalFrameRing3D(MetalDevice3D device) {
+        this.mtl = device;
+        this.slotCbs = new nint[FrameCount];
+        this.activeCbs = new nint[FrameCount];
+        this.sliceCursor = new int[FrameCount];
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int CurrentSlot { get { return this.cursor; } }
+    public int SliceBytes { get { return this.sliceBytes; } }
+    public long SubmittedFrameCount { get { return this.submittedFrames; } }
+    public long SyncWaitCount { get { return this.waitCount; } }
+    public nint ConstantBufferObj { get { return this.cbRingObj; } }
+
+    public static int AlignSliceBytes(int perFrameCbBytes) {
+        int aligned = perFrameCbBytes > 0 ? ((perFrameCbBytes + 255) & ~255) : 65536;
+        return aligned < 4096 ? 4096 : aligned;
+    }
+
+    public bool Initialize(int perFrameCbBytes) {
+#if (MACOS || IOS) && ARM64
+        if (this.mtl == null || !this.mtl.IsReady || this.mtl.RawCommandQueue == (nint)0) { return false; }
+        if (!LoadSelectors()) { return false; }
+        this.Dispose();
+
+        this.sliceBytes = AlignSliceBytes(perFrameCbBytes);
+        long totalBytes = (long)this.sliceBytes * (long)FrameCount;
+        this.cbRingHandle = this.mtl.CreateBuffer(totalBytes, GpuBufferUsage3D.Upload);
+        if (this.cbRingHandle == 0L) { this.Dispose(); return false; }
+        this.cbRingObj = this.mtl.GetBufferObj(this.cbRingHandle);
+        this.cbMappedBase = this.mtl.MappedPointerUnsynced(this.cbRingHandle);
+        if (this.cbRingObj == (nint)0 || this.cbMappedBase == (nint)0) { this.Dispose(); return false; }
+
+        for (int i = 0; i < FrameCount; i = i + 1) {
+            this.slotCbs[i] = (nint)0;
+            this.activeCbs[i] = (nint)0;
+            this.sliceCursor[i] = 0;
+        }
+        this.cursor = 0;
+        this.submittedFrames = 0L;
+        this.waitCount = 0L;
+        this.ready = true;
+        return true;
+#else
+        if (this.mtl == null || !this.mtl.IsReady) { return false; }
+        this.ready = false;
+        return false;
+#endif
+    }
+
+    private void WaitAndReleaseSlot(int s) {
+#if (MACOS || IOS) && ARM64
+        nint cb = this.slotCbs[s];
+        if (cb == (nint)0) { return; }
+        this.slotCbs[s] = (nint)0;
+        ulong st = selStatus != (nint)0 ? NativeMemory.Invoke<ulong>(fnSend, cb, selStatus) : 0UL;
+        if (st < MtlCmdBufStatusCompleted) {
+            this.waitCount = this.waitCount + 1L;
+            NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+        }
+        NativeMemory.InvokeVoid(fnSend, cb, selRelease);
+#endif
+    }
+
+    // 开启下一帧录制：仅在 3 帧前同槽尚未在 GPU 执行完毕时阻塞等待。
+    public bool BeginFrame(out int slot, out nint cmdBuf) {
+        slot = 0; cmdBuf = (nint)0;
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.mtl == null || this.mtl.RawCommandQueue == (nint)0) { return false; }
+        int s = this.cursor;
+        this.WaitAndReleaseSlot(s);
+
+        if (this.activeCbs[s] != (nint)0) {
+            NativeMemory.InvokeVoid(fnSend, this.activeCbs[s], selRelease);
+            this.activeCbs[s] = (nint)0;
+        }
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint cb = (nint)0;
+        try {
+            cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        if (cb == (nint)0) { return false; }
+
+        this.activeCbs[s] = cb;
+        this.sliceCursor[s] = 0;
+        slot = s;
+        cmdBuf = cb;
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    // 在指定槽位常驻映射常量环上零拷贝分配 256B 对齐常量块（返回 CPU 写指针与缓冲偏移）。
+    public bool AllocateConstants(int slot, int sizeBytes, out nint cpuPtr, out ulong bufferOffset) {
+        cpuPtr = (nint)0; bufferOffset = 0UL;
+        if (!this.ready || slot < 0 || slot >= FrameCount || sizeBytes <= 0) { return false; }
+        int aligned = (sizeBytes + 255) & ~255;
+        int cur = this.sliceCursor[slot];
+        if (cur + aligned > this.sliceBytes) { return false; }
+        long absOff = (long)slot * (long)this.sliceBytes + (long)cur;
+        this.sliceCursor[slot] = cur + aligned;
+        cpuPtr = this.cbMappedBase + (nint)absOff;
+        bufferOffset = (ulong)absOff;
+        return true;
+    }
+
+    // 异步提交帧指令并推进环形槽位（不等待本帧 GPU 完成）。
+    public bool SubmitFrame(int slot) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || slot < 0 || slot >= FrameCount) { return false; }
+        nint cb = this.activeCbs[slot];
+        if (cb == (nint)0) { return false; }
+        this.activeCbs[slot] = (nint)0;
+        NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+        this.mtl.NoteSubmitted(cb);
+        this.slotCbs[slot] = cb;
+        this.cursor = (slot + 1) % FrameCount;
+        this.submittedFrames = this.submittedFrames + 1L;
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    // 便捷高阶接口：录制回调并异步提交至下一环槽。
+    public bool SubmitPipelined(Action<int, nint> record) {
+        if (record == null) { return false; }
+        int slot; nint cb;
+        if (!this.BeginFrame(out slot, out cb)) { return false; }
+        record(slot, cb);
+        return this.SubmitFrame(slot);
+    }
+
+    // 等待全部在途帧在 GPU 执行完毕。
+    public void FlushAll() {
+        if (!this.ready) { return; }
+        for (int i = 0; i < FrameCount; i = i + 1) {
+            this.WaitAndReleaseSlot(i);
+        }
+    }
+
+    public void Dispose() {
+        if (this.ready) { this.FlushAll(); }
+        this.ready = false;
+#if (MACOS || IOS) && ARM64
+        for (int i = 0; i < FrameCount; i = i + 1) {
+            if (this.activeCbs != null && this.activeCbs[i] != (nint)0) {
+                NativeMemory.InvokeVoid(fnSend, this.activeCbs[i], selRelease);
+                this.activeCbs[i] = (nint)0;
+            }
+            if (this.slotCbs != null && this.slotCbs[i] != (nint)0) {
+                NativeMemory.InvokeVoid(fnSend, this.slotCbs[i], selRelease);
+                this.slotCbs[i] = (nint)0;
+            }
+        }
+#endif
+        this.cbRingObj = (nint)0;
+        this.cbMappedBase = (nint)0;
+        if (this.mtl != null && this.cbRingHandle != 0L) {
+            this.mtl.DestroyBuffer(this.cbRingHandle);
+            this.cbRingHandle = 0L;
+        }
+    }
+}
