@@ -133,6 +133,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     private VulkanSsao3D vkSsao;
     private VulkanSsrTaa3D vkSsrTaa;
     private VulkanPostProcess3D vkPost;
+    private VulkanGpuProfiler3D vkProfiler;
 
     private D3D12Device3D d3dDev;
     private D3D12Swapchain3D d3dSwap;
@@ -238,7 +239,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     public bool SsrTaaReady { get { return this.ssrTaaReady; } }
     public bool WindowAttached { get { return this.windowAttached; } }
     public bool TripleFrameRingReady { get { return this.d3dRing != null && this.d3dRing.IsReady; } }
-    public bool GpuProfilerReady { get { return (this.d3dProfiler != null && this.d3dProfiler.IsReady) || (this.mtlProfiler != null && this.mtlProfiler.IsReady); } }
+    public bool GpuProfilerReady { get { return (this.d3dProfiler != null && this.d3dProfiler.IsReady) || (this.vkProfiler != null && this.vkProfiler.IsReady) || (this.mtlProfiler != null && this.mtlProfiler.IsReady); } }
     public bool VolumetricWboitReady { get { return this.d3dVolWboit != null && this.d3dVolWboit.IsReady; } }
     public bool RayTracingReady { get { return this.d3dRayTracing != null && this.d3dRayTracing.IsReady; } }
     public bool RayTracingHardwareDxr11 { get { return this.d3dRayTracing != null && this.d3dRayTracing.UsingHardwareDxr11; } }
@@ -294,6 +295,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     public double LastGpuFrameMs {
         get {
             if (this.d3dProfiler != null && this.d3dProfiler.IsReady) { return this.d3dProfiler.TotalGpuMs; }
+            if (this.vkProfiler != null && this.vkProfiler.IsReady) { return this.vkProfiler.TotalGpuMs; }
             if (this.mtlProfiler != null && this.mtlProfiler.IsReady) {
                 if (this.mtlProfiler.HasPendingCommandBuffers) { this.mtlProfiler.ReadbackResults(); }
                 return this.mtlProfiler.TotalGpuMs;
@@ -302,6 +304,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         }
     }
     public D3D12GpuProfiler3D GpuProfiler { get { return this.d3dProfiler; } }
+    public VulkanGpuProfiler3D VulkanGpuProfiler { get { return this.vkProfiler; } }
     public MetalGpuProfiler3D MetalGpuProfiler { get { return this.mtlProfiler; } }
     public RenderQualityProfile3D QualityProfile { get { return this.qualityProfile; } }
 
@@ -527,8 +530,10 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             int sSize = shadowSize >= 256 ? shadowSize : (tier == RenderDeviceTier3D.DesktopHigh ? 2048 : 1024);
             VulkanInstancedShadowPipeline3D vs = new VulkanInstancedShadowPipeline3D(vd);
             if (!vs.Initialize(targetWidth, targetHeight, sSize, this.maxInstances)) { vs.Dispose(); vd.Dispose(); return false; }
+            VulkanGpuProfiler3D vprof = new VulkanGpuProfiler3D(vd);
+            if (!vprof.Initialize(32)) { vprof.Dispose(); vprof = null; }
             // Deferred / SSAO / SSR+TAA / PostProcess 按需懒初始化（启动零多余显存与编译耗时）
-            this.vkDev = vd; this.vkShadow = vs;
+            this.vkDev = vd; this.vkShadow = vs; this.vkProfiler = vprof;
             this.vkDeferred = null; this.vkSsao = null; this.vkSsrTaa = null; this.vkPost = null;
             this.activeBackend = GpuBackendKind3D.Vulkan;
             this.activeDeviceName = vd.Capabilities.RendererName;
@@ -963,12 +968,18 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             bool runSsrTaa = wantSsrTaa && this.EnsureVkSsrTaa();
             bool runSsao = wantSsao && !runSsrTaa && this.EnsureVkSsao();
             bool runPost = wantPost && this.EnsureVkPost();
-            bool batched = (runSsrTaa || runSsao || runPost) && this.vkDev.BeginFrameBatch();
+            bool profOn = this.vkProfiler != null && this.vkProfiler.IsReady;
+            bool batched = (runSsrTaa || runSsao || runPost || profOn) && this.vkDev.BeginFrameBatch();
+            bool profRec = profOn && batched;
+            nint vkCmd = profRec ? this.vkDev.RawCommandBuffer : (nint)0;
+            if (profRec) { this.vkProfiler.BeginFrame(vkCmd); }
+            int pidDef = profRec ? this.vkProfiler.BeginPass(vkCmd, "Deferred") : -1;
             if (!this.vkDeferred.RenderDeferredFrame(this.gpuVb, this.gpuIb, this.idxCount, this.instCount,
                                                      vs, copyToReadback && !runSsrTaa && !runSsao && !runPost, false)) {
                 if (batched) { this.vkDev.AbortFrameBatch(); }
                 return false;
             }
+            if (profRec && pidDef >= 0) { this.vkProfiler.EndPass(vkCmd, pidDef); }
             this.lastFrameUsedDeferred = true;
             if (runSsrTaa && this.vkSsrTaa != null) {
                 if (this.reuseVkSsrTaa == null) { this.reuseVkSsrTaa = new VulkanSsrTaaConfig3D(); }
@@ -976,21 +987,25 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
                 stc.EnableSsr = postCfg.EnableSsr; stc.EnableTaa = postCfg.EnableTaa;
                 stc.SsrStrength = postCfg.SsrStrength; stc.TaaAlpha = postCfg.TaaAlpha;
                 float[] prevVp = this.prevDeferredVp != null ? this.prevDeferredVp : vs.ViewProjColMajor;
+                int pidSsr = profRec ? this.vkProfiler.BeginPass(vkCmd, "SsrTaa") : -1;
                 if (!this.vkSsrTaa.ExecuteOnDeferredPipeline(this.vkDeferred, vs.ViewProjColMajor, prevVp,
                                                              s.EyeX, s.EyeY, s.EyeZ, stc, copyToReadback && !runPost, false)) {
                     if (batched) { this.vkDev.AbortFrameBatch(); }
                     return false;
                 }
+                if (profRec && pidSsr >= 0) { this.vkProfiler.EndPass(vkCmd, pidSsr); }
                 this.prevDeferredVp = vs.ViewProjColMajor;
                 this.lastFrameUsedSsrTaa = true;
             } else if (runSsao && this.vkSsao != null) {
                 if (this.reuseVkSsao == null) { this.reuseVkSsao = new VulkanSsaoConfig3D(); }
                 VulkanSsaoConfig3D sc = this.reuseVkSsao;
                 sc.NearPlane = s.ZNear; sc.FarPlane = s.ZFar; sc.Strength = postCfg.SsaoStrength;
+                int pidAo = profRec ? this.vkProfiler.BeginPass(vkCmd, "Ssao") : -1;
                 if (!this.vkDeferred.ExecuteSsao(this.vkSsao, sc, copyToReadback && !runPost, false)) {
                     if (batched) { this.vkDev.AbortFrameBatch(); }
                     return false;
                 }
+                if (profRec && pidAo >= 0) { this.vkProfiler.EndPass(vkCmd, pidAo); }
                 this.lastFrameUsedSsao = true;
             }
             if (runPost && this.vkPost != null) {
@@ -999,6 +1014,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
                 vc.BloomThreshold = postCfg.BloomThreshold; vc.BloomIntensity = postCfg.BloomIntensity;
                 vc.Exposure = postCfg.Exposure; vc.VignetteStrength = postCfg.VignetteStrength;
                 vc.FxaaStrength = postCfg.FxaaStrength;
+                int pidPost = profRec ? this.vkProfiler.BeginPass(vkCmd, "PostProcess") : -1;
                 bool pOk = this.lastFrameUsedSsrTaa && this.vkSsrTaa != null
                     ? this.vkSsrTaa.ExecutePostProcess(this.vkPost, vc, copyToReadback, false)
                     : (this.lastFrameUsedSsao && this.vkSsao != null
@@ -1008,9 +1024,13 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
                     if (batched) { this.vkDev.AbortFrameBatch(); }
                     return false;
                 }
+                if (profRec && pidPost >= 0) { this.vkProfiler.EndPass(vkCmd, pidPost); }
                 this.lastFrameUsedPost = true;
             }
-            if (batched && !this.vkDev.EndFrameBatchAndWait()) { return false; }
+            if (batched) {
+                if (!this.vkDev.EndFrameBatchAndWait()) { return false; }
+                if (profRec) { this.vkProfiler.ReadbackResults(); }
+            }
             return true;
         }
 #endif
@@ -1191,20 +1211,28 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             fl.EnableShadows = true; fl.ShadowBias = s.ShadowBias; fl.ShadowStrength = s.ShadowStrength;
             bool runSsao = wantSsao && this.EnsureVkSsao();
             bool runPost = wantPost && this.EnsureVkPost();
-            bool batched = (runSsao || runPost) && this.vkDev.BeginFrameBatch();
+            bool profOn = this.vkProfiler != null && this.vkProfiler.IsReady;
+            bool batched = (runSsao || runPost || profOn) && this.vkDev.BeginFrameBatch();
+            bool profRec = profOn && batched;
+            nint vkCmd = profRec ? this.vkDev.RawCommandBuffer : (nint)0;
+            if (profRec) { this.vkProfiler.BeginFrame(vkCmd); }
+            int pidFwd = profRec ? this.vkProfiler.BeginPass(vkCmd, "ForwardShadow") : -1;
             if (!this.vkShadow.RenderInstancedFrame(this.gpuVb, this.gpuIb, this.idxCount, this.instCount,
                                                     fl, clearR, clearG, clearB, copyToReadback && !runSsao && !runPost, false)) {
                 if (batched) { this.vkDev.AbortFrameBatch(); }
                 return false;
             }
+            if (profRec && pidFwd >= 0) { this.vkProfiler.EndPass(vkCmd, pidFwd); }
             if (runSsao && this.vkSsao != null) {
                 if (this.reuseVkSsao == null) { this.reuseVkSsao = new VulkanSsaoConfig3D(); }
                 VulkanSsaoConfig3D sc = this.reuseVkSsao;
                 sc.NearPlane = postCfg.SsaoNearPlane; sc.FarPlane = postCfg.SsaoFarPlane; sc.Strength = postCfg.SsaoStrength;
+                int pidAo = profRec ? this.vkProfiler.BeginPass(vkCmd, "Ssao") : -1;
                 if (!this.vkSsao.ExecuteOnInstancedPipeline(this.vkShadow, sc, copyToReadback && !runPost, false)) {
                     if (batched) { this.vkDev.AbortFrameBatch(); }
                     return false;
                 }
+                if (profRec && pidAo >= 0) { this.vkProfiler.EndPass(vkCmd, pidAo); }
                 this.lastFrameUsedSsao = true;
             }
             if (runPost && this.vkPost != null) {
@@ -1213,6 +1241,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
                 vc.BloomThreshold = postCfg.BloomThreshold; vc.BloomIntensity = postCfg.BloomIntensity;
                 vc.Exposure = postCfg.Exposure; vc.VignetteStrength = postCfg.VignetteStrength;
                 vc.FxaaStrength = postCfg.FxaaStrength;
+                int pidPost = profRec ? this.vkProfiler.BeginPass(vkCmd, "PostProcess") : -1;
                 bool pOk = this.lastFrameUsedSsao && this.vkSsao != null
                     ? this.vkSsao.ExecutePostProcess(this.vkPost, vc, copyToReadback, false)
                     : this.vkPost.ExecuteOnInstancedPipeline(this.vkShadow, vc, copyToReadback, false);
@@ -1220,9 +1249,13 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
                     if (batched) { this.vkDev.AbortFrameBatch(); }
                     return false;
                 }
+                if (profRec && pidPost >= 0) { this.vkProfiler.EndPass(vkCmd, pidPost); }
                 this.lastFrameUsedPost = true;
             }
-            if (batched && !this.vkDev.EndFrameBatchAndWait()) { return false; }
+            if (batched) {
+                if (!this.vkDev.EndFrameBatchAndWait()) { return false; }
+                if (profRec) { this.vkProfiler.ReadbackResults(); }
+            }
             return true;
         }
 #endif
@@ -1919,6 +1952,9 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
 #endif
 #if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.vkDeferred != null) { this.vkDeferred.Dispose(); this.vkDeferred = null; }
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.vkProfiler != null) { this.vkProfiler.Dispose(); this.vkProfiler = null; }
 #endif
 #if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.vkShadow != null) { this.vkShadow.Dispose(); this.vkShadow = null; }

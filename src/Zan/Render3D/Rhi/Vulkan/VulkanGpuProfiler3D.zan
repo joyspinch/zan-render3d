@@ -1,0 +1,220 @@
+// VulkanGpuProfiler3D.zan: 纯 Zan 原生 Vulkan 硬件 GPU 时间戳性能分析器（零 C 胶水）。
+//
+// 基于 VkQueryPool(VK_QUERY_TYPE_TIMESTAMP) + vkCmdResetQueryPool + vkCmdWriteTimestamp + vkGetQueryPoolResults：
+//   - 在 CommandBuffer 录制阶段按 Pass 写入 TOP_OF_PIPE / BOTTOM_OF_PIPE 硬件 GPU 时间戳；
+//   - 帧提交并 Fence 完成后一次性回读 64-bit 硬件计数器，乘以 VkPhysicalDeviceLimits.timestampPeriod 换算精确毫秒耗时；
+//   - 与 D3D12GpuProfiler3D / MetalGpuProfiler3D API 完全齐平，打通三后端 LastGpuFrameMs 与 DRS 动态分辨率闭环。
+
+using System;
+using System.Runtime.InteropServices;
+
+namespace Zan.Render3D.Rhi.Vulkan;
+
+public sealed class VulkanGpuProfiler3D : IDisposable {
+    private const int VkSuccess = 0;
+    private const uint VkStructureTypeQueryPoolCreateInfo = 11u;
+    private const uint VkQueryTypeTimestamp = 2u;
+    private const uint VkPipelineStageTopOfPipeBit = 0x00000001u;
+    private const uint VkPipelineStageBottomOfPipeBit = 0x00002000u;
+    private const uint VkQueryResult64Bit = 0x00000001u;
+    private const uint VkQueryResultWaitBit = 0x00000002u;
+
+    private VulkanDevice3D vk;
+    private nint fnCreateQueryPool;
+    private nint fnDestroyQueryPool;
+    private nint fnCmdResetQueryPool;
+    private nint fnCmdWriteTimestamp;
+    private nint fnGetQueryPoolResults;
+
+    private ulong queryPool;
+    private nint readbackBuf;
+    private int maxPasses;
+    private int passCount;
+    private string[] passNames;
+    private double[] passMs;
+    private double totalGpuMs;
+    private float timestampPeriodNs;
+    private bool ready;
+
+    public VulkanGpuProfiler3D(VulkanDevice3D device) {
+        this.vk = device;
+        this.timestampPeriodNs = 1.0f;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int MaxPasses { get { return this.maxPasses; } }
+    public int RecordedPassCount { get { return this.passCount; } }
+    public float TimestampPeriodNs { get { return this.timestampPeriodNs; } }
+    public double TotalGpuMs { get { return this.totalGpuMs; } }
+
+    public static int ClampMaxPasses(int maxPassCapacity) {
+        return maxPassCapacity > 0 ? (maxPassCapacity > 128 ? 128 : maxPassCapacity) : 32;
+    }
+
+    public static double ComputeDurationMs(ulong startTicks, ulong endTicks, float periodNs) {
+        if (endTicks <= startTicks || periodNs <= 0.0f) { return 0.0; }
+        return (double)(endTicks - startTicks) * (double)periodNs / 1000000.0;
+    }
+
+    public bool Initialize(int maxPassCapacity) {
+        if (this.vk == null || !this.vk.IsReady || this.vk.RawDevice == (nint)0) { return false; }
+        this.Dispose();
+
+        nint dev = this.vk.RawDevice;
+        this.fnCreateQueryPool = VulkanLoader.GetDeviceProc(dev, "vkCreateQueryPool");
+        this.fnDestroyQueryPool = VulkanLoader.GetDeviceProc(dev, "vkDestroyQueryPool");
+        this.fnCmdResetQueryPool = VulkanLoader.GetDeviceProc(dev, "vkCmdResetQueryPool");
+        this.fnCmdWriteTimestamp = VulkanLoader.GetDeviceProc(dev, "vkCmdWriteTimestamp");
+        this.fnGetQueryPoolResults = VulkanLoader.GetDeviceProc(dev, "vkGetQueryPoolResults");
+        if (this.fnCreateQueryPool == (nint)0 || this.fnDestroyQueryPool == (nint)0
+            || this.fnCmdResetQueryPool == (nint)0 || this.fnCmdWriteTimestamp == (nint)0
+            || this.fnGetQueryPoolResults == (nint)0) {
+            return false;
+        }
+
+        this.maxPasses = ClampMaxPasses(maxPassCapacity);
+        uint queryCount = (uint)(this.maxPasses * 2);
+
+        nint qpci = NativeMemory.Alloc(32);
+        if (qpci == (nint)0) { return false; }
+        ulong pool = 0UL;
+        int rc = -1;
+        try {
+            NativeMemory.Fill(qpci, 0, 32);
+            NativeMemory.Write<uint>(qpci + (nint)0, VkStructureTypeQueryPoolCreateInfo);
+            NativeMemory.Write<uint>(qpci + (nint)20, VkQueryTypeTimestamp);
+            NativeMemory.Write<uint>(qpci + (nint)24, queryCount);
+            rc = NativeMemory.Invoke<int>(this.fnCreateQueryPool, dev, qpci, (nint)0, ref pool);
+        } finally {
+            NativeMemory.Free(qpci);
+        }
+        if (rc != VkSuccess || pool == 0UL) { return false; }
+
+        long bufBytes = (long)queryCount * 8L;
+        nint rb = NativeMemory.Alloc(bufBytes);
+        if (rb == (nint)0) {
+            NativeMemory.InvokeVoid(this.fnDestroyQueryPool, dev, pool, (nint)0);
+            return false;
+        }
+        NativeMemory.Fill(rb, 0, bufBytes);
+
+        this.queryPool = pool;
+        this.readbackBuf = rb;
+        this.timestampPeriodNs = this.vk.TimestampPeriodNs > 0.0f ? this.vk.TimestampPeriodNs : 1.0f;
+        this.passNames = new string[this.maxPasses];
+        this.passMs = new double[this.maxPasses];
+        this.passCount = 0;
+        this.totalGpuMs = 0.0;
+        this.ready = true;
+        return true;
+    }
+
+    // 在每帧录制开始时重置当前查询池（必须在 RenderPass 之外调用）。
+    public void BeginFrame(nint cmdBuf) {
+        this.passCount = 0;
+        this.totalGpuMs = 0.0;
+        if (!this.ready || cmdBuf == (nint)0 || this.queryPool == 0UL) { return; }
+        NativeMemory.InvokeVoid(this.fnCmdResetQueryPool, cmdBuf, this.queryPool, 0u, (uint)(this.maxPasses * 2));
+    }
+
+    public void BeginFrame() {
+        this.BeginFrame(this.vk != null ? this.vk.RawCommandBuffer : (nint)0);
+    }
+
+    // 在 Pass 开始前写入 TOP_OF_PIPE 硬件 GPU 时间戳，返回 passId。
+    public int BeginPass(nint cmdBuf, string passName) {
+        if (!this.ready || cmdBuf == (nint)0 || this.queryPool == 0UL || this.passCount >= this.maxPasses) { return -1; }
+        int idx = this.passCount;
+        this.passCount = this.passCount + 1;
+        this.passNames[idx] = passName != null ? passName : ("Pass" + idx);
+        this.passMs[idx] = 0.0;
+        NativeMemory.InvokeVoid(this.fnCmdWriteTimestamp, cmdBuf, VkPipelineStageTopOfPipeBit, this.queryPool, (uint)(idx * 2));
+        return idx;
+    }
+
+    public int BeginPass(string passName) {
+        return this.BeginPass(this.vk != null ? this.vk.RawCommandBuffer : (nint)0, passName);
+    }
+
+    // 在 Pass 结束后写入 BOTTOM_OF_PIPE 硬件 GPU 时间戳。
+    public void EndPass(nint cmdBuf, int passId) {
+        if (!this.ready || cmdBuf == (nint)0 || this.queryPool == 0UL || passId < 0 || passId >= this.passCount) { return; }
+        NativeMemory.InvokeVoid(this.fnCmdWriteTimestamp, cmdBuf, VkPipelineStageBottomOfPipeBit, this.queryPool, (uint)(passId * 2 + 1));
+    }
+
+    public void EndPass(int passId) {
+        this.EndPass(this.vk != null ? this.vk.RawCommandBuffer : (nint)0, passId);
+    }
+
+    // 在 Fence 完成后从 VkQueryPool 一次性回读全部已记录 Pass 的 64-bit 硬件时间戳并换算毫秒耗时。
+    public bool ReadbackResults() {
+        if (!this.ready || this.vk == null || this.vk.RawDevice == (nint)0
+            || this.queryPool == 0UL || this.readbackBuf == (nint)0 || this.passCount <= 0) {
+            return false;
+        }
+        uint qCount = (uint)(this.passCount * 2);
+        ulong dataBytes = (ulong)qCount * 8UL;
+        int rc = NativeMemory.Invoke<int>(
+            this.fnGetQueryPoolResults,
+            this.vk.RawDevice,
+            this.queryPool,
+            0u,
+            qCount,
+            dataBytes,
+            this.readbackBuf,
+            8UL,
+            VkQueryResult64Bit | VkQueryResultWaitBit);
+        if (rc != VkSuccess) { return false; }
+
+        double sum = 0.0;
+        for (int i = 0; i < this.passCount; i = i + 1) {
+            ulong t0 = NativeMemory.Read<ulong>(this.readbackBuf + (nint)((long)(i * 2) * 8L));
+            ulong t1 = NativeMemory.Read<ulong>(this.readbackBuf + (nint)((long)(i * 2 + 1) * 8L));
+            double ms = ComputeDurationMs(t0, t1, this.timestampPeriodNs);
+            this.passMs[i] = ms;
+            sum = sum + ms;
+        }
+        this.totalGpuMs = sum;
+        return true;
+    }
+
+    // 便捷测量单个 Vulkan 命令块并返回真实硬件 GPU 毫秒耗时（失败返回 -1.0）。
+    public double MeasureCommandBlock(string passName, Action<nint> record) {
+        if (!this.ready || record == null || this.vk == null) { return -1.0; }
+        int passId = -1;
+        bool ok = this.vk.ExecuteAndWaitInternal((nint cmd) => {
+            this.BeginFrame(cmd);
+            passId = this.BeginPass(cmd, passName);
+            record(cmd);
+            this.EndPass(cmd, passId);
+        });
+        if (!ok || passId < 0 || !this.ReadbackResults()) { return -1.0; }
+        return this.passMs[0];
+    }
+
+    public string GetPassName(int index) {
+        if (this.passNames == null || index < 0 || index >= this.passCount) { return ""; }
+        return this.passNames[index];
+    }
+
+    public double GetPassGpuMs(int index) {
+        if (this.passMs == null || index < 0 || index >= this.passCount) { return 0.0; }
+        return this.passMs[index];
+    }
+
+    public void Dispose() {
+        if (this.vk != null && this.vk.RawDevice != (nint)0 && this.queryPool != 0UL && this.fnDestroyQueryPool != (nint)0) {
+            NativeMemory.InvokeVoid(this.fnDestroyQueryPool, this.vk.RawDevice, this.queryPool, (nint)0);
+        }
+        this.queryPool = 0UL;
+        if (this.readbackBuf != (nint)0) {
+            NativeMemory.Free(this.readbackBuf);
+            this.readbackBuf = (nint)0;
+        }
+        this.ready = false;
+        this.passCount = 0;
+        this.totalGpuMs = 0.0;
+        this.passNames = null;
+        this.passMs = null;
+    }
+}

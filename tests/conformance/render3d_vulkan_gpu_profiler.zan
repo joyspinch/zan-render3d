@@ -1,0 +1,100 @@
+// Conformance test: VulkanGpuProfiler3D 硬件 GPU 时间戳分析器与三后端 GpuProfilerReady / DRS 齐平验证。
+// 验证纯计算边界、未就绪设备防御，并在本机 Vulkan 运行时可用时验证真实 VkQueryPool 时间戳回读与多 Pass 统计。
+
+using System;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.Universal;
+
+class Program {
+    static int Main() {
+        // 1. 纯参数与时间换算契约验证（跨平台无条件执行）
+        if (VulkanGpuProfiler3D.ClampMaxPasses(0) != 32) { Console.WriteLine("FAIL clamp0"); return 1; }
+        if (VulkanGpuProfiler3D.ClampMaxPasses(-4) != 32) { Console.WriteLine("FAIL clampNeg"); return 2; }
+        if (VulkanGpuProfiler3D.ClampMaxPasses(24) != 24) { Console.WriteLine("FAIL clamp24"); return 3; }
+        if (VulkanGpuProfiler3D.ClampMaxPasses(512) != 128) { Console.WriteLine("FAIL clampMax"); return 4; }
+
+        double d1 = VulkanGpuProfiler3D.ComputeDurationMs(1000UL, 2000UL, 1.0f);
+        if (d1 < 0.000999 || d1 > 0.001001) { Console.WriteLine("FAIL dur1"); return 5; }
+        double d2 = VulkanGpuProfiler3D.ComputeDurationMs(1000UL, 2000UL, 41.666668f);
+        if (d2 < 0.041 || d2 > 0.042) { Console.WriteLine("FAIL dur2"); return 6; }
+        if (VulkanGpuProfiler3D.ComputeDurationMs(2000UL, 1000UL, 1.0f) != 0.0) { Console.WriteLine("FAIL durRev"); return 7; }
+        if (VulkanGpuProfiler3D.ComputeDurationMs(1000UL, 1000UL, 1.0f) != 0.0) { Console.WriteLine("FAIL durEq"); return 8; }
+        if (VulkanGpuProfiler3D.ComputeDurationMs(1000UL, 2000UL, 0.0f) != 0.0) { Console.WriteLine("FAIL durZeroP"); return 9; }
+
+        // 2. 空/未就绪设备安全防御验证
+        VulkanGpuProfiler3D bad = new VulkanGpuProfiler3D(null);
+        if (bad.Initialize(16) || bad.IsReady) { bad.Dispose(); Console.WriteLine("FAIL badInit"); return 10; }
+        if (bad.ReadbackResults()) { bad.Dispose(); Console.WriteLine("FAIL badRb"); return 11; }
+        if (bad.MeasureCommandBlock("Noop", (nint cmd) => { }) >= 0.0) { bad.Dispose(); Console.WriteLine("FAIL badMeas"); return 12; }
+        if (bad.GetPassName(0) != "" || bad.GetPassGpuMs(0) != 0.0) { bad.Dispose(); Console.WriteLine("FAIL badIdx"); return 13; }
+        bad.Dispose();
+
+        // 3. 若本机 Vulkan 运行时可用，执行真实硬件 VkQueryPool 时间戳回读验证
+        if (VulkanDevice3D.IsRuntimeAvailable()) {
+            VulkanDevice3D dev = new VulkanDevice3D();
+            if (dev.Initialize()) {
+                if (dev.TimestampPeriodNs <= 0.0f) {
+                    dev.Dispose();
+                    Console.WriteLine("FAIL period");
+                    return 14;
+                }
+                VulkanGpuProfiler3D prof = new VulkanGpuProfiler3D(dev);
+                if (!prof.Initialize(16) || !prof.IsReady || prof.MaxPasses != 16) {
+                    prof.Dispose();
+                    dev.Dispose();
+                    Console.WriteLine("FAIL vkProfInit");
+                    return 15;
+                }
+                double ms = prof.MeasureCommandBlock("VkTimestampProbe", (nint cmd) => { });
+                if (ms < 0.0 || prof.RecordedPassCount != 1 || prof.GetPassName(0) != "VkTimestampProbe") {
+                    prof.Dispose();
+                    dev.Dispose();
+                    Console.WriteLine("FAIL vkMeas");
+                    return 16;
+                }
+                if (dev.BeginFrameBatch()) {
+                    prof.BeginFrame();
+                    int p0 = prof.BeginPass("PassA");
+                    prof.EndPass(p0);
+                    int p1 = prof.BeginPass("PassB");
+                    prof.EndPass(p1);
+                    if (!dev.EndFrameBatchAndWait() || !prof.ReadbackResults()
+                        || prof.RecordedPassCount != 2
+                        || prof.GetPassName(0) != "PassA"
+                        || prof.GetPassName(1) != "PassB"
+                        || prof.TotalGpuMs < 0.0) {
+                        prof.Dispose();
+                        dev.Dispose();
+                        Console.WriteLine("FAIL vkBatch");
+                        return 17;
+                    }
+                }
+                prof.Dispose();
+            }
+            dev.Dispose();
+        }
+
+        // 4. UniversalMasterRenderer3D 统一入口验证
+        UniversalMasterRenderer3D master = new UniversalMasterRenderer3D();
+        if (master.InitializeAuto(64, 64, 256, 64)) {
+            if (master.ActiveBackend == GpuBackendKind3D.Vulkan) {
+                if (!master.GpuProfilerReady || master.VulkanGpuProfiler == null || !master.VulkanGpuProfiler.IsReady) {
+                    master.Dispose();
+                    Console.WriteLine("FAIL masterVkProf");
+                    return 18;
+                }
+            }
+            float drsScale = master.SampleLastGpuFrameForDrs();
+            if (drsScale <= 0.0f || drsScale > 2.0f) {
+                master.Dispose();
+                Console.WriteLine("FAIL masterDrs");
+                return 19;
+            }
+        }
+        master.Dispose();
+
+        Console.WriteLine("VULKAN_GPU_PROFILER_OK");
+        return 0;
+    }
+}
