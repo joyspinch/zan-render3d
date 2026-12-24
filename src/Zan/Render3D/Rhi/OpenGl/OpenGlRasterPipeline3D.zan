@@ -513,7 +513,7 @@ public sealed class OpenGlRasterPipeline3D {
         }
     }
 
-    public bool RenderFrame(List<OpenGlDrawItem3D> items, OpenGlLighting3D lit, float clearR, float clearG, float clearB) {
+    public bool RenderFrame(List<OpenGlDrawItem3D> items, OpenGlLighting3D lit, float clearR, float clearG, float clearB, float clearA = 1.0f) {
         if (!this.ready || items == null || lit == null || !this.gl.MakeCurrent()) { return false; }
 
         bool runShadow = lit.ShadowsEnabled && this.shadowFbo != 0u && this.shadowDepthTex != 0u && this.shadowProgram != 0u;
@@ -547,7 +547,7 @@ public sealed class OpenGlRasterPipeline3D {
             NativeMemory.InvokeVoid(this.gl.FnBindVertexArray, 0u);
         }
 
-        if (!this.BeginBatchInternal(lit, clearR, clearG, clearB, runShadow)) { return false; }
+        if (!this.BeginBatchInternal(lit, clearR, clearG, clearB, runShadow, clearA)) { return false; }
         for (int i = 0; i < items.Count; i = i + 1) {
             OpenGlDrawItem3D it = items[i];
             if (it == null) { continue; }
@@ -563,12 +563,12 @@ public sealed class OpenGlRasterPipeline3D {
     }
 
     // 保留旧逐项批处理入口以兼容直接调用方（默认不运行阴影预通道）。
-    internal bool BeginBatch(OpenGlLighting3D lit, float clearR, float clearG, float clearB) {
+    internal bool BeginBatch(OpenGlLighting3D lit, float clearR, float clearG, float clearB, float clearA = 1.0f) {
         if (!this.ready || lit == null || !this.gl.MakeCurrent()) { return false; }
-        return this.BeginBatchInternal(lit, clearR, clearG, clearB, false);
+        return this.BeginBatchInternal(lit, clearR, clearG, clearB, false, clearA);
     }
 
-    private bool BeginBatchInternal(OpenGlLighting3D lit, float clearR, float clearG, float clearB, bool shadowReady) {
+    private bool BeginBatchInternal(OpenGlLighting3D lit, float clearR, float clearG, float clearB, bool shadowReady, float clearA = 1.0f) {
         this.boundVao = 0u;
         this.boundTexture = 0u;
         this.boundNormalTexture = 0u;
@@ -584,7 +584,7 @@ public sealed class OpenGlRasterPipeline3D {
         NativeMemory.InvokeVoid(this.gl.FnViewport, 0, 0, this.width, this.height);
         NativeMemory.InvokeVoid(this.gl.FnEnable, GlDepthTest);
         NativeMemory.InvokeVoid(this.gl.FnDepthFunc, GlLequal);
-        NativeMemory.InvokeVoid(this.gl.FnClearColor, clearR, clearG, clearB, 1.0f);
+        NativeMemory.InvokeVoid(this.gl.FnClearColor, clearR, clearG, clearB, clearA);
         NativeMemory.InvokeVoid(this.gl.FnClear, GlColorBufferBit | GlDepthBufferBit);
         NativeMemory.InvokeVoid(this.gl.FnUseProgram, this.program);
 

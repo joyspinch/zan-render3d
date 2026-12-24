@@ -1009,11 +1009,11 @@ public sealed class UniversalRenderer3D : IDisposable {
 #endif
 #if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.DesktopGl33 && this.glPipe != null) {
-            return this.RenderOpenGlFrame(items, l, clearR, clearG, clearB);
+            return this.RenderOpenGlFrame(items, l, clearR, clearG, clearB, clearA);
         }
 #endif
         if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null) {
-            return this.RenderSoftwareFrame(items, l, clearR, clearG, clearB);
+            return this.RenderSoftwareFrame(items, l, clearR, clearG, clearB, clearA);
         }
         return false;
     }
@@ -1195,7 +1195,7 @@ public sealed class UniversalRenderer3D : IDisposable {
 #endif
 
 #if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
-    private bool RenderOpenGlFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb) {
+    private bool RenderOpenGlFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb, float ca = 1.0f) {
         if (this.glLighting == null) { this.glLighting = new OpenGlLighting3D(); }
         if (this.glFrameList == null) { this.glFrameList = new List<OpenGlDrawItem3D>(); this.glItemPool = new List<OpenGlDrawItem3D>(); }
         OpenGlLighting3D glLit = this.glLighting;
@@ -1246,7 +1246,7 @@ public sealed class UniversalRenderer3D : IDisposable {
             it.AoStrength = u.AoStrength;
             list.Add(it);
         }
-        bool ok = this.glPipe.RenderFrame(list, glLit, cr, cg, cb);
+        bool ok = this.glPipe.RenderFrame(list, glLit, cr, cg, cb, ca);
         glLit.ViewProjColMajor = null;
         glLit.ModelColMajor = null;
         return ok;
@@ -1254,9 +1254,9 @@ public sealed class UniversalRenderer3D : IDisposable {
 
 #endif
 
-    private bool RenderSoftwareFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb) {
-        int r8 = ClampByte(cr); int g8 = ClampByte(cg); int b8 = ClampByte(cb);
-        int argb = unchecked((int)(0xFF000000u | ((uint)r8 << 16) | ((uint)g8 << 8) | (uint)b8));
+    private bool RenderSoftwareFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb, float ca = 1.0f) {
+        int a8 = ClampByte(ca); int r8 = ClampByte(cr); int g8 = ClampByte(cg); int b8 = ClampByte(cb);
+        int argb = unchecked((int)(((uint)a8 << 24) | ((uint)r8 << 16) | ((uint)g8 << 8) | (uint)b8));
         this.softRaster.Clear(argb);
         this.softRaster.ClearLights();
         float softAmb = l.Ambient;
