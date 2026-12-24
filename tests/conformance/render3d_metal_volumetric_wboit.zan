@@ -1,0 +1,187 @@
+// render3d_metal_volumetric_wboit.zan: Apple Metal 原生 Froxel 3D 体积光雾 + 硬件 2-MRT WBOIT + UniversalMasterRenderer3D 一致性测试。
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Abstractions;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Universal;
+
+namespace Render3DMetalVolumetricWboitTest;
+
+public class Program {
+    private static void WriteQuadVertex(nint dst, int idx, float x, float y, float z,
+                                        float r, float g, float b, float a) {
+        long f = (long)idx * 12L;
+        NativeMemory.At<float>(dst, f + 0L)  = x;
+        NativeMemory.At<float>(dst, f + 1L)  = y;
+        NativeMemory.At<float>(dst, f + 2L)  = z;
+        NativeMemory.At<float>(dst, f + 3L)  = 0.0f;
+        NativeMemory.At<float>(dst, f + 4L)  = 0.0f;
+        NativeMemory.At<float>(dst, f + 5L)  = 1.0f;
+        NativeMemory.At<float>(dst, f + 6L)  = 0.0f;
+        NativeMemory.At<float>(dst, f + 7L)  = 0.0f;
+        NativeMemory.At<float>(dst, f + 8L)  = r;
+        NativeMemory.At<float>(dst, f + 9L)  = g;
+        NativeMemory.At<float>(dst, f + 10L) = b;
+        NativeMemory.At<float>(dst, f + 11L) = a;
+    }
+
+    private static long CreateQuadVb(MetalDevice3D dev, float halfW, float halfH, float z,
+                                     float r, float g, float b, float a) {
+        long vBytes = 4L * 48L;
+        nint p = NativeMemory.Alloc(vBytes);
+        if (p == (nint)0) { return 0L; }
+        WriteQuadVertex(p, 0, -halfW, -halfH, z, r, g, b, a);
+        WriteQuadVertex(p, 1,  halfW, -halfH, z, r, g, b, a);
+        WriteQuadVertex(p, 2,  halfW,  halfH, z, r, g, b, a);
+        WriteQuadVertex(p, 3, -halfW,  halfH, z, r, g, b, a);
+        long vb = dev.CreateBuffer(vBytes, GpuBufferUsage3D.Upload);
+        bool ok = vb != 0L && dev.UploadBuffer(vb, p, vBytes, 0L);
+        NativeMemory.Free(p);
+        if (!ok && vb != 0L) { dev.DestroyBuffer(vb); return 0L; }
+        return vb;
+    }
+
+    private static long CreateQuadIb(MetalDevice3D dev) {
+        long iBytes = 6L * 4L;
+        nint p = NativeMemory.Alloc(iBytes);
+        if (p == (nint)0) { return 0L; }
+        NativeMemory.At<uint>(p, 0L) = 0u; NativeMemory.At<uint>(p, 1L) = 1u; NativeMemory.At<uint>(p, 2L) = 2u;
+        NativeMemory.At<uint>(p, 3L) = 0u; NativeMemory.At<uint>(p, 4L) = 2u; NativeMemory.At<uint>(p, 5L) = 3u;
+        long ib = dev.CreateBuffer(iBytes, GpuBufferUsage3D.Upload);
+        bool ok = ib != 0L && dev.UploadBuffer(ib, p, iBytes, 0L);
+        NativeMemory.Free(p);
+        if (!ok && ib != 0L) { dev.DestroyBuffer(ib); return 0L; }
+        return ib;
+    }
+
+    public static int Main() {
+        // 1. 验证 MetalVolumetricWboitConfig3D 默认参数与维度常量
+        if (MetalVolumetricWboit3D.FroxelW != 64 || MetalVolumetricWboit3D.FroxelH != 36 || MetalVolumetricWboit3D.FroxelD != 32) {
+            return 1;
+        }
+        MetalVolumetricWboitConfig3D cfg = new MetalVolumetricWboitConfig3D();
+        if (cfg.ViewProjColMajor == null || cfg.ViewProjColMajor.Length != 16) { return 2; }
+        if (cfg.FogDensity < 0.04f || cfg.FogDensity > 0.05f) { return 3; }
+        if (cfg.AnisotropyG < 0.6f || cfg.AnisotropyG > 0.7f) { return 4; }
+        if (!cfg.EnableVolumetricFog || !cfg.EnableWboit) { return 5; }
+
+        // 2. 全平台静态 MSL 2.x 着色器契约验证
+        string msl = MetalVolumetricWboit3D.BuildVolumetricWboitMsl();
+        if (msl == null || msl.Length < 2500) { return 6; }
+        if (!msl.Contains("vertex WboitVSOut WboitVS")) { return 7; }
+        if (!msl.Contains("fragment WboitFSOut WboitFS")) { return 8; }
+        if (!msl.Contains("kernel void FroxelInjectCS")) { return 9; }
+        if (!msl.Contains("kernel void FroxelIntegrateCS")) { return 10; }
+        if (!msl.Contains("kernel void CompositeCS")) { return 11; }
+        if (!msl.Contains("HgPhase") || !msl.Contains("gFroxelScatter") || !msl.Contains("gFroxelAccum")) { return 12; }
+
+        // 3. 验证空设备安全拒绝初始化且零泄漏
+        using (MetalVolumetricWboit3D nullVw = new MetalVolumetricWboit3D(null)) {
+            if (nullVw.IsReady) { return 13; }
+            if (nullVw.Initialize(128, 72)) { return 14; }
+            if (nullVw.RenderScene(null, null, null, null, 0, cfg, false)) { return 15; }
+        }
+
+        // 4. 验证 UniversalMasterRenderer3D Software 回落路径安全拒绝 VolumetricWboit
+        using (UniversalMasterRenderer3D sw = new UniversalMasterRenderer3D()) {
+            if (!sw.InitializeBackend(GpuBackendKind3D.Software, 64, 64, 0, 16, UniversalMasterRenderer3D.DeviceIndexAuto)) { return 16; }
+            if (sw.VolumetricWboitReady) { return 17; }
+            if (sw.EnableVolumetricWboit()) { return 18; }
+            if (sw.RenderVolumetricWboitFrame(cfg, false)) { return 19; }
+        }
+
+        // 5. 若运行环境开放 Metal IOKit，则执行真机 GPU Froxel 丁达尔对比 + 2-MRT WBOIT 交换律实测
+        using (MetalDevice3D dev = new MetalDevice3D()) {
+            if (dev.Initialize()) {
+                int w = 128;
+                int h = 72;
+                using (MetalVolumetricWboit3D vw = new MetalVolumetricWboit3D(dev)) {
+                    if (!vw.Initialize(w, h) || !vw.IsReady) { return 21; }
+
+                    cfg.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                        0.0f, 1.2f, 5.5f, 0.0f, 0.0f, 0.0f,
+                        50.0f * 3.14159265f / 180.0f, (float)w / (float)h, 0.2f, 60.0f, true);
+                    cfg.CamPosX = 0.0f; cfg.CamPosY = 1.2f; cfg.CamPosZ = 5.5f;
+                    cfg.EnableVolumetricFog = true;
+                    cfg.EnableWboit = false;
+                    cfg.ShaftBlockerX = -6.0f;
+                    cfg.ShaftBlockerHalfW = 4.5f;
+
+                    byte[] imgFog = new byte[w * h * 4];
+                    if (!vw.RenderScene(null, null, null, null, 0, cfg, true) || !vw.ReadbackRgba8(imgFog)) { return 22; }
+
+                    long leftSum = 0L;
+                    long rightSum = 0L;
+                    int cy = h / 2;
+                    for (int x = 8; x < w / 2 - 8; x = x + 1) {
+                        int o = (cy * w + x) * 4;
+                        leftSum = leftSum + (long)imgFog[o] + (long)imgFog[o + 1] + (long)imgFog[o + 2];
+                    }
+                    for (int x = w / 2 + 8; x < w - 8; x = x + 1) {
+                        int o = (cy * w + x) * 4;
+                        rightSum = rightSum + (long)imgFog[o] + (long)imgFog[o + 1] + (long)imgFog[o + 2];
+                    }
+                    if (rightSum <= leftSum) { return 23; }
+
+                    long vbRed = CreateQuadVb(dev, 1.6f, 1.2f, 0.8f, 1.0f, 0.12f, 0.12f, 0.55f);
+                    long vbBlue = CreateQuadVb(dev, 1.6f, 1.2f, -0.8f, 0.12f, 0.22f, 1.0f, 0.55f);
+                    long ibQuad = CreateQuadIb(dev);
+                    if (vbRed == 0L || vbBlue == 0L || ibQuad == 0L) {
+                        if (ibQuad != 0L) { dev.DestroyBuffer(ibQuad); }
+                        if (vbBlue != 0L) { dev.DestroyBuffer(vbBlue); }
+                        if (vbRed != 0L) { dev.DestroyBuffer(vbRed); }
+                        return 24;
+                    }
+
+                    cfg.EnableVolumetricFog = false;
+                    cfg.EnableWboit = true;
+                    long[] vbsAB = new long[] { vbRed, vbBlue };
+                    long[] vbsBA = new long[] { vbBlue, vbRed };
+                    int[] vcs = new int[] { 4, 4 };
+                    long[] ibs = new long[] { ibQuad, ibQuad };
+                    int[] ics = new int[] { 6, 6 };
+
+                    byte[] imgAB = new byte[w * h * 4];
+                    byte[] imgBA = new byte[w * h * 4];
+                    bool rOk = vw.RenderScene(vbsAB, vcs, ibs, ics, 2, cfg, true) && vw.ReadbackRgba8(imgAB)
+                            && vw.RenderScene(vbsBA, vcs, ibs, ics, 2, cfg, true) && vw.ReadbackRgba8(imgBA);
+                    dev.DestroyBuffer(ibQuad);
+                    dev.DestroyBuffer(vbBlue);
+                    dev.DestroyBuffer(vbRed);
+                    if (!rOk) { return 25; }
+
+                    int maxDiff = 0;
+                    for (int i = 0; i < w * h * 4; i = i + 1) {
+                        int d = (int)imgAB[i] - (int)imgBA[i];
+                        if (d < 0) { d = -d; }
+                        if (d > maxDiff) { maxDiff = d; }
+                    }
+                    int ctr = ((h / 2) * w + (w / 2)) * 4;
+                    int ctrR = (int)imgAB[ctr + 0];
+                    int ctrB = (int)imgAB[ctr + 2];
+                    if (maxDiff > 1 || ctrR < 80 || ctrB < 80) { return 26; }
+
+                    using (UniversalMasterRenderer3D mr = new UniversalMasterRenderer3D()) {
+                        if (!mr.InitializeAuto(w, h, 256, 64)) { return 30; }
+                        if (!mr.EnableVolumetricWboit() || !mr.VolumetricWboitReady) { return 31; }
+                        cfg.EnableVolumetricFog = true;
+                        cfg.EnableWboit = true;
+                        if (!mr.RenderVolumetricWboitFrame(cfg, true)) { return 32; }
+                        nint rbPtr = NativeMemory.Alloc((long)w * (long)h * 4L);
+                        if (rbPtr == (nint)0) { return 33; }
+                        bool rbOk = mr.ReadbackRgba8(rbPtr);
+                        int centerSum = (int)NativeMemory.Read<byte>(rbPtr + (nint)ctr)
+                                      + (int)NativeMemory.Read<byte>(rbPtr + (nint)(ctr + 1))
+                                      + (int)NativeMemory.Read<byte>(rbPtr + (nint)(ctr + 2));
+                        NativeMemory.Free(rbPtr);
+                        if (!rbOk || centerSum <= 0) { return 34; }
+                    }
+                }
+            }
+        }
+
+        Console.WriteLine("METAL_VOLUMETRIC_WBOIT_OK");
+        return 0;
+    }
+}
