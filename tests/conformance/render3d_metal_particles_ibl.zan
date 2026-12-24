@@ -1,0 +1,105 @@
+// render3d_metal_particles_ibl.zan: Apple Metal 原生 262,144 GPU 粒子物理系统 + GPU Compute IBL 实时烘焙器一致性测试。
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi.Metal;
+
+namespace Render3DMetalParticlesIblTest;
+
+public class Program {
+    public static int Main() {
+        // 1. 验证 MetalParticleSimConfig3D 与 MetalParticleSystem3D 常量与 48B 粒子布局
+        if (MetalParticleSystem3D.ParticleStrideBytes != 48 || MetalParticleSystem3D.MaxParticles != 262144) {
+            return 1;
+        }
+        MetalParticleSimConfig3D pcfg = new MetalParticleSimConfig3D();
+        if (pcfg.GravityY > -9.0f || pcfg.Restitution < 0.5f || pcfg.DeltaTime <= 0.0f) { return 2; }
+
+        nint pMem = NativeMemory.Alloc(96L);
+        if (pMem == (nint)0) { return 3; }
+        MetalParticleSystem3D.WriteParticle(pMem, 1, 1.5f, 2.5f, 3.5f, 0.25f, 4.0f, 5.0f, 6.0f, 2.0f, 0.9f, 0.5f, 0.2f, 0.1f);
+        float py = NativeMemory.At<float>(pMem, 13L);
+        float life = NativeMemory.At<float>(pMem, 19L);
+        float sz = NativeMemory.At<float>(pMem, 23L);
+        NativeMemory.Free(pMem);
+        if (py < 2.49f || py > 2.51f || life < 1.99f || life > 2.01f || sz < 0.09f || sz > 0.11f) { return 4; }
+
+        // 2. 验证粒子 MSL Compute 着色器完整性
+        string pMsl = MetalParticleSystem3D.BuildParticleMsl();
+        if (pMsl == null || pMsl.Length < 800) { return 5; }
+        if (!pMsl.Contains("kernel void CSMain") || !pMsl.Contains("device Particle* uParticles")) { return 6; }
+
+        // 3. 验证 MetalIblConfig3D 与 3-Pass IBL MSL 着色器完整性
+        MetalIblConfig3D icfg = new MetalIblConfig3D();
+        if (icfg.SunIntensity < 3.9f || icfg.PrefilterRoughness < 0.2f || icfg.PrefilterRoughness > 0.3f) { return 7; }
+        string iMsl = MetalIblBaker3D.BuildIblBakeMsl();
+        if (iMsl == null || iMsl.Length < 3000) { return 8; }
+        if (!iMsl.Contains("kernel void CSBakeBrdfLut")) { return 9; }
+        if (!iMsl.Contains("kernel void CSBakeIrradiance")) { return 10; }
+        if (!iMsl.Contains("kernel void CSBakePrefilter")) { return 11; }
+        if (!iMsl.Contains("ImportanceSampleGGX") || !iMsl.Contains("Hammersley")) { return 12; }
+
+        // 4. 验证空设备安全拒绝初始化且零泄漏
+        using (MetalParticleSystem3D nullPs = new MetalParticleSystem3D(null)) {
+            if (nullPs.IsReady || nullPs.Initialize(1024, 32) || nullPs.Step(pcfg, false)) { return 13; }
+        }
+        using (MetalIblBaker3D nullIbl = new MetalIblBaker3D(null)) {
+            if (nullIbl.IsReady || nullIbl.Initialize(64, 64, 32) || nullIbl.BakeAll(icfg, false)) { return 14; }
+        }
+
+        // 5. 若运行环境开放 Metal IOKit，则执行真机 GPU 粒子物理步进 + 三帧环异步步进 + IBL 三图烘焙回读
+        using (MetalDevice3D dev = new MetalDevice3D()) {
+            if (dev.Initialize()) {
+                using (MetalParticleSystem3D ps = new MetalParticleSystem3D(dev)) {
+                    if (!ps.Initialize(256, 16) || !ps.IsReady) { return 20; }
+                    nint initBuf = NativeMemory.Alloc(256L * 48L);
+                    if (initBuf == (nint)0) { return 21; }
+                    for (int i = 0; i < 256; i = i + 1) {
+                        MetalParticleSystem3D.WriteParticle(initBuf, i, 0.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 5.0f, 1.0f, 0.8f, 0.3f, 0.2f);
+                    }
+                    bool upOk = ps.UploadInitialParticles(initBuf, 256);
+                    NativeMemory.Free(initBuf);
+                    if (!upOk) { return 22; }
+
+                    pcfg.ActiveCount = 256;
+                    pcfg.DeltaTime = 0.05f;
+                    if (!ps.Step(pcfg, true)) { return 23; }
+
+                    nint outBuf = NativeMemory.Alloc(16L * 48L);
+                    if (outBuf == (nint)0) { return 24; }
+                    bool rbOk = ps.ReadbackSamples(outBuf, 16);
+                    float yAfter = NativeMemory.At<float>(outBuf, 1L);
+                    NativeMemory.Free(outBuf);
+                    if (!rbOk || yAfter >= 3.0f) { return 25; }
+
+                    using (MetalFrameRing3D ring = new MetalFrameRing3D(dev)) {
+                        if (!ring.Initialize(4096)) { return 26; }
+                        if (!ps.StepPipelined(ring, pcfg) || !ps.StepPipelined(ring, pcfg)) { return 27; }
+                        ring.FlushAll();
+                    }
+                }
+
+                using (MetalIblBaker3D ibl = new MetalIblBaker3D(dev)) {
+                    if (!ibl.Initialize(64, 64, 32) || !ibl.IsReady) { return 30; }
+                    if (!ibl.BakeAll(icfg, true)) { return 31; }
+                    nint lutMem = NativeMemory.Alloc(64L * 64L * 4L);
+                    nint irrMem = NativeMemory.Alloc(64L * 32L * 4L);
+                    if (lutMem == (nint)0 || irrMem == (nint)0) {
+                        if (lutMem != (nint)0) { NativeMemory.Free(lutMem); }
+                        if (irrMem != (nint)0) { NativeMemory.Free(irrMem); }
+                        return 32;
+                    }
+                    bool ok1 = ibl.ReadbackBrdfLutRgba8(lutMem);
+                    bool ok2 = ibl.ReadbackIrradianceRgba8(irrMem);
+                    int sampleLut = (int)NativeMemory.Read<byte>(lutMem + (nint)((32 * 64 + 32) * 4));
+                    int sampleIrr = (int)NativeMemory.Read<byte>(irrMem + (nint)((8 * 64 + 32) * 4));
+                    NativeMemory.Free(irrMem);
+                    NativeMemory.Free(lutMem);
+                    if (!ok1 || !ok2 || sampleLut <= 0 || sampleIrr <= 0) { return 33; }
+                }
+            }
+        }
+
+        Console.WriteLine("METAL_PARTICLES_IBL_OK");
+        return 0;
+    }
+}

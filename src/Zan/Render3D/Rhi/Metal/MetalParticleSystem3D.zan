@@ -1,0 +1,451 @@
+// MetalParticleSystem3D.zan: 纯 Zan Apple Metal 2.x/3.x 原生 GPU Compute 262,144 粒子物理模拟与碰撞系统（零 C 胶水）。
+//
+// 与 D3D12ParticleSystem3D 1:1 齐平：
+//   - 48B 粒子布局（posAge: float4, velLife: float4, colSize: float4），单次 Dispatch 驱动多达 262,144 颗粒子；
+//   - 全 GPU Compute 执行重力、空气阻尼、旋涡湍流、地面弹性碰撞与寿命到期确定性重生；
+//   - 支持同步单帧 Step(...) 与 MetalFrameRing3D 三帧并行零气泡异步 StepPipelined(...)，并支持按需 Blit 回读前 N 颗粒子状态。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+public sealed class MetalParticleSystem3D : IDisposable {
+    public const int ParticleStrideBytes = 48; // posAge(16B) + velLife(16B) + colSize(16B)
+    public const int MaxParticles = 262144;
+
+    private MetalDevice3D mtl;
+    private int capacity;
+    private int readbackCap;
+    private bool ready;
+
+    private nint library;
+    private nint computePso;
+
+    private long cbBuf;
+    private long uploadBuf;
+    private long gpuBuf;
+    private long readbackBuf;
+    private nint sizeBuf; // 48B: +0 grid(24B), +24 tg64(24B)
+    private nint lastFence;
+
+#if (MACOS || IOS) && ARM64
+    private static bool selsLoaded;
+    private static nint fnSend;
+    private static nint fnGetClass;
+    private static nint fnSelReg;
+    private static nint fnPoolPush;
+    private static nint fnPoolPop;
+    private static nint clsNsString;
+
+    private static nint selRelease;
+    private static nint selRetain;
+    private static nint selStringUtf8;
+    private static nint selNewLibSrc;
+    private static nint selNewFuncName;
+    private static nint selNewComputePso;
+    private static nint selCmdBuffer;
+    private static nint selComputeEncoder;
+    private static nint selBlitEncoder;
+    private static nint selSetComputePso;
+    private static nint selSetBuffer;
+    private static nint selDispatchThreadgroups;
+    private static nint selCopyBufToBuf;
+    private static nint selEndEncoding;
+    private static nint selCommit;
+    private static nint selWaitCompleted;
+
+    private static nint RegSel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnSelReg, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static nint GetCls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnGetClass, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static nint MakeNsString(string text) {
+        nint p = Marshal.StringToHGlobalUtf8(text);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnSend, clsNsString, selStringUtf8, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static bool LoadSelectors() {
+        if (selsLoaded) { return fnSend != (nint)0 && clsNsString != (nint)0; }
+        selsLoaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objc == (nint)0) { return false; }
+        fnSend = Interop.Symbol(objc, "objc_msgSend");
+        fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnSend == (nint)0 || fnGetClass == (nint)0 || fnSelReg == (nint)0) { return false; }
+        clsNsString = GetCls("NSString");
+        if (clsNsString == (nint)0) { return false; }
+
+        selRelease = RegSel("release");
+        selRetain = RegSel("retain");
+        selStringUtf8 = RegSel("stringWithUTF8String:");
+        selNewLibSrc = RegSel("newLibraryWithSource:options:error:");
+        selNewFuncName = RegSel("newFunctionWithName:");
+        selNewComputePso = RegSel("newComputePipelineStateWithFunction:error:");
+        selCmdBuffer = RegSel("commandBuffer");
+        selComputeEncoder = RegSel("computeCommandEncoder");
+        selBlitEncoder = RegSel("blitCommandEncoder");
+        selSetComputePso = RegSel("setComputePipelineState:");
+        selSetBuffer = RegSel("setBuffer:offset:atIndex:");
+        selDispatchThreadgroups = RegSel("dispatchThreadgroups:threadsPerThreadgroup:");
+        selCopyBufToBuf = RegSel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:");
+        selEndEncoding = RegSel("endEncoding");
+        selCommit = RegSel("commit");
+        selWaitCompleted = RegSel("waitUntilCompleted");
+        return true;
+    }
+#endif
+
+    public MetalParticleSystem3D(MetalDevice3D device) {
+        this.mtl = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int Capacity { get { return this.capacity; } }
+    public long ParticleBufferHandle { get { return this.gpuBuf; } }
+
+    public static void WriteParticle(nint dstBase, int index,
+                                     float px, float py, float pz, float age,
+                                     float vx, float vy, float vz, float life,
+                                     float r, float g, float b, float size) {
+        long f = (long)index * 12L;
+        NativeMemory.At<float>(dstBase, f + 0L) = px;  NativeMemory.At<float>(dstBase, f + 1L) = py;
+        NativeMemory.At<float>(dstBase, f + 2L) = pz;  NativeMemory.At<float>(dstBase, f + 3L) = age;
+        NativeMemory.At<float>(dstBase, f + 4L) = vx;  NativeMemory.At<float>(dstBase, f + 5L) = vy;
+        NativeMemory.At<float>(dstBase, f + 6L) = vz;  NativeMemory.At<float>(dstBase, f + 7L) = life;
+        NativeMemory.At<float>(dstBase, f + 8L) = r;   NativeMemory.At<float>(dstBase, f + 9L) = g;
+        NativeMemory.At<float>(dstBase, f + 10L) = b;  NativeMemory.At<float>(dstBase, f + 11L) = size;
+    }
+
+    public static string BuildParticleMsl() {
+        return "#include <metal_stdlib>\n"
+             + "using namespace metal;\n"
+             + "struct SimCB {\n"
+             + "  float4 uSim0;   // dt, gravY, drag, vortex\n"
+             + "  float2 uGround; uint uCount; uint uPad;\n"
+             + "  float4 uEmit;\n"
+             + "};\n"
+             + "struct Particle { float4 posAge; float4 velLife; float4 colSize; };\n"
+             + "kernel void CSMain(constant SimCB& cb [[buffer(0)]],\n"
+             + "                   device Particle* uParticles [[buffer(1)]],\n"
+             + "                   uint tid [[thread_position_in_grid]]) {\n"
+             + "  uint i = tid;\n"
+             + "  if (i >= cb.uCount) { return; }\n"
+             + "  Particle p = uParticles[i];\n"
+             + "  float dt = cb.uSim0.x;\n"
+             + "  p.posAge.w += dt;\n"
+             + "  if (p.posAge.w >= max(p.velLife.w, 0.05)) {\n"
+             + "    float ang = fract(sin(float(i) * 12.9898) * 43758.5453) * 6.2831853;\n"
+             + "    p.posAge = float4(cb.uEmit.xyz, 0.0);\n"
+             + "    p.velLife.xyz = float3(cos(ang) * 1.5, 4.5, sin(ang) * 1.5);\n"
+             + "  } else {\n"
+             + "    float3 v = p.velLife.xyz;\n"
+             + "    v.y += cb.uSim0.y * dt;\n"
+             + "    float3 swirl = float3(-p.posAge.z, 0.0, p.posAge.x) * cb.uSim0.w;\n"
+             + "    v += swirl * dt;\n"
+             + "    v *= max(1.0 - cb.uSim0.z * dt, 0.0);\n"
+             + "    float3 pos = p.posAge.xyz + v * dt;\n"
+             + "    if (pos.y < cb.uGround.x) {\n"
+             + "      pos.y = cb.uGround.x;\n"
+             + "      if (v.y < 0.0) { v.y = -v.y * cb.uGround.y; }\n"
+             + "    }\n"
+             + "    p.posAge.xyz = pos;\n"
+             + "    p.velLife.xyz = v;\n"
+             + "  }\n"
+             + "  uParticles[i] = p;\n"
+             + "}\n";
+    }
+
+    public bool Initialize(int maxParticleCapacity, int readbackSampleCount) {
+#if (MACOS || IOS) && ARM64
+        if (this.mtl == null || !this.mtl.IsReady || maxParticleCapacity <= 0) { return false; }
+        if (!LoadSelectors()) { return false; }
+        this.Dispose();
+
+        this.capacity = maxParticleCapacity > MaxParticles ? MaxParticles : maxParticleCapacity;
+        this.readbackCap = readbackSampleCount > 0 ? readbackSampleCount : 64;
+        if (this.readbackCap > this.capacity) { this.readbackCap = this.capacity; }
+
+        nint dev = this.mtl.RawDevice;
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint csFn = (nint)0;
+        try {
+            nint err = (nint)0;
+            this.library = NativeMemory.Invoke<nint>(fnSend, dev, selNewLibSrc, MakeNsString(BuildParticleMsl()), (nint)0, ref err);
+            if (this.library == (nint)0) { return false; }
+            csFn = NativeMemory.Invoke<nint>(fnSend, this.library, selNewFuncName, MakeNsString("CSMain"));
+            if (csFn != (nint)0) {
+                nint cErr = (nint)0;
+                this.computePso = NativeMemory.Invoke<nint>(fnSend, dev, selNewComputePso, csFn, ref cErr);
+            }
+        } finally {
+            if (csFn != (nint)0) { NativeMemory.InvokeVoid(fnSend, csFn, selRelease); }
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+
+        long bytes = (long)this.capacity * (long)ParticleStrideBytes;
+        this.cbBuf = this.mtl.CreateBuffer(256L, GpuBufferUsage3D.Upload);
+        this.uploadBuf = this.mtl.CreateBuffer(bytes, GpuBufferUsage3D.Upload);
+        this.gpuBuf = this.mtl.CreateBuffer(bytes, GpuBufferUsage3D.Storage);
+        this.readbackBuf = this.mtl.CreateBuffer((long)this.readbackCap * (long)ParticleStrideBytes, GpuBufferUsage3D.Readback);
+        this.sizeBuf = NativeMemory.Alloc(48L);
+        if (this.computePso == (nint)0 || this.cbBuf == 0L || this.uploadBuf == 0L
+            || this.gpuBuf == 0L || this.readbackBuf == 0L || this.sizeBuf == (nint)0) {
+            this.Dispose();
+            return false;
+        }
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)0,  1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)8,  1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)16, 1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)24, 64UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)32, 1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)40, 1UL);
+
+        this.ready = true;
+        return true;
+#else
+        if (this.mtl == null || !this.mtl.IsReady || maxParticleCapacity <= 0) { return false; }
+        this.capacity = maxParticleCapacity > MaxParticles ? MaxParticles : maxParticleCapacity;
+        this.readbackCap = readbackSampleCount > 0 ? readbackSampleCount : 64;
+        this.ready = false;
+        return false;
+#endif
+    }
+
+    public bool UploadInitialParticles(nint particles48B, int count) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || particles48B == (nint)0 || count <= 0 || count > this.capacity) { return false; }
+        long bytes = (long)count * (long)ParticleStrideBytes;
+        this.WaitLastFence();
+        if (!this.mtl.UploadBuffer(this.uploadBuf, particles48B, bytes, 0L)) { return false; }
+        nint srcObj = this.mtl.GetBufferObj(this.uploadBuf);
+        nint dstObj = this.mtl.GetBufferObj(this.gpuBuf);
+        if (srcObj == (nint)0 || dstObj == (nint)0) { return false; }
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        bool ok = false;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                nint blit = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
+                if (blit != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, blit, selCopyBufToBuf, srcObj, 0UL, dstObj, 0UL, (ulong)bytes);
+                    NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+                    ok = true;
+                }
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    private static void WriteSimCb(nint dst, MetalParticleSimConfig3D cfg, int cnt) {
+        NativeMemory.Fill(dst, 0, 64);
+        NativeMemory.At<float>(dst, 0L) = cfg.DeltaTime;
+        NativeMemory.At<float>(dst, 1L) = cfg.GravityY;
+        NativeMemory.At<float>(dst, 2L) = cfg.Drag;
+        NativeMemory.At<float>(dst, 3L) = cfg.VortexStrength;
+        NativeMemory.At<float>(dst, 4L) = cfg.GroundY;
+        NativeMemory.At<float>(dst, 5L) = cfg.Restitution;
+        NativeMemory.Write<uint>(dst + (nint)24, (uint)cnt);
+        NativeMemory.At<float>(dst, 8L) = cfg.EmitX;
+        NativeMemory.At<float>(dst, 9L) = cfg.EmitY;
+        NativeMemory.At<float>(dst, 10L) = cfg.EmitZ;
+    }
+
+    public bool Step(MetalParticleSimConfig3D cfg, bool copySamplesToReadback) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || cfg == null) { return false; }
+        int cnt = cfg.ActiveCount > 0 ? cfg.ActiveCount : this.capacity;
+        if (cnt > this.capacity) { cnt = this.capacity; }
+
+        nint cbObj = this.mtl.GetBufferObj(this.cbBuf);
+        nint gpuObj = this.mtl.GetBufferObj(this.gpuBuf);
+        nint rbObj = this.mtl.GetBufferObj(this.readbackBuf);
+        if (cbObj == (nint)0 || gpuObj == (nint)0 || rbObj == (nint)0) { return false; }
+
+        this.WaitLastFence();
+        nint p = this.mtl.MappedPointerUnsynced(this.cbBuf);
+        if (p == (nint)0) { return false; }
+        WriteSimCb(p, cfg, cnt);
+
+        ulong groups = (ulong)((cnt + 63) / 64);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)0, groups);
+        int rbCnt = cnt < this.readbackCap ? cnt : this.readbackCap;
+        ulong rbBytes = (ulong)((long)rbCnt * (long)ParticleStrideBytes);
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        bool ok = false;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
+                if (enc != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.computePso);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, gpuObj, 0UL, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, this.sizeBuf, this.sizeBuf + (nint)24);
+                    NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+
+                    if (copySamplesToReadback && rbBytes > 0UL) {
+                        nint blit = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
+                        if (blit != (nint)0) {
+                            NativeMemory.InvokeVoid(fnSend, blit, selCopyBufToBuf, gpuObj, 0UL, rbObj, 0UL, rbBytes);
+                            NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
+                        }
+                    }
+
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+                    this.lastFence = cb;
+                    this.mtl.NoteSubmitted(cb);
+                    ok = true;
+                }
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    // 三帧并行异步步进：通过 MetalFrameRing3D 常驻统一内存常量环与异步提交消除每帧等待气泡。
+    public bool StepPipelined(MetalFrameRing3D ring, MetalParticleSimConfig3D cfg) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || ring == null || !ring.IsReady || cfg == null) { return false; }
+        int cnt = cfg.ActiveCount > 0 ? cfg.ActiveCount : this.capacity;
+        if (cnt > this.capacity) { cnt = this.capacity; }
+
+        nint gpuObj = this.mtl.GetBufferObj(this.gpuBuf);
+        nint ringCbObj = ring.ConstantBufferObj;
+        if (gpuObj == (nint)0 || ringCbObj == (nint)0) { return false; }
+
+        ulong groups = (ulong)((cnt + 63) / 64);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)0, groups);
+        nint pso = this.computePso;
+        nint sBuf = this.sizeBuf;
+
+        return ring.SubmitPipelined((int slot, nint cb) => {
+            nint cbCpu; ulong cbOff;
+            if (!ring.AllocateConstants(slot, 256, out cbCpu, out cbOff)) { return; }
+            WriteSimCb(cbCpu, cfg, cnt);
+            nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+            try {
+                nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
+                if (enc != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, pso);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, ringCbObj, cbOff, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, gpuObj, 0UL, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, sBuf, sBuf + (nint)24);
+                    NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+                }
+            } finally {
+                if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            }
+        });
+#else
+        return false;
+#endif
+    }
+
+    public bool CopySamplesToReadback(int count) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || count <= 0) { return false; }
+        int rbCnt = count < this.readbackCap ? count : this.readbackCap;
+        ulong rbBytes = (ulong)((long)rbCnt * (long)ParticleStrideBytes);
+        nint gpuObj = this.mtl.GetBufferObj(this.gpuBuf);
+        nint rbObj = this.mtl.GetBufferObj(this.readbackBuf);
+        if (gpuObj == (nint)0 || rbObj == (nint)0) { return false; }
+
+        this.WaitLastFence();
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        bool ok = false;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                nint blit = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
+                if (blit != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, blit, selCopyBufToBuf, gpuObj, 0UL, rbObj, 0UL, rbBytes);
+                    NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+                    ok = true;
+                }
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    public bool ReadbackSamples(nint dstParticles48B, int count) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || dstParticles48B == (nint)0 || count <= 0 || count > this.readbackCap) { return false; }
+        this.WaitLastFence();
+        return this.mtl.ReadbackBuffer(this.readbackBuf, dstParticles48B, (long)count * (long)ParticleStrideBytes, 0L);
+#else
+        return false;
+#endif
+    }
+
+    private void WaitLastFence() {
+#if (MACOS || IOS) && ARM64
+        nint f = this.lastFence;
+        if (f == (nint)0) { return; }
+        this.lastFence = (nint)0;
+        NativeMemory.InvokeVoid(fnSend, f, selWaitCompleted);
+        NativeMemory.InvokeVoid(fnSend, f, selRelease);
+#endif
+    }
+
+    public void Dispose() {
+        this.WaitLastFence();
+        if (this.sizeBuf != (nint)0) { NativeMemory.Free(this.sizeBuf); this.sizeBuf = (nint)0; }
+        if (this.mtl != null && this.mtl.IsReady) {
+            if (this.readbackBuf != 0L) { this.mtl.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
+            if (this.gpuBuf != 0L) { this.mtl.DestroyBuffer(this.gpuBuf); this.gpuBuf = 0L; }
+            if (this.uploadBuf != 0L) { this.mtl.DestroyBuffer(this.uploadBuf); this.uploadBuf = 0L; }
+            if (this.cbBuf != 0L) { this.mtl.DestroyBuffer(this.cbBuf); this.cbBuf = 0L; }
+        }
+#if (MACOS || IOS) && ARM64
+        if (this.computePso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.computePso, selRelease); this.computePso = (nint)0; }
+        if (this.library != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.library, selRelease); this.library = (nint)0; }
+#endif
+        this.ready = false;
+    }
+}

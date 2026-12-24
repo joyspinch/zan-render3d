@@ -1,0 +1,515 @@
+// MetalIblBaker3D.zan: 纯 Zan Apple Metal 2.x/3.x 原生 GPU Compute IBL 实时烘焙器（Split-Sum GGX BRDF LUT + 漫反射辐照度图 + 预滤波镜面环境图，零 C 胶水）。
+//
+// 与 D3D12IblBaker3D 1:1 齐平，单 CommandBuffer 完成全部三通道 GPU Compute 烘焙：
+//   - Pass 1 (CSBakeBrdfLut): Hammersley 准蒙特卡洛 64 样本重要性采样积分 Split-Sum GGX BRDF LUT；
+//   - Pass 2 (CSBakeIrradiance): 半球余弦加权 32 样本卷积烘焙程序天空漫反射辐照度图；
+//   - Pass 3 (CSBakePrefilter): 指定粗糙度 GGX 重要性采样烘焙预滤波镜面环境反射图。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+public sealed class MetalIblBaker3D : IDisposable {
+    private const ulong MtlPixelFormatRgba8Unorm = 70UL;
+
+    private MetalDevice3D mtl;
+    private int lutSize;
+    private int envW;
+    private int envH;
+    private bool ready;
+
+    private nint library;
+    private nint psoBrdfLut;
+    private nint psoIrradiance;
+    private nint psoPrefilter;
+
+    private nint brdfLutTex;
+    private nint irradianceTex;
+    private nint prefilterTex;
+
+    private long cbBuf;
+    private long lutReadbackBuf;
+    private long envReadbackBuf;
+    private long prefilterReadbackBuf;
+    // 144B MTLSize/MTLOrigin:
+    // +0 lutGrid, +24 envGrid, +48 tg8x8, +72 origin(0,0,0), +96 lutTexSz, +120 envTexSz
+    private nint sizeBuf;
+    private nint lastFence;
+
+#if (MACOS || IOS) && ARM64
+    private static bool selsLoaded;
+    private static nint fnSend;
+    private static nint fnGetClass;
+    private static nint fnSelReg;
+    private static nint fnPoolPush;
+    private static nint fnPoolPop;
+    private static nint clsNsString;
+    private static nint clsTexDesc;
+
+    private static nint selRelease;
+    private static nint selRetain;
+    private static nint selStringUtf8;
+    private static nint selNewLibSrc;
+    private static nint selNewFuncName;
+    private static nint selNewComputePso;
+    private static nint selTex2DDesc;
+    private static nint selSetUsage;
+    private static nint selSetStorageMode;
+    private static nint selNewTex;
+    private static nint selCmdBuffer;
+    private static nint selComputeEncoder;
+    private static nint selBlitEncoder;
+    private static nint selSetComputePso;
+    private static nint selSetBuffer;
+    private static nint selSetTexture;
+    private static nint selDispatchThreadgroups;
+    private static nint selCopyTexToBuf;
+    private static nint selEndEncoding;
+    private static nint selCommit;
+    private static nint selWaitCompleted;
+
+    private static nint RegSel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnSelReg, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static nint GetCls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnGetClass, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static nint MakeNsString(string text) {
+        nint p = Marshal.StringToHGlobalUtf8(text);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnSend, clsNsString, selStringUtf8, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static bool LoadSelectors() {
+        if (selsLoaded) { return fnSend != (nint)0 && clsTexDesc != (nint)0; }
+        selsLoaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objc == (nint)0) { return false; }
+        fnSend = Interop.Symbol(objc, "objc_msgSend");
+        fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnSend == (nint)0 || fnGetClass == (nint)0 || fnSelReg == (nint)0) { return false; }
+        clsNsString = GetCls("NSString");
+        clsTexDesc = GetCls("MTLTextureDescriptor");
+        if (clsNsString == (nint)0 || clsTexDesc == (nint)0) { return false; }
+
+        selRelease = RegSel("release");
+        selRetain = RegSel("retain");
+        selStringUtf8 = RegSel("stringWithUTF8String:");
+        selNewLibSrc = RegSel("newLibraryWithSource:options:error:");
+        selNewFuncName = RegSel("newFunctionWithName:");
+        selNewComputePso = RegSel("newComputePipelineStateWithFunction:error:");
+        selTex2DDesc = RegSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
+        selSetUsage = RegSel("setUsage:");
+        selSetStorageMode = RegSel("setStorageMode:");
+        selNewTex = RegSel("newTextureWithDescriptor:");
+        selCmdBuffer = RegSel("commandBuffer");
+        selComputeEncoder = RegSel("computeCommandEncoder");
+        selBlitEncoder = RegSel("blitCommandEncoder");
+        selSetComputePso = RegSel("setComputePipelineState:");
+        selSetBuffer = RegSel("setBuffer:offset:atIndex:");
+        selSetTexture = RegSel("setTexture:atIndex:");
+        selDispatchThreadgroups = RegSel("dispatchThreadgroups:threadsPerThreadgroup:");
+        selCopyTexToBuf = RegSel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:");
+        selEndEncoding = RegSel("endEncoding");
+        selCommit = RegSel("commit");
+        selWaitCompleted = RegSel("waitUntilCompleted");
+        return true;
+    }
+
+    private nint CreateComputePso(nint dev, nint lib, string fnName) {
+        nint fn = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString(fnName));
+        if (fn == (nint)0) { return (nint)0; }
+        try {
+            nint err = (nint)0;
+            return NativeMemory.Invoke<nint>(fnSend, dev, selNewComputePso, fn, ref err);
+        } finally {
+            NativeMemory.InvokeVoid(fnSend, fn, selRelease);
+        }
+    }
+
+    private static nint CreatePrivateTex(nint dev, int w, int h) {
+        nint td = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, MtlPixelFormatRgba8Unorm, (ulong)w, (ulong)h, 0);
+        if (td == (nint)0) { return (nint)0; }
+        NativeMemory.InvokeVoid(fnSend, td, selSetUsage, 3UL); // ShaderRead | ShaderWrite
+        NativeMemory.InvokeVoid(fnSend, td, selSetStorageMode, 2UL); // MTLStorageModePrivate
+        return NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, td);
+    }
+#endif
+
+    public MetalIblBaker3D(MetalDevice3D device) {
+        this.mtl = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int LutSize { get { return this.lutSize; } }
+    public int EnvWidth { get { return this.envW; } }
+    public int EnvHeight { get { return this.envH; } }
+    internal nint BrdfLutTextureObj { get { return this.brdfLutTex; } }
+    internal nint IrradianceTextureObj { get { return this.irradianceTex; } }
+    internal nint PrefilterTextureObj { get { return this.prefilterTex; } }
+
+    public static string BuildIblBakeMsl() {
+        return "#include <metal_stdlib>\n"
+             + "using namespace metal;\n"
+             + "struct IblCB {\n"
+             + "  float4 uDimsRough; // lutSize, envW, envH, prefilterRough\n"
+             + "  float4 uSunDirInt; // xyz=sunDir, w=sunInt\n"
+             + "  float4 uZenith;\n"
+             + "  float4 uHorizon;\n"
+             + "  float4 uGround;\n"
+             + "};\n"
+             + "constant float kPi = 3.14159265;\n"
+             + "static inline float RadicalInverseVdC(uint bits) {\n"
+             + "  bits = (bits << 16u) | (bits >> 16u);\n"
+             + "  bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);\n"
+             + "  bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);\n"
+             + "  bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);\n"
+             + "  bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);\n"
+             + "  return float(bits) * 2.3283064365386963e-10;\n"
+             + "}\n"
+             + "static inline float2 Hammersley(uint i, uint N) { return float2(float(i) / float(N), RadicalInverseVdC(i)); }\n"
+             + "static inline float3 ImportanceSampleGGX(float2 Xi, float3 N, float rough) {\n"
+             + "  float a = rough * rough;\n"
+             + "  float phi = 2.0 * kPi * Xi.x;\n"
+             + "  float cosT = sqrt((1.0 - Xi.y) / max(1.0 + (a * a - 1.0) * Xi.y, 1e-6));\n"
+             + "  float sinT = sqrt(saturate(1.0 - cosT * cosT));\n"
+             + "  float3 H = float3(cos(phi) * sinT, sin(phi) * sinT, cosT);\n"
+             + "  float3 up = abs(N.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);\n"
+             + "  float3 tanX = normalize(cross(up, N));\n"
+             + "  float3 tanY = cross(N, tanX);\n"
+             + "  return normalize(tanX * H.x + tanY * H.y + N * H.z);\n"
+             + "}\n"
+             + "static inline float GeomSmithIbl(float ndv, float ndl, float rough) {\n"
+             + "  float k = (rough * rough) * 0.5;\n"
+             + "  return (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));\n"
+             + "}\n"
+             + "static inline float3 EvalSky(constant IblCB& cb, float3 dir) {\n"
+             + "  float3 d = normalize(dir);\n"
+             + "  float3 sky = d.y >= 0.0 ? mix(cb.uHorizon.rgb, cb.uZenith.rgb, pow(saturate(d.y), 0.65))\n"
+             + "                          : mix(cb.uHorizon.rgb * 0.55, cb.uGround.rgb, saturate(-d.y * 2.5));\n"
+             + "  float sDot = max(dot(d, normalize(cb.uSunDirInt.xyz)), 0.0);\n"
+             + "  sky += float3(1.0, 0.94, 0.84) * pow(sDot, 48.0) * cb.uSunDirInt.w;\n"
+             + "  return sky;\n"
+             + "}\n"
+             + "static inline float3 UvToDir(float2 uv) {\n"
+             + "  float phi = (uv.x - 0.5) * 2.0 * kPi;\n"
+             + "  float theta = (0.5 - uv.y) * kPi;\n"
+             + "  float ct = cos(theta);\n"
+             + "  return float3(cos(phi) * ct, sin(theta), sin(phi) * ct);\n"
+             + "}\n"
+             + "kernel void CSBakeBrdfLut(constant IblCB& cb [[buffer(0)]],\n"
+             + "                          texture2d<float, access::write> uOut [[texture(0)]],\n"
+             + "                          uint2 tid [[thread_position_in_grid]]) {\n"
+             + "  uint sz = (uint)cb.uDimsRough.x;\n"
+             + "  if (tid.x >= sz || tid.y >= sz) { return; }\n"
+             + "  float ndv = max((float(tid.x) + 0.5) / float(sz), 0.002);\n"
+             + "  float rough = max((float(tid.y) + 0.5) / float(sz), 0.02);\n"
+             + "  float3 V = float3(sqrt(saturate(1.0 - ndv * ndv)), 0.0, ndv);\n"
+             + "  float3 N = float3(0.0, 0.0, 1.0);\n"
+             + "  float A = 0.0; float B = 0.0;\n"
+             + "  for (uint i = 0u; i < 64u; i++) {\n"
+             + "    float2 Xi = Hammersley(i, 64u);\n"
+             + "    float3 H = ImportanceSampleGGX(Xi, N, rough);\n"
+             + "    float3 L = normalize(2.0 * dot(V, H) * H - V);\n"
+             + "    float ndl = max(L.z, 0.0); float ndh = max(H.z, 0.0); float vdh = max(dot(V, H), 0.0);\n"
+             + "    if (ndl > 0.0) {\n"
+             + "      float G = GeomSmithIbl(ndv, ndl, rough);\n"
+             + "      float GVis = (G * vdh) / max(ndh * ndv, 1e-5);\n"
+             + "      float Fc = pow(1.0 - vdh, 5.0);\n"
+             + "      A += (1.0 - Fc) * GVis; B += Fc * GVis;\n"
+             + "    }\n"
+             + "  }\n"
+             + "  uOut.write(float4(saturate(A / 64.0), saturate(B / 64.0), 0.0, 1.0), tid);\n"
+             + "}\n"
+             + "kernel void CSBakeIrradiance(constant IblCB& cb [[buffer(0)]],\n"
+             + "                             texture2d<float, access::write> uOut [[texture(0)]],\n"
+             + "                             uint2 tid [[thread_position_in_grid]]) {\n"
+             + "  if (tid.x >= (uint)cb.uDimsRough.y || tid.y >= (uint)cb.uDimsRough.z) { return; }\n"
+             + "  float3 N = UvToDir((float2(tid) + 0.5) / cb.uDimsRough.yz);\n"
+             + "  float3 up = abs(N.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);\n"
+             + "  float3 R = normalize(cross(up, N)); float3 U = cross(N, R);\n"
+             + "  float3 acc = float3(0.0); float wSum = 0.0;\n"
+             + "  for (uint i = 0u; i < 32u; i++) {\n"
+             + "    float2 Xi = Hammersley(i, 32u);\n"
+             + "    float phi = 2.0 * kPi * Xi.x; float cosT = sqrt(1.0 - Xi.y); float sinT = sqrt(Xi.y);\n"
+             + "    float3 dir = normalize(R * (cos(phi) * sinT) + U * (sin(phi) * sinT) + N * cosT);\n"
+             + "    acc += EvalSky(cb, dir) * cosT; wSum += cosT;\n"
+             + "  }\n"
+             + "  float3 c = acc / max(wSum, 1e-4);\n"
+             + "  uOut.write(float4(saturate(c / (c + 1.0)), 1.0), tid);\n"
+             + "}\n"
+             + "kernel void CSBakePrefilter(constant IblCB& cb [[buffer(0)]],\n"
+             + "                            texture2d<float, access::write> uOut [[texture(0)]],\n"
+             + "                            uint2 tid [[thread_position_in_grid]]) {\n"
+             + "  if (tid.x >= (uint)cb.uDimsRough.y || tid.y >= (uint)cb.uDimsRough.z) { return; }\n"
+             + "  float3 N = UvToDir((float2(tid) + 0.5) / cb.uDimsRough.yz);\n"
+             + "  float rough = clamp(cb.uDimsRough.w, 0.04, 1.0);\n"
+             + "  float3 acc = float3(0.0); float wSum = 0.0;\n"
+             + "  for (uint i = 0u; i < 32u; i++) {\n"
+             + "    float3 H = ImportanceSampleGGX(Hammersley(i, 32u), N, rough);\n"
+             + "    float3 L = normalize(2.0 * dot(N, H) * H - N);\n"
+             + "    float ndl = max(dot(N, L), 0.0);\n"
+             + "    if (ndl > 0.0) { acc += EvalSky(cb, L) * ndl; wSum += ndl; }\n"
+             + "  }\n"
+             + "  float3 c = acc / max(wSum, 1e-4);\n"
+             + "  uOut.write(float4(saturate(c / (c + 1.0)), 1.0), tid);\n"
+             + "}\n";
+    }
+
+    public bool Initialize(int brdfLutResolution, int envMapWidth, int envMapHeight) {
+#if (MACOS || IOS) && ARM64
+        if (this.mtl == null || !this.mtl.IsReady || brdfLutResolution < 32 || envMapWidth < 32 || envMapHeight < 16) {
+            return false;
+        }
+        if (!LoadSelectors()) { return false; }
+        this.Dispose();
+
+        this.lutSize = brdfLutResolution;
+        this.envW = envMapWidth;
+        this.envH = envMapHeight;
+
+        nint dev = this.mtl.RawDevice;
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        try {
+            nint err = (nint)0;
+            this.library = NativeMemory.Invoke<nint>(fnSend, dev, selNewLibSrc, MakeNsString(BuildIblBakeMsl()), (nint)0, ref err);
+            if (this.library == (nint)0) { return false; }
+
+            this.psoBrdfLut    = this.CreateComputePso(dev, this.library, "CSBakeBrdfLut");
+            this.psoIrradiance = this.CreateComputePso(dev, this.library, "CSBakeIrradiance");
+            this.psoPrefilter  = this.CreateComputePso(dev, this.library, "CSBakePrefilter");
+
+            this.brdfLutTex    = CreatePrivateTex(dev, this.lutSize, this.lutSize);
+            this.irradianceTex = CreatePrivateTex(dev, this.envW, this.envH);
+            this.prefilterTex  = CreatePrivateTex(dev, this.envW, this.envH);
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+
+        this.cbBuf = this.mtl.CreateBuffer(256L, GpuBufferUsage3D.Upload);
+        this.sizeBuf = NativeMemory.Alloc(144L);
+        if (this.psoBrdfLut == (nint)0 || this.psoIrradiance == (nint)0 || this.psoPrefilter == (nint)0
+            || this.brdfLutTex == (nint)0 || this.irradianceTex == (nint)0 || this.prefilterTex == (nint)0
+            || this.cbBuf == 0L || this.sizeBuf == (nint)0) {
+            this.Dispose();
+            return false;
+        }
+
+        // +0 lutGrid, +24 envGrid, +48 tg8x8, +72 origin, +96 lutTexSz, +120 envTexSz
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)0,   (ulong)((this.lutSize + 7) / 8));
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)8,   (ulong)((this.lutSize + 7) / 8));
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)16,  1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)24,  (ulong)((this.envW + 7) / 8));
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)32,  (ulong)((this.envH + 7) / 8));
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)40,  1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)48,  8UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)56,  8UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)64,  1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)72,  0UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)80,  0UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)88,  0UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)96,  (ulong)this.lutSize);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)104, (ulong)this.lutSize);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)112, 1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)120, (ulong)this.envW);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)128, (ulong)this.envH);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)136, 1UL);
+
+        this.ready = true;
+        return true;
+#else
+        if (this.mtl == null || !this.mtl.IsReady || brdfLutResolution < 32 || envMapWidth < 32 || envMapHeight < 16) {
+            return false;
+        }
+        this.lutSize = brdfLutResolution;
+        this.envW = envMapWidth;
+        this.envH = envMapHeight;
+        this.ready = false;
+        return false;
+#endif
+    }
+
+    public bool BakeAll(MetalIblConfig3D cfg, bool copyToReadback) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || cfg == null) { return false; }
+        long lutBytes = (long)this.lutSize * (long)this.lutSize * 4L;
+        long envBytes = (long)this.envW * (long)this.envH * 4L;
+        if (copyToReadback) {
+            if (this.lutReadbackBuf == 0L) {
+                this.lutReadbackBuf = this.mtl.CreateBuffer(lutBytes, GpuBufferUsage3D.Readback);
+                if (this.lutReadbackBuf == 0L) { return false; }
+            }
+            if (this.envReadbackBuf == 0L) {
+                this.envReadbackBuf = this.mtl.CreateBuffer(envBytes, GpuBufferUsage3D.Readback);
+                if (this.envReadbackBuf == 0L) { return false; }
+            }
+            if (this.prefilterReadbackBuf == 0L) {
+                this.prefilterReadbackBuf = this.mtl.CreateBuffer(envBytes, GpuBufferUsage3D.Readback);
+                if (this.prefilterReadbackBuf == 0L) { return false; }
+            }
+        }
+
+        nint cbObj = this.mtl.GetBufferObj(this.cbBuf);
+        if (cbObj == (nint)0) { return false; }
+
+        this.WaitLastFence();
+        nint p = this.mtl.MappedPointerUnsynced(this.cbBuf);
+        if (p == (nint)0) { return false; }
+        NativeMemory.Fill(p, 0, 128);
+        NativeMemory.At<float>(p, 0L)  = (float)this.lutSize;
+        NativeMemory.At<float>(p, 1L)  = (float)this.envW;
+        NativeMemory.At<float>(p, 2L)  = (float)this.envH;
+        NativeMemory.At<float>(p, 3L)  = cfg.PrefilterRoughness;
+        NativeMemory.At<float>(p, 4L)  = cfg.SunDirX; NativeMemory.At<float>(p, 5L)  = cfg.SunDirY;
+        NativeMemory.At<float>(p, 6L)  = cfg.SunDirZ; NativeMemory.At<float>(p, 7L)  = cfg.SunIntensity;
+        NativeMemory.At<float>(p, 8L)  = cfg.SkyZenithR;  NativeMemory.At<float>(p, 9L)  = cfg.SkyZenithG;  NativeMemory.At<float>(p, 10L) = cfg.SkyZenithB;
+        NativeMemory.At<float>(p, 12L) = cfg.SkyHorizonR; NativeMemory.At<float>(p, 13L) = cfg.SkyHorizonG; NativeMemory.At<float>(p, 14L) = cfg.SkyHorizonB;
+        NativeMemory.At<float>(p, 16L) = cfg.GroundR;     NativeMemory.At<float>(p, 17L) = cfg.GroundG;     NativeMemory.At<float>(p, 18L) = cfg.GroundB;
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        bool ok = false;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
+                if (enc != (nint)0) {
+                    // 1) Split-Sum GGX BRDF LUT
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoBrdfLut);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.brdfLutTex, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, this.sizeBuf + (nint)0, this.sizeBuf + (nint)48);
+
+                    // 2) Diffuse Irradiance Map
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoIrradiance);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.irradianceTex, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, this.sizeBuf + (nint)24, this.sizeBuf + (nint)48);
+
+                    // 3) Prefiltered Specular Environment Map
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoPrefilter);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.prefilterTex, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, this.sizeBuf + (nint)24, this.sizeBuf + (nint)48);
+
+                    NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+
+                    if (copyToReadback) {
+                        nint lutRbObj = this.mtl.GetBufferObj(this.lutReadbackBuf);
+                        nint envRbObj = this.mtl.GetBufferObj(this.envReadbackBuf);
+                        nint preRbObj = this.mtl.GetBufferObj(this.prefilterReadbackBuf);
+                        nint blit = (lutRbObj != (nint)0 && envRbObj != (nint)0 && preRbObj != (nint)0)
+                            ? NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder) : (nint)0;
+                        if (blit != (nint)0) {
+                            NativeMemory.InvokeVoid(fnSend, blit, selCopyTexToBuf,
+                                this.brdfLutTex, 0UL, 0UL, this.sizeBuf + (nint)72, this.sizeBuf + (nint)96,
+                                lutRbObj, 0UL, (ulong)(this.lutSize * 4), (ulong)lutBytes);
+                            NativeMemory.InvokeVoid(fnSend, blit, selCopyTexToBuf,
+                                this.irradianceTex, 0UL, 0UL, this.sizeBuf + (nint)72, this.sizeBuf + (nint)120,
+                                envRbObj, 0UL, (ulong)(this.envW * 4), (ulong)envBytes);
+                            NativeMemory.InvokeVoid(fnSend, blit, selCopyTexToBuf,
+                                this.prefilterTex, 0UL, 0UL, this.sizeBuf + (nint)72, this.sizeBuf + (nint)120,
+                                preRbObj, 0UL, (ulong)(this.envW * 4), (ulong)envBytes);
+                            NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
+                        }
+                    }
+
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+                    this.lastFence = cb;
+                    this.mtl.NoteSubmitted(cb);
+                    ok = true;
+                }
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    public bool ReadbackBrdfLutRgba8(nint dstRgbaPtr) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.lutReadbackBuf == 0L || dstRgbaPtr == (nint)0) { return false; }
+        this.WaitLastFence();
+        return this.mtl.ReadbackBuffer(this.lutReadbackBuf, dstRgbaPtr, (long)this.lutSize * (long)this.lutSize * 4L, 0L);
+#else
+        return false;
+#endif
+    }
+
+    public bool ReadbackIrradianceRgba8(nint dstRgbaPtr) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.envReadbackBuf == 0L || dstRgbaPtr == (nint)0) { return false; }
+        this.WaitLastFence();
+        return this.mtl.ReadbackBuffer(this.envReadbackBuf, dstRgbaPtr, (long)this.envW * (long)this.envH * 4L, 0L);
+#else
+        return false;
+#endif
+    }
+
+    public bool ReadbackPrefilterRgba8(nint dstRgbaPtr) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.prefilterReadbackBuf == 0L || dstRgbaPtr == (nint)0) { return false; }
+        this.WaitLastFence();
+        return this.mtl.ReadbackBuffer(this.prefilterReadbackBuf, dstRgbaPtr, (long)this.envW * (long)this.envH * 4L, 0L);
+#else
+        return false;
+#endif
+    }
+
+    private void WaitLastFence() {
+#if (MACOS || IOS) && ARM64
+        nint f = this.lastFence;
+        if (f == (nint)0) { return; }
+        this.lastFence = (nint)0;
+        NativeMemory.InvokeVoid(fnSend, f, selWaitCompleted);
+        NativeMemory.InvokeVoid(fnSend, f, selRelease);
+#endif
+    }
+
+    public void Dispose() {
+        this.WaitLastFence();
+        if (this.sizeBuf != (nint)0) { NativeMemory.Free(this.sizeBuf); this.sizeBuf = (nint)0; }
+        if (this.mtl != null && this.mtl.IsReady) {
+            if (this.prefilterReadbackBuf != 0L) { this.mtl.DestroyBuffer(this.prefilterReadbackBuf); this.prefilterReadbackBuf = 0L; }
+            if (this.envReadbackBuf != 0L) { this.mtl.DestroyBuffer(this.envReadbackBuf); this.envReadbackBuf = 0L; }
+            if (this.lutReadbackBuf != 0L) { this.mtl.DestroyBuffer(this.lutReadbackBuf); this.lutReadbackBuf = 0L; }
+            if (this.cbBuf != 0L) { this.mtl.DestroyBuffer(this.cbBuf); this.cbBuf = 0L; }
+        }
+#if (MACOS || IOS) && ARM64
+        if (this.prefilterTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.prefilterTex, selRelease); this.prefilterTex = (nint)0; }
+        if (this.irradianceTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.irradianceTex, selRelease); this.irradianceTex = (nint)0; }
+        if (this.brdfLutTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.brdfLutTex, selRelease); this.brdfLutTex = (nint)0; }
+        if (this.psoPrefilter != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoPrefilter, selRelease); this.psoPrefilter = (nint)0; }
+        if (this.psoIrradiance != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoIrradiance, selRelease); this.psoIrradiance = (nint)0; }
+        if (this.psoBrdfLut != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoBrdfLut, selRelease); this.psoBrdfLut = (nint)0; }
+        if (this.library != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.library, selRelease); this.library = (nint)0; }
+#endif
+        this.ready = false;
+    }
+}
