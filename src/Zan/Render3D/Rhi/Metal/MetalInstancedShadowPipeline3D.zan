@@ -26,6 +26,18 @@ public sealed class MetalShadowScene3D {
     public float Roughness;
     public float Metallic;
     public float Exposure;
+    public float AlphaCutoff;
+    public float NormalStrength;
+    public float AoStrength;
+    public bool UseNormalTexture;
+    public bool UseOrmTexture;
+    public float HemiSkyR;    public float HemiSkyG;    public float HemiSkyB;
+    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
+    public bool HemiEnabled;
+    public float WindTime;
+    public float WindStrength;
+    public float FogR;        public float FogG;        public float FogB;
+    public float FogDensity;
     public bool FlipYForVulkanViewProj;
 
     public MetalShadowScene3D() {
@@ -40,6 +52,18 @@ public sealed class MetalShadowScene3D {
         this.Roughness = 0.42f;
         this.Metallic = 0.12f;
         this.Exposure = 1.0f;
+        this.AlphaCutoff = 0.0f;
+        this.NormalStrength = 1.0f;
+        this.AoStrength = 1.0f;
+        this.UseNormalTexture = true;
+        this.UseOrmTexture = true;
+        this.HemiSkyR = 0.28f;    this.HemiSkyG = 0.34f;    this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.WindTime = 0.0f;
+        this.WindStrength = 0.0f;
+        this.FogR = 0.62f;        this.FogG = 0.70f;        this.FogB = 0.78f;
+        this.FogDensity = 0.0f;
         this.FlipYForVulkanViewProj = true;
     }
 }
@@ -63,6 +87,9 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
     private nint colorTex;
     private nint mainDepthTex;
     private nint shadowDepthTex;
+    private nint albedoTex;
+    private nint normalTex;
+    private nint ormTex;
     private long cbBuf;
     private long instanceBuf;
     private long readbackBuf;
@@ -113,6 +140,7 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
     private static nint selSetUsage;
     private static nint selSetStorageMode;
     private static nint selNewTex;
+    private static nint selReplaceRegion;
     private static nint selRenderPassDesc;
     private static nint selSetTexture;
     private static nint selSetLoadAction;
@@ -206,6 +234,7 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
         selSetUsage = RegSel("setUsage:");
         selSetStorageMode = RegSel("setStorageMode:");
         selNewTex = RegSel("newTextureWithDescriptor:");
+        selReplaceRegion = RegSel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:");
         selRenderPassDesc = RegSel("renderPassDescriptor");
         selSetTexture = RegSel("setTexture:");
         selSetLoadAction = RegSel("setLoadAction:");
@@ -258,18 +287,27 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
              + "  float4x4 uViewProj; float4x4 uLightViewProj;\n"
              + "  float4 uLightDirBias; float4 uCamPosShadowStr;\n"
              + "  float4 uLightColAmb; float4 uPbrTexelFlip; float4 uExtra;\n"
+             + "  float4 uHemiSky; float4 uHemiGround; float4 uFog;\n"
              + "};\n"
              + "struct ShadowOut { float4 pos [[position]]; };\n"
              + "vertex ShadowOut ShadowVS(const device Vertex48* verts [[buffer(0)]],\n"
              + "                          constant SceneCB& cb [[buffer(1)]],\n"
              + "                          const device InstanceData* insts [[buffer(2)]],\n"
              + "                          uint vid [[vertex_id]], uint iid [[instance_id]]) {\n"
-             + "  float4 wp = insts[iid].world * float4(float3(verts[vid].pos), 1.0);\n"
+             + "  Vertex48 v = verts[vid];\n"
+             + "  float4 wp = insts[iid].world * float4(float3(v.pos), 1.0);\n"
+             + "  float windS = cb.uHemiGround.w;\n"
+             + "  if (windS > 0.0001) {\n"
+             + "    float h = max(float(v.pos[1]), 0.0);\n"
+             + "    float ph = cb.uHemiSky.w + wp.x * 0.65 + wp.z * 0.45;\n"
+             + "    wp.x += sin(ph) * windS * h;\n"
+             + "    wp.z += cos(ph * 0.77) * windS * 0.65 * h;\n"
+             + "  }\n"
              + "  float4 lp = cb.uLightViewProj * wp;\n"
              + "  if (cb.uPbrTexelFlip.w > 0.5) { lp.y = -lp.y; }\n"
              + "  ShadowOut o; o.pos = lp; return o;\n"
              + "}\n"
-             + "struct LitOut { float4 svPos [[position]]; float3 wPos; float3 wNrm; float4 shPos; float4 col; };\n"
+             + "struct LitOut { float4 svPos [[position]]; float3 wPos; float3 wNrm; float4 shPos; float2 uv; float4 col; };\n"
              + "vertex LitOut LitVS(const device Vertex48* verts [[buffer(0)]],\n"
              + "                    constant SceneCB& cb [[buffer(1)]],\n"
              + "                    const device InstanceData* insts [[buffer(2)]],\n"
@@ -277,22 +315,49 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
              + "  InstanceData inst = insts[iid];\n"
              + "  Vertex48 v = verts[vid];\n"
              + "  float4 wp = inst.world * float4(float3(v.pos), 1.0);\n"
+             + "  float windS = cb.uHemiGround.w;\n"
+             + "  if (windS > 0.0001) {\n"
+             + "    float h = max(float(v.pos[1]), 0.0);\n"
+             + "    float ph = cb.uHemiSky.w + wp.x * 0.65 + wp.z * 0.45;\n"
+             + "    wp.x += sin(ph) * windS * h;\n"
+             + "    wp.z += cos(ph * 0.77) * windS * 0.65 * h;\n"
+             + "  }\n"
              + "  float4 cp = cb.uViewProj * wp;\n"
              + "  float4 lp = cb.uLightViewProj * wp;\n"
              + "  if (cb.uPbrTexelFlip.w > 0.5) { cp.y = -cp.y; lp.y = -lp.y; }\n"
              + "  LitOut o;\n"
              + "  o.svPos = cp; o.wPos = wp.xyz;\n"
              + "  o.wNrm = (inst.world * float4(float3(v.nrm), 0.0)).xyz;\n"
-             + "  o.shPos = lp; o.col = float4(v.col) * inst.baseColor;\n"
+             + "  o.shPos = lp; o.uv = float2(v.uv); o.col = float4(v.col) * inst.baseColor;\n"
              + "  return o;\n"
              + "}\n"
              + "fragment float4 LitPS(LitOut i [[stage_in]],\n"
              + "                      constant SceneCB& cb [[buffer(1)]],\n"
-             + "                      depth2d<float> uShadowTex [[texture(0)]]) {\n"
+             + "                      depth2d<float> uShadowTex [[texture(0)]],\n"
+             + "                      texture2d<float> uAlbedoTex [[texture(1)]],\n"
+             + "                      texture2d<float> uNormalTex [[texture(2)]],\n"
+             + "                      texture2d<float> uOrmTex [[texture(3)]]) {\n"
              + "  constexpr sampler uShadowSamp(coord::normalized, filter::linear, address::clamp_to_edge, compare_func::less_equal);\n"
+             + "  constexpr sampler uLinearSamp(mag_filter::linear, min_filter::linear, address::repeat);\n"
+             + "  float4 texAlb = uAlbedoTex.sample(uLinearSamp, i.uv);\n"
+             + "  float outA = i.col.a * texAlb.a;\n"
+             + "  if (cb.uExtra.y > 0.001 && outA < cb.uExtra.y) { discard_fragment(); }\n"
              + "  float3 N = normalize(i.wNrm);\n"
+             + "  if (cb.uExtra.z > 0.001) {\n"
+             + "    float3 dp1 = dfdx(i.wPos); float3 dp2 = dfdy(i.wPos);\n"
+             + "    float2 duv1 = dfdx(i.uv); float2 duv2 = dfdy(i.uv);\n"
+             + "    float3 dp2perp = cross(dp2, N); float3 dp1perp = cross(N, dp1);\n"
+             + "    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;\n"
+             + "    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;\n"
+             + "    float invMax = rsqrt(max(dot(T, T), max(dot(B, B), 1e-8)));\n"
+             + "    float3 tn = uNormalTex.sample(uLinearSamp, i.uv).xyz * 2.0 - 1.0;\n"
+             + "    tn.xy *= cb.uExtra.z;\n"
+             + "    N = normalize(T * (invMax * tn.x) + B * (invMax * tn.y) + N * tn.z);\n"
+             + "  }\n"
              + "  float3 L = normalize(cb.uLightDirBias.xyz);\n"
-             + "  float3 V = normalize(cb.uCamPosShadowStr.xyz - i.wPos);\n"
+             + "  float3 camVec = cb.uCamPosShadowStr.xyz - i.wPos;\n"
+             + "  float camDist = length(camVec);\n"
+             + "  float3 V = camVec / max(camDist, 1e-5);\n"
              + "  float3 H = normalize(L + V);\n"
              + "  float ndl = max(dot(N, L), 0.0);\n"
              + "  float ndh = max(dot(N, H), 0.0);\n"
@@ -312,8 +377,10 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
              + "    }\n"
              + "    vis = mix(1.0 - cb.uCamPosShadowStr.w, 1.0, sum * (1.0 / 9.0));\n"
              + "  }\n"
-             + "  float rough = clamp(cb.uPbrTexelFlip.x, 0.04, 1.0);\n"
-             + "  float metal = clamp(cb.uPbrTexelFlip.y, 0.0, 1.0);\n"
+             + "  float3 orm = uOrmTex.sample(uLinearSamp, i.uv).rgb;\n"
+             + "  float ao = mix(1.0, orm.r, clamp(cb.uExtra.w, 0.0, 1.0));\n"
+             + "  float rough = clamp(cb.uPbrTexelFlip.x * orm.g, 0.04, 1.0);\n"
+             + "  float metal = clamp(cb.uPbrTexelFlip.y * orm.b, 0.0, 1.0);\n"
              + "  float a = rough * rough; float a2 = a * a;\n"
              + "  float dT = ndh * ndh * (a2 - 1.0) + 1.0;\n"
              + "  float ndf = a2 / max(3.14159265 * dT * dT, 1e-7);\n"
@@ -321,15 +388,30 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
              + "  float gv = ndv / (ndv * (1.0 - k) + k);\n"
              + "  float gl = ndl / (ndl * (1.0 - k) + k);\n"
              + "  float specSc = (ndf * gv * gl) / max(4.0 * ndv * ndl, 0.001);\n"
-             + "  float3 baseCol = i.col.rgb;\n"
+             + "  float3 baseCol = i.col.rgb * texAlb.rgb;\n"
              + "  float3 f0 = mix(float3(0.04, 0.04, 0.04), baseCol, metal);\n"
              + "  float omv = 1.0 - vdh; float omv2 = omv * omv;\n"
              + "  float3 F = f0 + (1.0 - f0) * (omv2 * omv2 * omv);\n"
              + "  float3 kD = (1.0 - F) * (1.0 - metal);\n"
              + "  float3 direct = (kD * baseCol + F * specSc) * cb.uLightColAmb.rgb * ndl * vis;\n"
-             + "  float3 hdr = (direct + baseCol * cb.uLightColAmb.w) * max(cb.uExtra.x, 0.001);\n"
+             + "  float3 amb = baseCol * cb.uLightColAmb.w * ao;\n"
+             + "  if (cb.uHemiSky.x + cb.uHemiSky.y + cb.uHemiSky.z > 0.0001) {\n"
+             + "    float hemiT = N.y * 0.5 + 0.5;\n"
+             + "    float3 hemiCol = mix(cb.uHemiGround.rgb, cb.uHemiSky.rgb, hemiT);\n"
+             + "    float3 R = reflect(-V, N);\n"
+             + "    float envT = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);\n"
+             + "    float3 envCol = mix(cb.uHemiGround.rgb * 0.7, cb.uHemiSky.rgb * 1.45, envT);\n"
+             + "    float3 envF = f0 + (max(float3(1.0 - rough), f0) - f0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);\n"
+             + "    amb += (baseCol * (1.0 - metal) * hemiCol + envF * envCol * (1.0 - rough * 0.65)) * ao;\n"
+             + "  }\n"
+             + "  float3 hdr = (direct + amb) * max(cb.uExtra.x, 0.001);\n"
              + "  float3 ldr = saturate((hdr * (2.51 * hdr + 0.03)) / (hdr * (2.43 * hdr + 0.59) + 0.14));\n"
-             + "  return float4(ldr, i.col.a);\n"
+             + "  if (cb.uFog.w > 0.0001) {\n"
+             + "    float fd = camDist * cb.uFog.w;\n"
+             + "    float fogF = clamp(1.0 - exp(-(fd * fd)), 0.0, 1.0);\n"
+             + "    ldr = mix(ldr, cb.uFog.rgb, fogF);\n"
+             + "  }\n"
+             + "  return float4(ldr, outA);\n"
              + "}\n";
     }
 
@@ -424,7 +506,72 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
             return false;
         }
         this.ready = true;
+        nint px = NativeMemory.Alloc(4);
+        if (px == (nint)0) { this.Dispose(); return false; }
+        try {
+            NativeMemory.Write<uint>(px, 0xFFFFFFFFu);
+            this.SetAlbedoTextureRgba8(1, 1, px);
+            this.SetOrmTextureRgba8(1, 1, px);
+            NativeMemory.Write<byte>(px + (nint)0, (byte)128); NativeMemory.Write<byte>(px + (nint)1, (byte)128);
+            NativeMemory.Write<byte>(px + (nint)2, (byte)255); NativeMemory.Write<byte>(px + (nint)3, (byte)255);
+            this.SetNormalTextureRgba8(1, 1, px);
+        } finally {
+            NativeMemory.Free(px);
+        }
+        if (this.albedoTex == (nint)0 || this.normalTex == (nint)0 || this.ormTex == (nint)0) {
+            this.Dispose();
+            return false;
+        }
         return true;
+#else
+        return false;
+#endif
+    }
+
+    public bool SetAlbedoTextureRgba8(int texW, int texH, nint rgbaPtr) {
+        return this.UploadTex(ref this.albedoTex, texW, texH, rgbaPtr);
+    }
+
+    public bool SetNormalTextureRgba8(int texW, int texH, nint rgbaPtr) {
+        return this.UploadTex(ref this.normalTex, texW, texH, rgbaPtr);
+    }
+
+    public bool SetOrmTextureRgba8(int texW, int texH, nint rgbaPtr) {
+        return this.UploadTex(ref this.ormTex, texW, texH, rgbaPtr);
+    }
+
+    private bool UploadTex(ref nint field, int texW, int texH, nint rgbaPtr) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || rgbaPtr == (nint)0 || texW <= 0 || texH <= 0) { return false; }
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint tex = (nint)0;
+        try {
+            nint td = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 70UL, (ulong)texW, (ulong)texH, 0);
+            NativeMemory.InvokeVoid(fnSend, td, selSetUsage, 1UL);
+            NativeMemory.InvokeVoid(fnSend, td, selSetStorageMode, 0UL);
+            tex = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selNewTex, td);
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        if (tex == (nint)0) { return false; }
+        nint region = NativeMemory.Alloc(48);
+        if (region == (nint)0) {
+            NativeMemory.InvokeVoid(fnSend, tex, selRelease);
+            return false;
+        }
+        bool adopted = false;
+        try {
+            NativeMemory.Write<ulong>(region + (nint)0, 0UL); NativeMemory.Write<ulong>(region + (nint)8, 0UL); NativeMemory.Write<ulong>(region + (nint)16, 0UL);
+            NativeMemory.Write<ulong>(region + (nint)24, (ulong)texW); NativeMemory.Write<ulong>(region + (nint)32, (ulong)texH); NativeMemory.Write<ulong>(region + (nint)40, 1UL);
+            NativeMemory.InvokeVoid(fnSend, tex, selReplaceRegion, region, 0UL, rgbaPtr, (ulong)(texW * 4));
+            if (field != (nint)0) { NativeMemory.InvokeVoid(fnSend, field, selRelease); }
+            field = tex;
+            adopted = true;
+            return true;
+        } finally {
+            NativeMemory.Free(region);
+            if (!adopted) { NativeMemory.InvokeVoid(fnSend, tex, selRelease); }
+        }
 #else
         return false;
 #endif
@@ -486,8 +633,22 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
         NativeMemory.At<float>(p, 46L) = 1.0f / (float)this.shadowSize;
         NativeMemory.At<float>(p, 47L) = scene.FlipYForVulkanViewProj ? 1.0f : 0.0f;
         NativeMemory.At<float>(p, 48L) = scene.Exposure;
+        NativeMemory.At<float>(p, 49L) = scene.AlphaCutoff;
+        NativeMemory.At<float>(p, 50L) = scene.UseNormalTexture ? scene.NormalStrength : 0.0f;
+        NativeMemory.At<float>(p, 51L) = scene.UseOrmTexture ? scene.AoStrength : 0.0f;
+        if (scene.HemiEnabled) {
+            NativeMemory.At<float>(p, 52L) = scene.HemiSkyR;    NativeMemory.At<float>(p, 53L) = scene.HemiSkyG;
+            NativeMemory.At<float>(p, 54L) = scene.HemiSkyB;
+            NativeMemory.At<float>(p, 56L) = scene.HemiGroundR; NativeMemory.At<float>(p, 57L) = scene.HemiGroundG;
+            NativeMemory.At<float>(p, 58L) = scene.HemiGroundB;
+        }
+        NativeMemory.At<float>(p, 55L) = scene.WindTime;
+        NativeMemory.At<float>(p, 59L) = scene.WindStrength;
+        NativeMemory.At<float>(p, 60L) = scene.FogR; NativeMemory.At<float>(p, 61L) = scene.FogG;
+        NativeMemory.At<float>(p, 62L) = scene.FogB; NativeMemory.At<float>(p, 63L) = scene.FogDensity;
 
         bool reuseShadow = this.shadowCacheValid
+            && scene.WindStrength <= 0.0001f
             && this.lastShadowVb == vertexBuf
             && this.lastShadowIb == indexBuf
             && this.lastShadowIdxCount == indexCount
@@ -546,6 +707,9 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
                 NativeMemory.InvokeVoid(fnSend, ltEnc, selSetVb, instObj, 0UL, 2UL);
                 NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFb, cbObj, cbOff, 1UL);
                 NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, this.shadowDepthTex, 0UL);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, this.albedoTex, 1UL);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, this.normalTex, 2UL);
+                NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, this.ormTex, 3UL);
                 NativeMemory.InvokeVoid(fnSend, ltEnc, selDrawIndexedInst, 3UL, (ulong)indexCount, 1UL, ibObj, 0UL, (ulong)instanceCount);
                 NativeMemory.InvokeVoid(fnSend, ltEnc, selEndEncoding);
                 NativeMemory.InvokeVoid(fnSend, cb, selCommit);
@@ -647,6 +811,9 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
             if (this.cbBuf != 0L) { this.mtl.DestroyBuffer(this.cbBuf); this.cbBuf = 0L; }
         }
 #if (MACOS || IOS) && ARM64
+        if (this.ormTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.ormTex, selRelease); this.ormTex = (nint)0; }
+        if (this.normalTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.normalTex, selRelease); this.normalTex = (nint)0; }
+        if (this.albedoTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.albedoTex, selRelease); this.albedoTex = (nint)0; }
         if (this.shadowDepthTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.shadowDepthTex, selRelease); this.shadowDepthTex = (nint)0; }
         if (this.mainDepthTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.mainDepthTex, selRelease); this.mainDepthTex = (nint)0; }
         if (this.colorTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.colorTex, selRelease); this.colorTex = (nint)0; }

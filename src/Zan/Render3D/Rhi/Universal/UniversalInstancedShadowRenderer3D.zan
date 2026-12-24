@@ -37,6 +37,18 @@ public sealed class UniversalShadowScene3D {
     public float ShadowBias;
     public float ShadowStrength;
     public float Exposure;
+    public float AlphaCutoff;
+    public float NormalStrength;
+    public float AoStrength;
+    public bool UseNormalTexture;
+    public bool UseOrmTexture;
+    public float HemiSkyR;    public float HemiSkyG;    public float HemiSkyB;
+    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
+    public bool HemiEnabled;
+    public float WindTime;
+    public float WindStrength;
+    public float FogR;        public float FogG;        public float FogB;
+    public float FogDensity;
     public bool FlipYForVulkanViewProj;
 
     public UniversalShadowScene3D() {
@@ -51,6 +63,18 @@ public sealed class UniversalShadowScene3D {
         this.ShadowBias = 0.002f;
         this.ShadowStrength = 0.78f;
         this.Exposure = 1.0f;
+        this.AlphaCutoff = 0.0f;
+        this.NormalStrength = 1.0f;
+        this.AoStrength = 1.0f;
+        this.UseNormalTexture = true;
+        this.UseOrmTexture = true;
+        this.HemiSkyR = 0.28f;    this.HemiSkyG = 0.34f;    this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.WindTime = 0.0f;
+        this.WindStrength = 0.0f;
+        this.FogR = 0.62f;        this.FogG = 0.70f;        this.FogB = 0.78f;
+        this.FogDensity = 0.0f;
         this.FlipYForVulkanViewProj = true;
     }
 
@@ -361,6 +385,39 @@ public sealed class UniversalInstancedShadowRenderer3D {
         return false;
     }
 
+    public bool SetAlbedoTextureRgba8(int texW, int texH, nint rgbaPtr) {
+        if (!this.ready || rgbaPtr == (nint)0 || texW <= 0 || texH <= 0) { return false; }
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) { return this.d3dPipe.SetAlbedoTextureRgba8(texW, texH, rgbaPtr); }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe.SetAlbedoTextureRgba8(texW, texH, rgbaPtr); }
+#endif
+        return true;
+    }
+
+    public bool SetNormalTextureRgba8(int texW, int texH, nint rgbaPtr) {
+        if (!this.ready || rgbaPtr == (nint)0 || texW <= 0 || texH <= 0) { return false; }
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) { return this.d3dPipe.SetNormalTextureRgba8(texW, texH, rgbaPtr); }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe.SetNormalTextureRgba8(texW, texH, rgbaPtr); }
+#endif
+        return true;
+    }
+
+    public bool SetOrmTextureRgba8(int texW, int texH, nint rgbaPtr) {
+        if (!this.ready || rgbaPtr == (nint)0 || texW <= 0 || texH <= 0) { return false; }
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) { return this.d3dPipe.SetOrmTextureRgba8(texW, texH, rgbaPtr); }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe.SetOrmTextureRgba8(texW, texH, rgbaPtr); }
+#endif
+        return true;
+    }
+
     public bool Render(UniversalShadowScene3D s, float clearR, float clearG, float clearB, bool copyToReadback) {
         if (!this.ready || s == null || this.meshIdxCount <= 0 || this.uploadedInstCount <= 0) { return false; }
 #if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
@@ -389,7 +446,16 @@ public sealed class UniversalInstancedShadowRenderer3D {
             ds.LightR = s.LightR;       ds.LightG = s.LightG;       ds.LightB = s.LightB;
             ds.Roughness = s.Roughness; ds.Metallic = s.Metallic;   ds.Ambient = s.Ambient;
             ds.ShadowBias = s.ShadowBias; ds.ShadowStrength = s.ShadowStrength;
-            ds.Exposure = s.Exposure;   ds.FlipYForVulkanViewProj = s.FlipYForVulkanViewProj;
+            ds.Exposure = s.Exposure;   ds.AlphaCutoff = s.AlphaCutoff;
+            ds.NormalStrength = s.NormalStrength; ds.AoStrength = s.AoStrength;
+            ds.UseNormalTexture = s.UseNormalTexture; ds.UseOrmTexture = s.UseOrmTexture;
+            ds.HemiSkyR = s.HemiSkyR;   ds.HemiSkyG = s.HemiSkyG;   ds.HemiSkyB = s.HemiSkyB;
+            ds.HemiGroundR = s.HemiGroundR; ds.HemiGroundG = s.HemiGroundG; ds.HemiGroundB = s.HemiGroundB;
+            ds.HemiEnabled = s.HemiEnabled;
+            ds.WindTime = s.WindTime;   ds.WindStrength = s.WindStrength;
+            ds.FogR = s.FogR;           ds.FogG = s.FogG;           ds.FogB = s.FogB;
+            ds.FogDensity = s.FogDensity;
+            ds.FlipYForVulkanViewProj = s.FlipYForVulkanViewProj;
             return this.d3dPipe.RenderInstanced(this.gpuVb, this.meshVertCount, this.gpuIb, this.meshIdxCount,
                                                 this.uploadedInstCount, ds, clearR, clearG, clearB, copyToReadback);
         }
@@ -405,7 +471,16 @@ public sealed class UniversalInstancedShadowRenderer3D {
             ms.LightR = s.LightR;       ms.LightG = s.LightG;       ms.LightB = s.LightB;
             ms.Roughness = s.Roughness; ms.Metallic = s.Metallic;   ms.Ambient = s.Ambient;
             ms.ShadowBias = s.ShadowBias; ms.ShadowStrength = s.ShadowStrength;
-            ms.Exposure = s.Exposure;   ms.FlipYForVulkanViewProj = s.FlipYForVulkanViewProj;
+            ms.Exposure = s.Exposure;   ms.AlphaCutoff = s.AlphaCutoff;
+            ms.NormalStrength = s.NormalStrength; ms.AoStrength = s.AoStrength;
+            ms.UseNormalTexture = s.UseNormalTexture; ms.UseOrmTexture = s.UseOrmTexture;
+            ms.HemiSkyR = s.HemiSkyR;   ms.HemiSkyG = s.HemiSkyG;   ms.HemiSkyB = s.HemiSkyB;
+            ms.HemiGroundR = s.HemiGroundR; ms.HemiGroundG = s.HemiGroundG; ms.HemiGroundB = s.HemiGroundB;
+            ms.HemiEnabled = s.HemiEnabled;
+            ms.WindTime = s.WindTime;   ms.WindStrength = s.WindStrength;
+            ms.FogR = s.FogR;           ms.FogG = s.FogG;           ms.FogB = s.FogB;
+            ms.FogDensity = s.FogDensity;
+            ms.FlipYForVulkanViewProj = s.FlipYForVulkanViewProj;
             return this.mtlPipe.RenderInstanced(this.gpuVb, this.meshVertCount, this.gpuIb, this.meshIdxCount,
                                                 this.uploadedInstCount, ms, clearR, clearG, clearB);
         }
@@ -414,7 +489,13 @@ public sealed class UniversalInstancedShadowRenderer3D {
             int argb = unchecked((int)(0xFF000000u | ((uint)ClampByte(clearR) << 16) | ((uint)ClampByte(clearG) << 8) | (uint)ClampByte(clearB)));
             this.softRaster.Clear(argb);
             this.softRaster.ClearLights();
-            this.softRaster.Ambient = s.Ambient;
+            float ambEff = s.Ambient;
+            if (s.HemiEnabled) {
+                float hemiAvg = ((s.HemiSkyR + s.HemiSkyG + s.HemiSkyB) + (s.HemiGroundR + s.HemiGroundG + s.HemiGroundB)) * (1.0f / 6.0f);
+                ambEff = ambEff + hemiAvg * 0.55f;
+                if (ambEff > 0.95f) { ambEff = 0.95f; }
+            }
+            this.softRaster.Ambient = ambEff;
             this.softRaster.AddDirectionalLight(s.LightDirX, s.LightDirY, s.LightDirZ, (s.LightR + s.LightG + s.LightB) / 3.0f, 0.0f);
             if (this.scratchMdlCol == null) { this.scratchMdlCol = new float[16]; }
             if (this.scratchMvpCol == null) { this.scratchMvpCol = new float[16]; }

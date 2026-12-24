@@ -72,6 +72,12 @@ internal sealed class SpirvBuilder3D {
         return id;
     }
 
+    public uint Vec3Const(uint tV3, uint xConstId, uint yConstId, uint zConstId) {
+        uint id = this.NewId();
+        this.Emit6(44, tV3, id, xConstId, yConstId, zConstId);
+        return id;
+    }
+
     public uint BinOp(int op, uint tRes, uint a, uint b) {
         uint id = this.NewId();
         this.Emit5(op, tRes, id, a, b);
@@ -116,7 +122,7 @@ internal sealed class SpirvBuilder3D {
     }
 }
 
-internal static class VulkanPbrShaders3D {
+public static class VulkanPbrShaders3D {
     // 顶点着色器：pos(0), normal(1), uv(2), color(3) -> gl_Position + outNormal(0), outUv(1), outColor(2)
     public static uint[] BuildPbrVertexSpirv() {
         SpirvBuilder3D b = new SpirvBuilder3D();
@@ -294,6 +300,17 @@ internal static class VulkanPbrShaders3D {
         uint cV3AcesC = b.Vec3Splat(tV3, cAcesC);
         uint cV3AcesD = b.Vec3Splat(tV3, cAcesD);
         uint cV3AcesE = b.Vec3Splat(tV3, cAcesE);
+        uint cHalf = b.FloatConst(tF32, 0.5f);
+        uint c065 = b.FloatConst(tF32, 0.65f);
+        uint c055 = b.FloatConst(tF32, 0.55f);
+        uint cSkyR = b.FloatConst(tF32, 0.85f);
+        uint cSkyG = b.FloatConst(tF32, 0.94f);
+        uint cSkyB = b.FloatConst(tF32, 1.12f);
+        uint cGndR = b.FloatConst(tF32, 0.58f);
+        uint cGndG = b.FloatConst(tF32, 0.52f);
+        uint cGndB = b.FloatConst(tF32, 0.44f);
+        uint cV3SkyTint = b.Vec3Const(tV3, cSkyR, cSkyG, cSkyB);
+        uint cV3GndTint = b.Vec3Const(tV3, cGndR, cGndG, cGndB);
 
         // Variables
         b.Emit4(59, pInV3, vInNorm, 1u);
@@ -374,12 +391,23 @@ internal static class VulkanPbrShaders3D {
         uint omv5 = b.BinOp(133, tF32, b.BinOp(133, tF32, omv2, omv2), omv);
         uint fresnel = b.BinOp(129, tV3, f0, b.BinOp(142, tV3, b.BinOp(131, tV3, cV3One, f0), omv5));
 
-        // Radiance: Lo = (kD * baseRgb + fresnel * specScalar) * lightCol * ndl + baseRgb * ambient
+        // Radiance: Direct Cook-Torrance + Hemisphere Sky/Ground IBL + Grazing Fresnel Sheen
         uint kD = b.BinOp(142, tV3, b.BinOp(131, tV3, cV3One, fresnel), oneMinusM);
         uint diffTerm = b.BinOp(133, tV3, kD, baseRgb);
         uint specTerm = b.BinOp(142, tV3, fresnel, specScalar);
         uint direct = b.BinOp(142, tV3, b.BinOp(133, tV3, b.BinOp(129, tV3, diffTerm, specTerm), lightCol), ndl);
-        uint ambTerm = b.BinOp(142, tV3, baseRgb, ambient);
+        uint nY = b.Extract(tF32, nVec, 1u);
+        uint hemiT = b.Ext3(tF32, extGlsl, 43u, b.BinOp(129, tF32, b.BinOp(133, tF32, nY, cHalf), cHalf), cZero, cOne);
+        uint oneMinusHemiT = b.BinOp(131, tF32, cOne, hemiT);
+        uint hemiTint = b.BinOp(129, tV3, b.BinOp(142, tV3, cV3GndTint, oneMinusHemiT), b.BinOp(142, tV3, cV3SkyTint, hemiT));
+        uint ambDiff = b.BinOp(142, tV3, b.BinOp(133, tV3, baseRgb, hemiTint), ambient);
+        uint omn = b.Ext3(tF32, extGlsl, 43u, b.BinOp(131, tF32, cOne, ndv), cZero, cOne);
+        uint omn2 = b.BinOp(133, tF32, omn, omn);
+        uint omn5 = b.BinOp(133, tF32, b.BinOp(133, tF32, omn2, omn2), omn);
+        uint smoothScale = b.BinOp(131, tF32, cOne, b.BinOp(133, tF32, rough, c065));
+        uint envWeight = b.BinOp(133, tF32, b.BinOp(133, tF32, b.BinOp(133, tF32, omn5, smoothScale), ambient), c055);
+        uint envSpec = b.BinOp(142, tV3, b.BinOp(133, tV3, f0, cV3SkyTint), envWeight);
+        uint ambTerm = b.BinOp(129, tV3, ambDiff, envSpec);
         uint hdr = b.BinOp(129, tV3, direct, ambTerm);
 
         // ACES Filmic Tone Mapping: (x*(2.51*x+0.03)) / (x*(2.43*x+0.59)+0.14)
