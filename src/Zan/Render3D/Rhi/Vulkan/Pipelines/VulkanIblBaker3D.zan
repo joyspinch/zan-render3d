@@ -1,0 +1,257 @@
+// VulkanIblBaker3D.zan: 纯 Zan 原生 Vulkan SPIR-V 1.0 GPU Compute IBL 实时烘焙器（Split-Sum GGX BRDF LUT + 漫反射辐照度图 + 预滤波镜面环境图，零外部编译器依赖）。
+//
+// 与 D3D12IblBaker3D / MetalIblBaker3D 1:1 齐平，单 CommandBuffer 完成全部三通道 GPU Compute 烘焙与可选回读。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.Vulkan.Shaders;
+
+namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+public sealed class VulkanIblBaker3D : IDisposable {
+    private const uint VkFormatRgba8Unorm = 37u;
+
+    private VulkanDevice3D vk;
+    private int lutSize;
+    private int envW;
+    private int envH;
+    private bool ready;
+
+    private ulong brdfLutImg; private ulong brdfLutMem; private ulong brdfLutView;
+    private ulong irrImg;     private ulong irrMem;     private ulong irrView;
+    private ulong preImg;     private ulong preMem;     private ulong preView;
+
+    private ulong descSetLayout;
+    private ulong pipeLayout;
+    private ulong smBrdf;
+    private ulong smIrr;
+    private ulong smPre;
+    private ulong pipeBrdf;
+    private ulong pipeIrr;
+    private ulong pipePre;
+    private ulong descPool;
+    private ulong dsBrdf;
+    private ulong dsIrr;
+    private ulong dsPre;
+
+    private long lutReadbackBuf;
+    private long irrReadbackBuf;
+    private long preReadbackBuf;
+    // 400B: +0 bars(216=3*72), +216 pc(80), +296 dsPtr(8), +304 lutReg(56), +360 envReg(56) => 416B
+    private nint scratch;
+
+    public VulkanIblBaker3D(VulkanDevice3D device) {
+        this.vk = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int LutSize { get { return this.lutSize; } }
+    public int EnvWidth { get { return this.envW; } }
+    public int EnvHeight { get { return this.envH; } }
+    internal ulong BrdfLutImage { get { return this.brdfLutImg; } }
+    internal ulong BrdfLutView { get { return this.brdfLutView; } }
+    internal ulong IrradianceImage { get { return this.irrImg; } }
+    internal ulong IrradianceView { get { return this.irrView; } }
+    internal ulong PrefilterImage { get { return this.preImg; } }
+    internal ulong PrefilterView { get { return this.preView; } }
+
+    public bool Initialize(int brdfLutResolution, int envMapWidth, int envMapHeight) {
+        if (this.vk == null || !this.vk.IsReady || !this.vk.HasComputeImageProcs
+            || this.vk.FnCmdPushConstants == (nint)0 || this.vk.FnCmdCopyImageToBuffer == (nint)0
+            || brdfLutResolution < 32 || envMapWidth < 32 || envMapHeight < 16) {
+            return false;
+        }
+        this.Dispose();
+
+        this.lutSize = brdfLutResolution;
+        this.envW = envMapWidth;
+        this.envH = envMapHeight;
+
+        // usage = TRANSFER_SRC(0x1) | SAMPLED(0x4) | STORAGE(0x8) = 0x0D
+        if (!this.vk.CreateImage2D(this.lutSize, this.lutSize, VkFormatRgba8Unorm, 0x0Du, 1u, out this.brdfLutImg, out this.brdfLutMem, out this.brdfLutView)
+            || !this.vk.CreateImage2D(this.envW, this.envH, VkFormatRgba8Unorm, 0x0Du, 1u, out this.irrImg, out this.irrMem, out this.irrView)
+            || !this.vk.CreateImage2D(this.envW, this.envH, VkFormatRgba8Unorm, 0x0Du, 1u, out this.preImg, out this.preMem, out this.preView)) {
+            this.Dispose();
+            return false;
+        }
+
+        this.descSetLayout = this.vk.CreateSequentialDescSetLayout(new uint[] { 3u }, 0x20u);
+        this.pipeLayout = this.vk.CreatePipelineLayout(this.descSetLayout, 0x20u, 80u);
+        this.smBrdf = this.vk.CreateShaderModule(VulkanIblShaders3D.BuildBrdfLutSpirv());
+        this.smIrr  = this.vk.CreateShaderModule(VulkanIblShaders3D.BuildIrradianceSpirv());
+        this.smPre  = this.vk.CreateShaderModule(VulkanIblShaders3D.BuildPrefilterSpirv());
+        if (this.descSetLayout == 0UL || this.pipeLayout == 0UL
+            || this.smBrdf == 0UL || this.smIrr == 0UL || this.smPre == 0UL) {
+            this.Dispose();
+            return false;
+        }
+
+        this.pipeBrdf = this.vk.CreateComputePipeline(this.smBrdf, this.pipeLayout);
+        this.pipeIrr  = this.vk.CreateComputePipeline(this.smIrr, this.pipeLayout);
+        this.pipePre  = this.vk.CreateComputePipeline(this.smPre, this.pipeLayout);
+        this.descPool = this.vk.CreateDescPool(3u, 0u, new uint[] { 3u }, new uint[] { 3u });
+        if (this.pipeBrdf == 0UL || this.pipeIrr == 0UL || this.pipePre == 0UL || this.descPool == 0UL) {
+            this.Dispose();
+            return false;
+        }
+
+        ulong[] sets = new ulong[3];
+        if (!this.vk.AllocDescSets(this.descPool, new ulong[] { this.descSetLayout, this.descSetLayout, this.descSetLayout }, sets)) {
+            this.Dispose();
+            return false;
+        }
+        this.dsBrdf = sets[0];
+        this.dsIrr  = sets[1];
+        this.dsPre  = sets[2];
+
+        this.vk.UpdateSingleImageDesc(this.dsBrdf, 0u, 3u, 0UL, this.brdfLutView, 1u);
+        this.vk.UpdateSingleImageDesc(this.dsIrr,  0u, 3u, 0UL, this.irrView,     1u);
+        this.vk.UpdateSingleImageDesc(this.dsPre,  0u, 3u, 0UL, this.preView,     1u);
+
+        this.scratch = NativeMemory.Alloc(416L);
+        if (this.scratch == (nint)0) { this.Dispose(); return false; }
+        NativeMemory.Fill(this.scratch, 0, 416L);
+
+        nint lutReg = this.scratch + (nint)304;
+        NativeMemory.Write<uint>(lutReg + (nint)16, 1u);
+        NativeMemory.Write<uint>(lutReg + (nint)28, 1u);
+        NativeMemory.Write<uint>(lutReg + (nint)44, (uint)this.lutSize);
+        NativeMemory.Write<uint>(lutReg + (nint)48, (uint)this.lutSize);
+        NativeMemory.Write<uint>(lutReg + (nint)52, 1u);
+
+        nint envReg = this.scratch + (nint)360;
+        NativeMemory.Write<uint>(envReg + (nint)16, 1u);
+        NativeMemory.Write<uint>(envReg + (nint)28, 1u);
+        NativeMemory.Write<uint>(envReg + (nint)44, (uint)this.envW);
+        NativeMemory.Write<uint>(envReg + (nint)48, (uint)this.envH);
+        NativeMemory.Write<uint>(envReg + (nint)52, 1u);
+
+        this.ready = true;
+        return true;
+    }
+
+    public bool BakeAll(VulkanIblConfig3D cfg, bool copyToReadback) {
+        if (!this.ready || cfg == null) { return false; }
+
+        ulong lutRbVk = 0UL;
+        ulong irrRbVk = 0UL;
+        ulong preRbVk = 0UL;
+        if (copyToReadback) {
+            lutRbVk = this.vk.EnsureReadbackVkBuffer(ref this.lutReadbackBuf, this.lutSize, this.lutSize);
+            irrRbVk = this.vk.EnsureReadbackVkBuffer(ref this.irrReadbackBuf, this.envW, this.envH);
+            preRbVk = this.vk.EnsureReadbackVkBuffer(ref this.preReadbackBuf, this.envW, this.envH);
+            if (lutRbVk == 0UL || irrRbVk == 0UL || preRbVk == 0UL) { return false; }
+        }
+
+        nint pc = this.scratch + (nint)216;
+        NativeMemory.Fill(pc, 0, 80);
+        NativeMemory.At<float>(pc, 0L)  = (float)this.lutSize;
+        NativeMemory.At<float>(pc, 1L)  = (float)this.envW;
+        NativeMemory.At<float>(pc, 2L)  = (float)this.envH;
+        NativeMemory.At<float>(pc, 3L)  = cfg.PrefilterRoughness;
+        NativeMemory.At<float>(pc, 4L)  = cfg.SunDirX; NativeMemory.At<float>(pc, 5L)  = cfg.SunDirY;
+        NativeMemory.At<float>(pc, 6L)  = cfg.SunDirZ; NativeMemory.At<float>(pc, 7L)  = cfg.SunIntensity;
+        NativeMemory.At<float>(pc, 8L)  = cfg.SkyZenithR;  NativeMemory.At<float>(pc, 9L)  = cfg.SkyZenithG;  NativeMemory.At<float>(pc, 10L) = cfg.SkyZenithB;
+        NativeMemory.At<float>(pc, 12L) = cfg.SkyHorizonR; NativeMemory.At<float>(pc, 13L) = cfg.SkyHorizonG; NativeMemory.At<float>(pc, 14L) = cfg.SkyHorizonB;
+        NativeMemory.At<float>(pc, 16L) = cfg.GroundR;     NativeMemory.At<float>(pc, 17L) = cfg.GroundG;     NativeMemory.At<float>(pc, 18L) = cfg.GroundB;
+
+        uint lg = (uint)((this.lutSize + 7) / 8);
+        uint ex = (uint)((this.envW + 7) / 8);
+        uint ey = (uint)((this.envH + 7) / 8);
+
+        nint bars = this.scratch;
+        nint dsPtr = this.scratch + (nint)296;
+        nint lutReg = this.scratch + (nint)304;
+        nint envReg = this.scratch + (nint)360;
+
+        return this.vk.ExecuteAndWaitInternal((nint cmd) => {
+            VulkanDevice3D.WriteImageBarrier(bars + (nint)0,   this.brdfLutImg, 0u, 1u, 0u, 0x0040u, 1u, 0u, 1u);
+            VulkanDevice3D.WriteImageBarrier(bars + (nint)72,  this.irrImg,     0u, 1u, 0u, 0x0040u, 1u, 0u, 1u);
+            VulkanDevice3D.WriteImageBarrier(bars + (nint)144, this.preImg,     0u, 1u, 0u, 0x0040u, 1u, 0u, 1u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd, 0x0001u, 0x0800u, 0u, 0u, (nint)0, 0u, (nint)0, 3u, bars);
+
+            // 1) Split-Sum GGX BRDF LUT
+            NativeMemory.Write<ulong>(dsPtr, this.dsBrdf);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.pipeBrdf);
+            NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.pipeLayout, 0x20u, 0u, 80u, pc);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.pipeLayout, 0u, 1u, dsPtr, 0u, (nint)0);
+            NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, lg, lg, 1u);
+
+            // 2) Diffuse Irradiance Map
+            NativeMemory.Write<ulong>(dsPtr, this.dsIrr);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.pipeIrr);
+            NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.pipeLayout, 0x20u, 0u, 80u, pc);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.pipeLayout, 0u, 1u, dsPtr, 0u, (nint)0);
+            NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, ex, ey, 1u);
+
+            // 3) Prefiltered Specular Environment Map
+            NativeMemory.Write<ulong>(dsPtr, this.dsPre);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.pipePre);
+            NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.pipeLayout, 0x20u, 0u, 80u, pc);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.pipeLayout, 0u, 1u, dsPtr, 0u, (nint)0);
+            NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, ex, ey, 1u);
+
+            if (copyToReadback) {
+                VulkanDevice3D.WriteImageBarrier(bars + (nint)0,   this.brdfLutImg, 1u, 6u, 0x0040u, 0x0800u, 1u, 0u, 1u);
+                VulkanDevice3D.WriteImageBarrier(bars + (nint)72,  this.irrImg,     1u, 6u, 0x0040u, 0x0800u, 1u, 0u, 1u);
+                VulkanDevice3D.WriteImageBarrier(bars + (nint)144, this.preImg,     1u, 6u, 0x0040u, 0x0800u, 1u, 0u, 1u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd, 0x0800u, 0x1000u, 0u, 0u, (nint)0, 0u, (nint)0, 3u, bars);
+
+                NativeMemory.InvokeVoid(this.vk.FnCmdCopyImageToBuffer, cmd, this.brdfLutImg, 6u, lutRbVk, 1u, lutReg);
+                NativeMemory.InvokeVoid(this.vk.FnCmdCopyImageToBuffer, cmd, this.irrImg,     6u, irrRbVk, 1u, envReg);
+                NativeMemory.InvokeVoid(this.vk.FnCmdCopyImageToBuffer, cmd, this.preImg,     6u, preRbVk, 1u, envReg);
+
+                VulkanDevice3D.WriteImageBarrier(bars + (nint)0,   this.brdfLutImg, 6u, 5u, 0x0800u, 0x0020u, 1u, 0u, 1u);
+                VulkanDevice3D.WriteImageBarrier(bars + (nint)72,  this.irrImg,     6u, 5u, 0x0800u, 0x0020u, 1u, 0u, 1u);
+                VulkanDevice3D.WriteImageBarrier(bars + (nint)144, this.preImg,     6u, 5u, 0x0800u, 0x0020u, 1u, 0u, 1u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd, 0x1000u, 0x0880u, 0u, 0u, (nint)0, 0u, (nint)0, 3u, bars);
+            } else {
+                VulkanDevice3D.WriteImageBarrier(bars + (nint)0,   this.brdfLutImg, 1u, 5u, 0x0040u, 0x0020u, 1u, 0u, 1u);
+                VulkanDevice3D.WriteImageBarrier(bars + (nint)72,  this.irrImg,     1u, 5u, 0x0040u, 0x0020u, 1u, 0u, 1u);
+                VulkanDevice3D.WriteImageBarrier(bars + (nint)144, this.preImg,     1u, 5u, 0x0040u, 0x0020u, 1u, 0u, 1u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd, 0x0800u, 0x0880u, 0u, 0u, (nint)0, 0u, (nint)0, 3u, bars);
+            }
+        });
+    }
+
+    public bool ReadbackBrdfLutRgba8(nint dstRgbaPtr) {
+        if (!this.ready || this.lutReadbackBuf == 0L || dstRgbaPtr == (nint)0) { return false; }
+        return this.vk.ReadbackBuffer(this.lutReadbackBuf, dstRgbaPtr, (long)this.lutSize * (long)this.lutSize * 4L, 0L);
+    }
+
+    public bool ReadbackIrradianceRgba8(nint dstRgbaPtr) {
+        if (!this.ready || this.irrReadbackBuf == 0L || dstRgbaPtr == (nint)0) { return false; }
+        return this.vk.ReadbackBuffer(this.irrReadbackBuf, dstRgbaPtr, (long)this.envW * (long)this.envH * 4L, 0L);
+    }
+
+    public bool ReadbackPrefilterRgba8(nint dstRgbaPtr) {
+        if (!this.ready || this.preReadbackBuf == 0L || dstRgbaPtr == (nint)0) { return false; }
+        return this.vk.ReadbackBuffer(this.preReadbackBuf, dstRgbaPtr, (long)this.envW * (long)this.envH * 4L, 0L);
+    }
+
+    public void Dispose() {
+        if (this.vk != null && this.vk.IsReady) {
+            this.vk.WaitIdle();
+            this.vk.DestroyDescPool(ref this.descPool);
+            this.vk.DestroyPipeline(ref this.pipeBrdf);
+            this.vk.DestroyPipeline(ref this.pipeIrr);
+            this.vk.DestroyPipeline(ref this.pipePre);
+            this.vk.DestroyShaderModule(ref this.smBrdf);
+            this.vk.DestroyShaderModule(ref this.smIrr);
+            this.vk.DestroyShaderModule(ref this.smPre);
+            this.vk.DestroyPipelineLayout(ref this.pipeLayout);
+            this.vk.DestroyDescSetLayout(ref this.descSetLayout);
+            this.vk.DestroyImageTriple(ref this.brdfLutImg, ref this.brdfLutMem, ref this.brdfLutView);
+            this.vk.DestroyImageTriple(ref this.irrImg,     ref this.irrMem,     ref this.irrView);
+            this.vk.DestroyImageTriple(ref this.preImg,     ref this.preMem,     ref this.preView);
+            if (this.preReadbackBuf != 0L) { this.vk.DestroyBuffer(this.preReadbackBuf); this.preReadbackBuf = 0L; }
+            if (this.irrReadbackBuf != 0L) { this.vk.DestroyBuffer(this.irrReadbackBuf); this.irrReadbackBuf = 0L; }
+            if (this.lutReadbackBuf != 0L) { this.vk.DestroyBuffer(this.lutReadbackBuf); this.lutReadbackBuf = 0L; }
+        }
+        if (this.scratch != (nint)0) { NativeMemory.Free(this.scratch); this.scratch = (nint)0; }
+        this.dsBrdf = 0UL; this.dsIrr = 0UL; this.dsPre = 0UL;
+        this.ready = false;
+    }
+}

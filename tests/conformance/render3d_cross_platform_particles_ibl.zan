@@ -1,0 +1,209 @@
+// render3d_cross_platform_particles_ibl.zan: 跨平台三后端（Vulkan SPIR-V 1.0 + Direct3D 12 HLSL + Apple Metal MSL）GPU 粒子系统与 GPU Compute IBL 烘焙器 1:1 契约与回归验证。
+// 覆盖：
+//   1. Vulkan 纯 Zan SPIR-V 1.0 二进制汇编器合法性（Magic 0x07230203u、Version 0x00010000u、粒子物理 + BRDF LUT / Irradiance / Prefilter 四套 Compute 着色器词数校验）；
+//   2. Apple Metal MSL 2.x 与 Direct3D 12 HLSL（-DZAN_RENDER3D_ALL_RHI / WINDOWS 下）源码契约校验；
+//   3. 48B 粒子布局（WriteParticle）跨后端一致性、默认配置参数校验与未初始化设备安全拒绝；
+//   4. UniversalMasterRenderer3D 统一入口（ParticleSystemReady / IblBakerReady / EnableParticleSystem / EnableIblBaker）在 Software 回落与实机 GPU 下的确定性闭环与零泄漏释放。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Abstractions;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Universal;
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.Metal;
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Shaders;
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.D3D12;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+#endif
+
+public static class Program {
+    private static bool CheckSpirvHeader(uint[] words, int minWords) {
+        if (words == null || words.Length < minWords) { return false; }
+        if (words[0] != 0x07230203u) { return false; }
+        if (words[1] != 0x00010000u) { return false; }
+        if (words[3] < 8u) { return false; }
+        return true;
+    }
+
+    public static int Main() {
+        // 1. 48B 粒子内存布局验证
+        nint buf = NativeMemory.Alloc(96L);
+        if (buf == (nint)0) { Console.WriteLine("FAIL_ALLOC"); return 1; }
+        NativeMemory.Fill(buf, 0, 96L);
+
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        // 2. Vulkan 纯 Zan SPIR-V 1.0 二进制着色器与配置/安全拒绝校验
+        uint[] spvPart = VulkanParticleSystem3D.BuildParticleSpirv();
+        if (!CheckSpirvHeader(spvPart, 120)) {
+            Console.WriteLine("FAIL_VK_PARTICLE_SPIRV");
+            NativeMemory.Free(buf);
+            return 2;
+        }
+        uint[] spvBrdf = VulkanIblShaders3D.BuildBrdfLutSpirv();
+        uint[] spvIrr  = VulkanIblShaders3D.BuildIrradianceSpirv();
+        uint[] spvPre  = VulkanIblShaders3D.BuildPrefilterSpirv();
+        if (!CheckSpirvHeader(spvBrdf, 160) || !CheckSpirvHeader(spvIrr, 160) || !CheckSpirvHeader(spvPre, 160)) {
+            Console.WriteLine("FAIL_VK_IBL_SPIRV");
+            NativeMemory.Free(buf);
+            return 3;
+        }
+
+        VulkanParticleSimConfig3D vkPcfg = new VulkanParticleSimConfig3D();
+        if (vkPcfg.DeltaTime <= 0.0f || vkPcfg.GravityY >= 0.0f || vkPcfg.Restitution <= 0.0f) {
+            Console.WriteLine("FAIL_VK_PCFG");
+            NativeMemory.Free(buf);
+            return 4;
+        }
+        VulkanIblConfig3D vkIcfg = new VulkanIblConfig3D();
+        if (vkIcfg.SunIntensity <= 0.0f || vkIcfg.PrefilterRoughness <= 0.0f) {
+            Console.WriteLine("FAIL_VK_ICFG");
+            NativeMemory.Free(buf);
+            return 5;
+        }
+
+        VulkanParticleSystem3D.WriteParticle(buf, 0, 1.0f, 2.0f, 3.0f, 0.25f, 0.5f, 4.0f, -0.5f, 2.5f, 1.0f, 0.6f, 0.2f, 0.12f);
+        if (NativeMemory.At<float>(buf, 0L) != 1.0f || NativeMemory.At<float>(buf, 3L) != 0.25f
+            || NativeMemory.At<float>(buf, 7L) != 2.5f || NativeMemory.At<float>(buf, 11L) != 0.12f) {
+            Console.WriteLine("FAIL_VK_LAYOUT");
+            NativeMemory.Free(buf);
+            return 6;
+        }
+
+        VulkanParticleSystem3D vkPsNull = new VulkanParticleSystem3D(null);
+        if (vkPsNull.Initialize(256, 16) || vkPsNull.IsReady) {
+            Console.WriteLine("FAIL_VK_PS_NULL");
+            vkPsNull.Dispose();
+            NativeMemory.Free(buf);
+            return 7;
+        }
+        vkPsNull.Dispose();
+
+        VulkanIblBaker3D vkIblNull = new VulkanIblBaker3D(null);
+        if (vkIblNull.Initialize(64, 64, 32) || vkIblNull.IsReady) {
+            Console.WriteLine("FAIL_VK_IBL_NULL");
+            vkIblNull.Dispose();
+            NativeMemory.Free(buf);
+            return 8;
+        }
+        vkIblNull.Dispose();
+
+        // 若当前环境具备真实 Vulkan GPU 驱动，执行实机粒子步进与 IBL 烘焙闭环
+        VulkanDevice3D vkDev = new VulkanDevice3D();
+        if (vkDev.Initialize()) {
+            VulkanParticleSystem3D vkPs = new VulkanParticleSystem3D(vkDev);
+            if (!vkPs.Initialize(128, 16)) {
+                Console.WriteLine("FAIL_VK_PS_LIVE_INIT");
+                vkPs.Dispose(); vkDev.Dispose(); NativeMemory.Free(buf); return 9;
+            }
+            nint pInit = NativeMemory.Alloc(128L * 48L);
+            for (int i = 0; i < 128; i = i + 1) {
+                VulkanParticleSystem3D.WriteParticle(pInit, i, 0.0f, 3.0f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 5.0f, 1.0f, 0.5f, 0.2f, 0.1f);
+            }
+            vkPcfg.ActiveCount = 128;
+            bool okStep = vkPs.UploadInitialParticles(pInit, 128) && vkPs.Step(vkPcfg, true);
+            nint pOut = NativeMemory.Alloc(16L * 48L);
+            bool okRb = okStep && vkPs.ReadbackSamples(pOut, 16);
+            float outY = okRb ? NativeMemory.At<float>(pOut, 1L) : 999.0f;
+            NativeMemory.Free(pOut);
+            NativeMemory.Free(pInit);
+            vkPs.Dispose();
+            if (!okRb || outY >= 3.0f) {
+                Console.WriteLine("FAIL_VK_PS_LIVE_STEP");
+                vkDev.Dispose(); NativeMemory.Free(buf); return 10;
+            }
+
+            VulkanIblBaker3D vkIbl = new VulkanIblBaker3D(vkDev);
+            if (!vkIbl.Initialize(32, 64, 32) || !vkIbl.BakeAll(vkIcfg, true)) {
+                Console.WriteLine("FAIL_VK_IBL_LIVE_BAKE");
+                vkIbl.Dispose(); vkDev.Dispose(); NativeMemory.Free(buf); return 11;
+            }
+            nint lutOut = NativeMemory.Alloc(32L * 32L * 4L);
+            nint irrOut = NativeMemory.Alloc(64L * 32L * 4L);
+            bool iblRb = vkIbl.ReadbackBrdfLutRgba8(lutOut) && vkIbl.ReadbackIrradianceRgba8(irrOut);
+            NativeMemory.Free(irrOut);
+            NativeMemory.Free(lutOut);
+            vkIbl.Dispose();
+            if (!iblRb) {
+                Console.WriteLine("FAIL_VK_IBL_LIVE_RB");
+                vkDev.Dispose(); NativeMemory.Free(buf); return 12;
+            }
+        }
+        vkDev.Dispose();
+#endif
+
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        // 3. Apple Metal MSL 2.x 契约与安全拒绝校验
+        string mslPart = MetalParticleSystem3D.BuildParticleMsl();
+        string mslIbl  = MetalIblBaker3D.BuildIblBakeMsl();
+        if (mslPart == null || mslPart.Length < 400 || mslIbl == null || mslIbl.Length < 1000) {
+            Console.WriteLine("FAIL_MTL_MSL");
+            NativeMemory.Free(buf);
+            return 13;
+        }
+        MetalParticleSystem3D.WriteParticle(buf, 1, 2.0f, 4.0f, 6.0f, 0.5f, -1.0f, 2.0f, 3.0f, 4.0f, 0.2f, 0.8f, 1.0f, 0.25f);
+        if (NativeMemory.At<float>(buf, 12L) != 2.0f || NativeMemory.At<float>(buf, 23L) != 0.25f) {
+            Console.WriteLine("FAIL_MTL_LAYOUT");
+            NativeMemory.Free(buf);
+            return 14;
+        }
+        MetalParticleSystem3D mtlPsNull = new MetalParticleSystem3D(null);
+        MetalIblBaker3D mtlIblNull = new MetalIblBaker3D(null);
+        if (mtlPsNull.Initialize(256, 16) || mtlIblNull.Initialize(64, 64, 32)) {
+            Console.WriteLine("FAIL_MTL_NULL");
+            mtlPsNull.Dispose(); mtlIblNull.Dispose(); NativeMemory.Free(buf); return 15;
+        }
+        mtlPsNull.Dispose();
+        mtlIblNull.Dispose();
+#endif
+
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        // 4. Direct3D 12 HLSL 契约与安全拒绝校验
+        string hlslPart = D3D12ParticleSystem3D.BuildParticleHlsl();
+        string hlslIbl  = D3D12IblBaker3D.BuildIblBakeHlsl();
+        if (hlslPart == null || hlslPart.Length < 400 || hlslIbl == null || hlslIbl.Length < 1000) {
+            Console.WriteLine("FAIL_D3D_HLSL");
+            NativeMemory.Free(buf);
+            return 16;
+        }
+        D3D12ParticleSystem3D d3dPsNull = new D3D12ParticleSystem3D(null);
+        D3D12IblBaker3D d3dIblNull = new D3D12IblBaker3D(null);
+        if (d3dPsNull.Initialize(256, 16) || d3dIblNull.Initialize(64, 64, 32)) {
+            Console.WriteLine("FAIL_D3D_NULL");
+            d3dPsNull.Dispose(); d3dIblNull.Dispose(); NativeMemory.Free(buf); return 17;
+        }
+        d3dPsNull.Dispose();
+        d3dIblNull.Dispose();
+#endif
+
+        NativeMemory.Free(buf);
+
+        // 5. UniversalMasterRenderer3D 统一三后端入口与 Software 回落验证
+        UniversalMasterRenderer3D master = new UniversalMasterRenderer3D();
+        if (!master.InitializeBackend(GpuBackendKind3D.Software, 128, 128, 256, 64, UniversalMasterRenderer3D.DeviceIndexAuto)) {
+            Console.WriteLine("FAIL_MASTER_SW_INIT");
+            master.Dispose();
+            return 18;
+        }
+        if (master.ParticleSystemReady || master.IblBakerReady) {
+            Console.WriteLine("FAIL_MASTER_SW_STATE");
+            master.Dispose();
+            return 19;
+        }
+        if (master.EnableParticleSystem(1024, 32) || master.EnableIblBaker(64, 128, 64)) {
+            Console.WriteLine("FAIL_MASTER_SW_ENABLE");
+            master.Dispose();
+            return 20;
+        }
+        master.Dispose();
+
+        Console.WriteLine("CROSS_PLATFORM_PARTICLES_IBL_OK");
+        return 0;
+    }
+}

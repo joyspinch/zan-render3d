@@ -1,0 +1,393 @@
+// VulkanParticleSystem3D.zan: 纯 Zan 原生 Vulkan SPIR-V 1.0 GPU Compute 262,144 粒子物理模拟与碰撞系统（零外部着色器编译器依赖）。
+//
+// 与 D3D12ParticleSystem3D / MetalParticleSystem3D 1:1 齐平：
+//   - 48B 粒子布局（posAge: vec4, velLife: vec4, colSize: vec4），单次 vkCmdDispatch (64×1×1) 驱动多达 262,144 颗粒子；
+//   - 纯 SPIR-V 1.0 无分支 SSA 着色器执行重力、旋涡湍流、空气阻尼、地面弹性碰撞与寿命到期确定性重生；
+//   - 48B PushConstants 零描述符重建，支持同步单帧 Step(...) 与 VulkanFrameRing3D 三帧并行零气泡异步 StepPipelined(...)。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Vulkan;
+
+namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+public sealed class VulkanParticleSystem3D : IDisposable {
+    public const int ParticleStrideBytes = 48; // posAge(16B) + velLife(16B) + colSize(16B)
+    public const int MaxParticles = 262144;
+
+    private VulkanDevice3D vk;
+    private int capacity;
+    private int readbackCap;
+    private bool ready;
+
+    private ulong shaderMod;
+    private ulong descSetLayout;
+    private ulong pipeLayout;
+    private ulong pipeline;
+    private ulong descPool;
+    private ulong descSet;
+
+    private long uploadBuf;
+    private long gpuBuf;
+    private long readbackBuf;
+    private nint scratch; // 128B: +0 pc(48B), +48 copyReg(24B), +72 memBar(24B), +96 dsPtr(8B)
+
+    public VulkanParticleSystem3D(VulkanDevice3D device) {
+        this.vk = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int Capacity { get { return this.capacity; } }
+    public long ParticleBufferHandle { get { return this.gpuBuf; } }
+
+    public static void WriteParticle(nint dstBase, int index,
+                                     float px, float py, float pz, float age,
+                                     float vx, float vy, float vz, float life,
+                                     float r, float g, float b, float size) {
+        long f = (long)index * 12L;
+        NativeMemory.At<float>(dstBase, f + 0L) = px;  NativeMemory.At<float>(dstBase, f + 1L) = py;
+        NativeMemory.At<float>(dstBase, f + 2L) = pz;  NativeMemory.At<float>(dstBase, f + 3L) = age;
+        NativeMemory.At<float>(dstBase, f + 4L) = vx;  NativeMemory.At<float>(dstBase, f + 5L) = vy;
+        NativeMemory.At<float>(dstBase, f + 6L) = vz;  NativeMemory.At<float>(dstBase, f + 7L) = life;
+        NativeMemory.At<float>(dstBase, f + 8L) = r;   NativeMemory.At<float>(dstBase, f + 9L) = g;
+        NativeMemory.At<float>(dstBase, f + 10L) = b;  NativeMemory.At<float>(dstBase, f + 11L) = size;
+    }
+
+    private static uint SelectF32(SpirvBuilder3D b, uint tF32, uint cond, uint tVal, uint fVal) {
+        uint id = b.NewId();
+        b.Emit6(169, tF32, id, cond, tVal, fVal);
+        return id;
+    }
+
+    // 纯 Zan SPIR-V 1.0 粒子物理 Compute 着色器（64×1×1）
+    // PushConstants (48B):
+    //   p0 = vec4(dt, gravityY, drag, vortexStrength)
+    //   p1 = vec4(groundY, restitution, activeCountF, 0.0)
+    //   p2 = vec4(emitX, emitY, emitZ, 0.0)
+    // Binding 0: STORAGE_BUFFER RuntimeArray<vec4> uParticles (3×vec4 = 48B per particle)
+    public static uint[] BuildParticleSpirv() {
+        SpirvBuilder3D b = new SpirvBuilder3D();
+        uint extGlsl = b.NewId(); uint fnMain = b.NewId();
+        uint tVoid = b.NewId(); uint tFn = b.NewId(); uint tBool = b.NewId();
+        uint tF32 = b.NewId(); uint tI32 = b.NewId(); uint tU32 = b.NewId();
+        uint tV4 = b.NewId(); uint tUV3 = b.NewId();
+        uint pInUV3 = b.NewId(); uint pInU32 = b.NewId();
+        uint tPc = b.NewId(); uint pPc = b.NewId(); uint pPcV4 = b.NewId();
+        uint tV4Arr = b.NewId(); uint tSsbo = b.NewId(); uint pSsbo = b.NewId(); uint pSsboV4 = b.NewId();
+        uint vGid = b.NewId(); uint vPc = b.NewId(); uint vParts = b.NewId();
+
+        b.Emit2(17, 1u); // OpCapability Shader
+        b.Emit6(11, extGlsl, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0u); // GLSL.std.450
+        b.Emit3(14, 0u, 1u); // OpMemoryModel Logical GLSL450
+        b.Emit6(15, 5u, fnMain, 0x6E69616Du, 0u, vGid); // OpEntryPoint GLCompute "main"
+        b.Emit6(16, fnMain, 17u, 64u, 1u, 1u); // LocalSize 64 1 1
+
+        b.Emit4(71, vGid, 11u, 28u); // BuiltIn GlobalInvocationId
+        b.Emit5(72, tPc, 0u, 35u, 0u);
+        b.Emit5(72, tPc, 1u, 35u, 16u);
+        b.Emit5(72, tPc, 2u, 35u, 32u);
+        b.Emit3(71, tPc, 2u); // Block
+        b.Emit4(71, tV4Arr, 6u, 16u); // ArrayStride 16
+        b.Emit5(72, tSsbo, 0u, 35u, 0u);
+        b.Emit3(71, tSsbo, 3u); // BufferBlock
+        b.Emit4(71, vParts, 34u, 0u); b.Emit4(71, vParts, 33u, 0u); // set=0, binding=0
+
+        b.Emit2(19, tVoid); b.Emit3(33, tFn, tVoid); b.Emit2(20, tBool);
+        b.Emit3(22, tF32, 32u); b.Emit4(21, tI32, 32u, 1u); b.Emit4(21, tU32, 32u, 0u);
+        b.Emit4(23, tV4, tF32, 4u); b.Emit4(23, tUV3, tU32, 3u);
+        b.Emit4(32, pInUV3, 1u, tUV3); b.Emit4(32, pInU32, 1u, tU32);
+        b.Emit5(30, tPc, tV4, tV4, tV4);
+        b.Emit4(32, pPc, 9u, tPc); b.Emit4(32, pPcV4, 9u, tV4);
+        b.Emit3(29, tV4Arr, tV4); b.Emit3(30, tSsbo, tV4Arr);
+        b.Emit4(32, pSsbo, 2u, tSsbo); b.Emit4(32, pSsboV4, 2u, tV4);
+
+        uint cI0 = b.NewId(); b.Emit4(43, tI32, cI0, 0u);
+        uint cI1 = b.NewId(); b.Emit4(43, tI32, cI1, 1u);
+        uint cI2 = b.NewId(); b.Emit4(43, tI32, cI2, 2u);
+        uint cU0 = b.NewId(); b.Emit4(43, tU32, cU0, 0u);
+        uint cU1 = b.NewId(); b.Emit4(43, tU32, cU1, 1u);
+        uint cU3 = b.NewId(); b.Emit4(43, tU32, cU3, 3u);
+
+        uint cF0 = b.FloatConst(tF32, 0.0f);
+        uint cF1 = b.FloatConst(tF32, 1.0f);
+        uint cF005 = b.FloatConst(tF32, 0.05f);
+        uint cF15 = b.FloatConst(tF32, 1.5f);
+        uint cF45 = b.FloatConst(tF32, 4.5f);
+        uint cHashA = b.FloatConst(tF32, 12.9898f);
+        uint cHashB = b.FloatConst(tF32, 43758.5453f);
+        uint cTwoPi = b.FloatConst(tF32, 6.2831853f);
+
+        b.Emit4(59, pInUV3, vGid, 1u);
+        b.Emit4(59, pPc, vPc, 9u);
+        b.Emit4(59, pSsbo, vParts, 2u);
+
+        uint lblEntry = b.NewId(); uint lblBody = b.NewId(); uint lblEnd = b.NewId();
+        b.Emit5(54, tVoid, fnMain, 0u, tFn);
+        b.Emit2(248, lblEntry);
+
+        uint pGx = b.NewId(); b.Emit5(65, pInU32, pGx, vGid, cU0);
+        uint idx = b.NewId(); b.Emit4(61, tU32, idx, pGx);
+        uint idxF = b.NewId(); b.Emit4(112, tF32, idxF, idx);
+
+        uint pP1 = b.NewId(); b.Emit5(65, pPcV4, pP1, vPc, cI1);
+        uint vP1 = b.NewId(); b.Emit4(61, tV4, vP1, pP1);
+        uint countF = b.Extract(tF32, vP1, 2u);
+        uint inRange = b.BinOp(184, tBool, idxF, countF);
+        b.Emit3(247, lblEnd, 0u);
+        b.Emit4(250, inRange, lblBody, lblEnd);
+
+        b.Emit2(248, lblBody);
+        uint pP0 = b.NewId(); b.Emit5(65, pPcV4, pP0, vPc, cI0);
+        uint vP0 = b.NewId(); b.Emit4(61, tV4, vP0, pP0);
+        uint pP2 = b.NewId(); b.Emit5(65, pPcV4, pP2, vPc, cI2);
+        uint vP2 = b.NewId(); b.Emit4(61, tV4, vP2, pP2);
+
+        uint dt = b.Extract(tF32, vP0, 0u);
+        uint gravY = b.Extract(tF32, vP0, 1u);
+        uint drag = b.Extract(tF32, vP0, 2u);
+        uint vortex = b.Extract(tF32, vP0, 3u);
+        uint groundY = b.Extract(tF32, vP1, 0u);
+        uint restit = b.Extract(tF32, vP1, 1u);
+        uint emitX = b.Extract(tF32, vP2, 0u);
+        uint emitY = b.Extract(tF32, vP2, 1u);
+        uint emitZ = b.Extract(tF32, vP2, 2u);
+
+        uint baseIdx = b.BinOp(132, tU32, idx, cU3);
+        uint velIdx = b.BinOp(128, tU32, baseIdx, cU1);
+        uint ptrPos = b.NewId(); b.Emit6(65, pSsboV4, ptrPos, vParts, cI0, baseIdx);
+        uint ptrVel = b.NewId(); b.Emit6(65, pSsboV4, ptrVel, vParts, cI0, velIdx);
+        uint posAge = b.NewId(); b.Emit4(61, tV4, posAge, ptrPos);
+        uint velLife = b.NewId(); b.Emit4(61, tV4, velLife, ptrVel);
+
+        uint px = b.Extract(tF32, posAge, 0u);
+        uint py = b.Extract(tF32, posAge, 1u);
+        uint pz = b.Extract(tF32, posAge, 2u);
+        uint age = b.Extract(tF32, posAge, 3u);
+        uint vx = b.Extract(tF32, velLife, 0u);
+        uint vy = b.Extract(tF32, velLife, 1u);
+        uint vz = b.Extract(tF32, velLife, 2u);
+        uint life = b.Extract(tF32, velLife, 3u);
+
+        uint newAge = b.BinOp(129, tF32, age, dt);
+        uint maxLife = b.Ext2(tF32, extGlsl, 40u, life, cF005);
+        uint respawn = b.BinOp(190, tBool, newAge, maxLife);
+
+        // Respawn state (deterministic hash)
+        uint hSin = b.Ext1(tF32, extGlsl, 13u, b.BinOp(133, tF32, idxF, cHashA));
+        uint ang = b.BinOp(133, tF32, b.Ext1(tF32, extGlsl, 10u, b.BinOp(133, tF32, hSin, cHashB)), cTwoPi);
+        uint rVx = b.BinOp(133, tF32, b.Ext1(tF32, extGlsl, 14u, ang), cF15);
+        uint rVz = b.BinOp(133, tF32, b.Ext1(tF32, extGlsl, 13u, ang), cF15);
+
+        // Simulated state: gravity + vortex swirl + linear drag + ground bounce
+        uint negPz = b.NewId(); b.Emit4(127, tF32, negPz, pz);
+        uint swX = b.BinOp(133, tF32, negPz, vortex);
+        uint swZ = b.BinOp(133, tF32, px, vortex);
+        uint nVx = b.BinOp(129, tF32, vx, b.BinOp(133, tF32, swX, dt));
+        uint nVy = b.BinOp(129, tF32, vy, b.BinOp(133, tF32, gravY, dt));
+        uint nVz = b.BinOp(129, tF32, vz, b.BinOp(133, tF32, swZ, dt));
+
+        uint damp = b.Ext2(tF32, extGlsl, 40u, b.BinOp(131, tF32, cF1, b.BinOp(133, tF32, drag, dt)), cF0);
+        nVx = b.BinOp(133, tF32, nVx, damp);
+        nVy = b.BinOp(133, tF32, nVy, damp);
+        nVz = b.BinOp(133, tF32, nVz, damp);
+
+        uint nPx = b.BinOp(129, tF32, px, b.BinOp(133, tF32, nVx, dt));
+        uint nPy = b.BinOp(129, tF32, py, b.BinOp(133, tF32, nVy, dt));
+        uint nPz = b.BinOp(129, tF32, pz, b.BinOp(133, tF32, nVz, dt));
+
+        uint hitGnd = b.BinOp(184, tBool, nPy, groundY);
+        uint falling = b.BinOp(184, tBool, nVy, cF0);
+        uint doBounce = b.BinOp(167, tBool, hitGnd, falling);
+        uint negVy = b.NewId(); b.Emit4(127, tF32, negVy, nVy);
+        uint bVy = b.BinOp(133, tF32, negVy, restit);
+        uint sPy = SelectF32(b, tF32, hitGnd, groundY, nPy);
+        uint sVy = SelectF32(b, tF32, doBounce, bVy, nVy);
+
+        uint outPx = SelectF32(b, tF32, respawn, emitX, nPx);
+        uint outPy = SelectF32(b, tF32, respawn, emitY, sPy);
+        uint outPz = SelectF32(b, tF32, respawn, emitZ, nPz);
+        uint outAge = SelectF32(b, tF32, respawn, cF0, newAge);
+        uint outVx = SelectF32(b, tF32, respawn, rVx, nVx);
+        uint outVy = SelectF32(b, tF32, respawn, cF45, sVy);
+        uint outVz = SelectF32(b, tF32, respawn, rVz, nVz);
+
+        uint outPos4 = b.NewId(); b.Emit7(80, tV4, outPos4, outPx, outPy, outPz, outAge);
+        uint outVel4 = b.NewId(); b.Emit7(80, tV4, outVel4, outVx, outVy, outVz, life);
+        b.Emit3(62, ptrPos, outPos4);
+        b.Emit3(62, ptrVel, outVel4);
+        b.Emit2(249, lblEnd);
+
+        b.Emit2(248, lblEnd);
+        b.Emit1(253);
+        b.Emit1(56);
+        return b.Finish();
+    }
+
+    public bool Initialize(int maxParticleCapacity, int readbackSampleCount) {
+        if (this.vk == null || !this.vk.IsReady || this.vk.FnCmdPushConstants == (nint)0 || maxParticleCapacity <= 0) {
+            return false;
+        }
+        this.Dispose();
+
+        this.capacity = maxParticleCapacity > MaxParticles ? MaxParticles : maxParticleCapacity;
+        this.readbackCap = readbackSampleCount > 0 ? readbackSampleCount : 64;
+        if (this.readbackCap > this.capacity) { this.readbackCap = this.capacity; }
+
+        long bytes = (long)this.capacity * (long)ParticleStrideBytes;
+        this.uploadBuf = this.vk.CreateBuffer(bytes, GpuBufferUsage3D.Upload);
+        this.gpuBuf = this.vk.CreateBuffer(bytes, GpuBufferUsage3D.Storage);
+        this.readbackBuf = this.vk.CreateBuffer((long)this.readbackCap * (long)ParticleStrideBytes, GpuBufferUsage3D.Readback);
+        this.scratch = NativeMemory.Alloc(128L);
+        if (this.uploadBuf == 0L || this.gpuBuf == 0L || this.readbackBuf == 0L || this.scratch == (nint)0) {
+            this.Dispose();
+            return false;
+        }
+        NativeMemory.Fill(this.scratch, 0, 128L);
+
+        this.shaderMod = this.vk.CreateShaderModule(BuildParticleSpirv());
+        this.descSetLayout = this.vk.CreateSequentialDescSetLayout(new uint[] { 7u }, 0x20u);
+        this.pipeLayout = this.vk.CreatePipelineLayout(this.descSetLayout, 0x20u, 48u);
+        if (this.shaderMod == 0UL || this.descSetLayout == 0UL || this.pipeLayout == 0UL) {
+            this.Dispose();
+            return false;
+        }
+
+        this.pipeline = this.vk.CreateComputePipeline(this.shaderMod, this.pipeLayout);
+        this.descPool = this.vk.CreateDescPool(1u, 0u, new uint[] { 7u }, new uint[] { 1u });
+        this.descSet = this.vk.AllocDescSet(this.descPool, this.descSetLayout);
+        if (this.pipeline == 0UL || this.descPool == 0UL || this.descSet == 0UL) {
+            this.Dispose();
+            return false;
+        }
+
+        this.vk.UpdateSingleBufferDesc(this.descSet, 0u, 7u, this.vk.GetVkBufferHandle(this.gpuBuf), (ulong)bytes);
+        NativeMemory.Write<ulong>(this.scratch + (nint)96, this.descSet);
+        this.ready = true;
+        return true;
+    }
+
+    public bool UploadInitialParticles(nint particles48B, int count) {
+        if (!this.ready || particles48B == (nint)0 || count <= 0 || count > this.capacity) { return false; }
+        long bytes = (long)count * (long)ParticleStrideBytes;
+        if (!this.vk.UploadBuffer(this.uploadBuf, particles48B, bytes, 0L)) { return false; }
+
+        ulong srcVk = this.vk.GetVkBufferHandle(this.uploadBuf);
+        ulong dstVk = this.vk.GetVkBufferHandle(this.gpuBuf);
+        nint copyReg = this.scratch + (nint)48;
+        NativeMemory.Fill(copyReg, 0, 24);
+        NativeMemory.Write<ulong>(copyReg + (nint)16, (ulong)bytes);
+        nint memBar = this.scratch + (nint)72;
+
+        return this.vk.ExecuteAndWaitInternal((nint cmd) => {
+            NativeMemory.InvokeVoid(this.vk.FnCmdCopyBuffer, cmd, srcVk, dstVk, 1u, copyReg);
+            this.vk.EmitMemoryBarrier(cmd, memBar, 0x1000u, 0x0060u, 0x1000u, 0x0800u);
+        });
+    }
+
+    private void WritePushConstants(VulkanParticleSimConfig3D cfg, int cnt) {
+        nint pc = this.scratch;
+        NativeMemory.Fill(pc, 0, 48);
+        NativeMemory.At<float>(pc, 0L) = cfg.DeltaTime;
+        NativeMemory.At<float>(pc, 1L) = cfg.GravityY;
+        NativeMemory.At<float>(pc, 2L) = cfg.Drag;
+        NativeMemory.At<float>(pc, 3L) = cfg.VortexStrength;
+        NativeMemory.At<float>(pc, 4L) = cfg.GroundY;
+        NativeMemory.At<float>(pc, 5L) = cfg.Restitution;
+        NativeMemory.At<float>(pc, 6L) = (float)cnt;
+        NativeMemory.At<float>(pc, 8L) = cfg.EmitX;
+        NativeMemory.At<float>(pc, 9L) = cfg.EmitY;
+        NativeMemory.At<float>(pc, 10L) = cfg.EmitZ;
+    }
+
+    public bool Step(VulkanParticleSimConfig3D cfg, bool copySamplesToReadback) {
+        if (!this.ready || cfg == null) { return false; }
+        int cnt = cfg.ActiveCount > 0 ? cfg.ActiveCount : this.capacity;
+        if (cnt > this.capacity) { cnt = this.capacity; }
+
+        this.WritePushConstants(cfg, cnt);
+        uint groups = (uint)((cnt + 63) / 64);
+        int rbCnt = cnt < this.readbackCap ? cnt : this.readbackCap;
+        ulong rbBytes = (ulong)((long)rbCnt * (long)ParticleStrideBytes);
+        ulong gpuVk = this.vk.GetVkBufferHandle(this.gpuBuf);
+        ulong rbVk = this.vk.GetVkBufferHandle(this.readbackBuf);
+
+        nint pc = this.scratch;
+        nint copyReg = this.scratch + (nint)48;
+        NativeMemory.Fill(copyReg, 0, 24);
+        NativeMemory.Write<ulong>(copyReg + (nint)16, rbBytes);
+        nint memBar = this.scratch + (nint)72;
+        nint dsPtr = this.scratch + (nint)96;
+
+        return this.vk.ExecuteAndWaitInternal((nint cmd) => {
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.pipeline);
+            NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.pipeLayout, 0x20u, 0u, 48u, pc);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.pipeLayout, 0u, 1u, dsPtr, 0u, (nint)0);
+            NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, groups, 1u, 1u);
+            if (copySamplesToReadback && rbBytes > 0UL) {
+                this.vk.EmitMemoryBarrier(cmd, memBar, 0x0040u, 0x0800u, 0x0800u, 0x1000u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdCopyBuffer, cmd, gpuVk, rbVk, 1u, copyReg);
+            }
+        });
+    }
+
+    // 三帧并行异步步进：通过 VulkanFrameRing3D 与 48B PushConstants 消除每帧 WaitIdle 气泡。
+    public bool StepPipelined(VulkanFrameRing3D ring, VulkanParticleSimConfig3D cfg) {
+        if (!this.ready || ring == null || !ring.IsReady || cfg == null) { return false; }
+        int cnt = cfg.ActiveCount > 0 ? cfg.ActiveCount : this.capacity;
+        if (cnt > this.capacity) { cnt = this.capacity; }
+
+        this.WritePushConstants(cfg, cnt);
+        uint groups = (uint)((cnt + 63) / 64);
+        nint pc = this.scratch;
+        nint memBar = this.scratch + (nint)72;
+        nint dsPtr = this.scratch + (nint)96;
+
+        return ring.SubmitPipelined((int slot, nint cmd) => {
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.pipeline);
+            NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.pipeLayout, 0x20u, 0u, 48u, pc);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.pipeLayout, 0u, 1u, dsPtr, 0u, (nint)0);
+            NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, groups, 1u, 1u);
+            this.vk.EmitMemoryBarrier(cmd, memBar, 0x0040u, 0x0060u, 0x0800u, 0x0800u);
+        });
+    }
+
+    public bool CopySamplesToReadback(int count) {
+        if (!this.ready || count <= 0) { return false; }
+        int rbCnt = count < this.readbackCap ? count : this.readbackCap;
+        ulong rbBytes = (ulong)((long)rbCnt * (long)ParticleStrideBytes);
+        ulong gpuVk = this.vk.GetVkBufferHandle(this.gpuBuf);
+        ulong rbVk = this.vk.GetVkBufferHandle(this.readbackBuf);
+        nint copyReg = this.scratch + (nint)48;
+        NativeMemory.Fill(copyReg, 0, 24);
+        NativeMemory.Write<ulong>(copyReg + (nint)16, rbBytes);
+        nint memBar = this.scratch + (nint)72;
+
+        return this.vk.ExecuteAndWaitInternal((nint cmd) => {
+            this.vk.EmitMemoryBarrier(cmd, memBar, 0x0040u, 0x0800u, 0x0800u, 0x1000u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdCopyBuffer, cmd, gpuVk, rbVk, 1u, copyReg);
+        });
+    }
+
+    public bool ReadbackSamples(nint dstParticles48B, int count) {
+        if (!this.ready || dstParticles48B == (nint)0 || count <= 0 || count > this.readbackCap) { return false; }
+        return this.vk.ReadbackBuffer(this.readbackBuf, dstParticles48B, (long)count * (long)ParticleStrideBytes, 0L);
+    }
+
+    public void Dispose() {
+        if (this.vk != null && this.vk.IsReady) {
+            this.vk.WaitIdle();
+            this.vk.DestroyDescPool(ref this.descPool);
+            this.vk.DestroyPipeline(ref this.pipeline);
+            this.vk.DestroyPipelineLayout(ref this.pipeLayout);
+            this.vk.DestroyDescSetLayout(ref this.descSetLayout);
+            this.vk.DestroyShaderModule(ref this.shaderMod);
+            if (this.readbackBuf != 0L) { this.vk.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
+            if (this.gpuBuf != 0L) { this.vk.DestroyBuffer(this.gpuBuf); this.gpuBuf = 0L; }
+            if (this.uploadBuf != 0L) { this.vk.DestroyBuffer(this.uploadBuf); this.uploadBuf = 0L; }
+        }
+        if (this.scratch != (nint)0) { NativeMemory.Free(this.scratch); this.scratch = (nint)0; }
+        this.descSet = 0UL;
+        this.ready = false;
+    }
+}

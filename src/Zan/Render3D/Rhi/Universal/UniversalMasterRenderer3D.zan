@@ -158,10 +158,14 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     private D3D12VectorPath2D d3dVector2D;
     private D3D12AsyncCopyQueue3D d3dAsyncCopy;
     private D3D12HiZMdiCuller3D d3dHiZ;
+    private D3D12ParticleSystem3D d3dParticles;
+    private D3D12IblBaker3D d3dIbl;
     private VulkanAsyncCopyQueue3D vkAsyncCopy;
     private VulkanMeshletCuller3D vkMeshletCuller;
     private VulkanHiZMdiCuller3D vkHiZ;
     private VulkanSvgfDenoiser3D vkSvgf;
+    private VulkanParticleSystem3D vkParticles;
+    private VulkanIblBaker3D vkIbl;
     private bool enableRtDenoiser = true;
     private D3D12SvgfConfig3D rtDenoiserConfig;
 
@@ -182,6 +186,8 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     private MetalSvgfDenoiser3D mtlSvgf;
     private MetalVolumetricWboit3D mtlVolWboit;
     private MetalVolumetricWboitConfig3D reuseMetalVolCfg;
+    private MetalParticleSystem3D mtlParticles;
+    private MetalIblBaker3D mtlIbl;
     private MetalAsyncCopyQueue3D mtlAsyncCopy;
     private MetalFrameRing3D mtlRing;
     private MetalGpuProfiler3D mtlProfiler;
@@ -328,6 +334,14 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     public D3D12GpuProfiler3D GpuProfiler { get { return this.d3dProfiler; } }
     public VulkanGpuProfiler3D VulkanGpuProfiler { get { return this.vkProfiler; } }
     public MetalGpuProfiler3D MetalGpuProfiler { get { return this.mtlProfiler; } }
+    public bool ParticleSystemReady { get { return (this.d3dParticles != null && this.d3dParticles.IsReady) || (this.vkParticles != null && this.vkParticles.IsReady) || (this.mtlParticles != null && this.mtlParticles.IsReady); } }
+    public D3D12ParticleSystem3D D3D12ParticleSystem { get { return this.d3dParticles; } }
+    public VulkanParticleSystem3D VulkanParticleSystem { get { return this.vkParticles; } }
+    public MetalParticleSystem3D MetalParticleSystem { get { return this.mtlParticles; } }
+    public bool IblBakerReady { get { return (this.d3dIbl != null && this.d3dIbl.IsReady) || (this.vkIbl != null && this.vkIbl.IsReady) || (this.mtlIbl != null && this.mtlIbl.IsReady); } }
+    public D3D12IblBaker3D D3D12IblBaker { get { return this.d3dIbl; } }
+    public VulkanIblBaker3D VulkanIblBaker { get { return this.vkIbl; } }
+    public MetalIblBaker3D MetalIblBaker { get { return this.mtlIbl; } }
     public RenderQualityProfile3D QualityProfile { get { return this.qualityProfile; } }
 
     // 按当前画质档位与 4K 像素预算计算推荐内部渲染分辨率（8 像素对齐）。
@@ -1944,6 +1958,72 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         return true;
     }
 
+    // 按需启用 GPU Compute 262K 粒子物理系统（Direct3D 12 / Vulkan / Apple Metal 三后端 1:1 齐平）。
+    public bool EnableParticleSystem(int maxParticles, int readbackSamples) {
+        if (!this.ready) { return false; }
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null) {
+            if (this.d3dParticles != null && this.d3dParticles.IsReady) { return true; }
+            D3D12ParticleSystem3D ps = new D3D12ParticleSystem3D(this.d3dDev);
+            if (!ps.Initialize(maxParticles, readbackSamples)) { ps.Dispose(); return false; }
+            this.d3dParticles = ps;
+            return true;
+        }
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null) {
+            if (this.vkParticles != null && this.vkParticles.IsReady) { return true; }
+            VulkanParticleSystem3D ps = new VulkanParticleSystem3D(this.vkDev);
+            if (!ps.Initialize(maxParticles, readbackSamples)) { ps.Dispose(); return false; }
+            this.vkParticles = ps;
+            return true;
+        }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null) {
+            if (this.mtlParticles != null && this.mtlParticles.IsReady) { return true; }
+            MetalParticleSystem3D ps = new MetalParticleSystem3D(this.mtlDev);
+            if (!ps.Initialize(maxParticles, readbackSamples)) { ps.Dispose(); return false; }
+            this.mtlParticles = ps;
+            return true;
+        }
+#endif
+        return false;
+    }
+
+    // 按需启用 GPU Compute IBL 实时烘焙器（Split-Sum GGX BRDF LUT + 漫反射辐照度 + 预滤波镜面环境，三后端 1:1 齐平）。
+    public bool EnableIblBaker(int brdfLutResolution, int envMapWidth, int envMapHeight) {
+        if (!this.ready) { return false; }
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null) {
+            if (this.d3dIbl != null && this.d3dIbl.IsReady) { return true; }
+            D3D12IblBaker3D ibl = new D3D12IblBaker3D(this.d3dDev);
+            if (!ibl.Initialize(brdfLutResolution, envMapWidth, envMapHeight)) { ibl.Dispose(); return false; }
+            this.d3dIbl = ibl;
+            return true;
+        }
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null) {
+            if (this.vkIbl != null && this.vkIbl.IsReady) { return true; }
+            VulkanIblBaker3D ibl = new VulkanIblBaker3D(this.vkDev);
+            if (!ibl.Initialize(brdfLutResolution, envMapWidth, envMapHeight)) { ibl.Dispose(); return false; }
+            this.vkIbl = ibl;
+            return true;
+        }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null) {
+            if (this.mtlIbl != null && this.mtlIbl.IsReady) { return true; }
+            MetalIblBaker3D ibl = new MetalIblBaker3D(this.mtlDev);
+            if (!ibl.Initialize(brdfLutResolution, envMapWidth, envMapHeight)) { ibl.Dispose(); return false; }
+            this.mtlIbl = ibl;
+            return true;
+        }
+#endif
+        return false;
+    }
+
     // 按需启用独立硬件 DMA 异步拷贝队列（D3D12 COPY / Vulkan TRANSFER / Apple Metal 独立 Blit 队列）。
     public bool EnableAsyncCopyQueue(long stagingRingBytes) {
         if (!this.ready) { return false; }
@@ -2259,6 +2339,8 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.nativeBitmapHdr != (nint)0) { NativeMemory.Free(this.nativeBitmapHdr); this.nativeBitmapHdr = (nint)0; }
         if (this.nativeArgbBuf != (nint)0) { NativeMemory.Free(this.nativeArgbBuf); this.nativeArgbBuf = (nint)0; this.nativeArgbCap = 0L; }
 #if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.vkIbl != null) { this.vkIbl.Dispose(); this.vkIbl = null; }
+        if (this.vkParticles != null) { this.vkParticles.Dispose(); this.vkParticles = null; }
         if (this.vkSvgf != null) { this.vkSvgf.Dispose(); this.vkSvgf = null; }
 #endif
 #if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
@@ -2298,6 +2380,8 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.vkDev != null) { this.vkDev.Dispose(); this.vkDev = null; }
 #endif
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (this.d3dIbl != null) { this.d3dIbl.Dispose(); this.d3dIbl = null; }
+        if (this.d3dParticles != null) { this.d3dParticles.Dispose(); this.d3dParticles = null; }
         if (this.d3dAsyncCopy != null) { this.d3dAsyncCopy.Dispose(); this.d3dAsyncCopy = null; }
 #endif
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
@@ -2352,6 +2436,8 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.d3dDev != null) { this.d3dDev.Dispose(); this.d3dDev = null; }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.mtlIbl != null) { this.mtlIbl.Dispose(); this.mtlIbl = null; }
+        if (this.mtlParticles != null) { this.mtlParticles.Dispose(); this.mtlParticles = null; }
         if (this.mtlProfiler != null) { this.mtlProfiler.Dispose(); this.mtlProfiler = null; }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI

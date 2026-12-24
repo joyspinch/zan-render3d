@@ -1,0 +1,39 @@
+// VulkanIblConfig3D.zan: 纯 Zan Vulkan GPU Compute IBL 实时烘焙配置参数。
+
+using System;
+
+namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+public sealed class VulkanIblConfig3D {
+    public float SunDirX;
+    public float SunDirY;
+    public float SunDirZ;
+    public float SunIntensity;
+    public float SkyZenithR;
+    public float SkyZenithG;
+    public float SkyZenithB;
+    public float SkyHorizonR;
+    public float SkyHorizonG;
+    public float SkyHorizonB;
+    public float GroundR;
+    public float GroundG;
+    public float GroundB;
+    public float PrefilterRoughness;
+
+    public VulkanIblConfig3D() {
+        this.SunDirX = 0.35f;
+        this.SunDirY = 0.72f;
+        this.SunDirZ = 0.60f;
+        this.SunIntensity = 4.0f;
+        this.SkyZenithR = 0.12f;
+        this.SkyZenithG = 0.34f;
+        this.SkyZenithB = 0.82f;
+        this.SkyHorizonR = 0.65f;
+        this.SkyHorizonG = 0.78f;
+        this.SkyHorizonB = 0.94f;
+        this.GroundR = 0.22f;
+        this.GroundG = 0.18f;
+        this.GroundB = 0.15f;
+        this.PrefilterRoughness = 0.25f;
+    }
+}
