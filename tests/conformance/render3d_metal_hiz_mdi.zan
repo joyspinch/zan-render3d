@@ -1,0 +1,161 @@
+// render3d_metal_hiz_mdi.zan: 验证 Apple Metal GPU Hi-Z 深度金字塔遮挡剔除 + MDI 命令压缩管线及三后端 UniversalMasterRenderer3D 接入。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Abstractions;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Universal;
+
+namespace Render3DMetalHiZMdiTest;
+
+public static class Program {
+    public static void Main() {
+        // 1. 静态常量与 Mip 级数计算契约（含 2 的幂与非 2 的幂 1920x1080）
+        if (MetalHiZMdiCuller3D.InstanceStrideBytes != 80
+            || MetalHiZMdiCuller3D.BoundsStrideBytes != 32
+            || MetalHiZMdiCuller3D.BucketStrideBytes != 32
+            || MetalHiZMdiCuller3D.CompactCmdStride != 20
+            || MetalHiZMdiCuller3D.MaxHiZMips != 12) {
+            Console.WriteLine("FAIL_CONSTANTS");
+            return;
+        }
+        if (MetalHiZMdiCuller3D.ComputeMipCount(1920, 1080) != 11
+            || MetalHiZMdiCuller3D.ComputeMipCount(512, 512) != 10
+            || MetalHiZMdiCuller3D.ComputeMipCount(1, 1) != 1) {
+            Console.WriteLine("FAIL_MIP_COUNT");
+            return;
+        }
+
+        // 2. MSL 5-Kernel 着色器源码契约验证
+        string msl = MetalHiZMdiCuller3D.BuildHiZMdiComputeMsl();
+        if (msl == null
+            || !msl.Contains("CSCopyBufferToHiZ")
+            || !msl.Contains("CSCopyDepthTexToHiZ")
+            || !msl.Contains("CSReduceMaxZ")
+            || !msl.Contains("CSCullHiZMdi")
+            || !msl.Contains("CSCompactMdi")
+            || !msl.Contains("atomic_fetch_add_explicit")) {
+            Console.WriteLine("FAIL_MSL_CONTRACT");
+            return;
+        }
+
+        // 3. Bucket & Bounds 原生内存布局写入验证
+        nint bktMem = NativeMemory.Alloc(64L);
+        nint bndMem = NativeMemory.Alloc(64L);
+        try {
+            NativeMemory.Fill(bktMem, 0, 64L);
+            NativeMemory.Fill(bndMem, 0, 64L);
+            MetalHiZMdiCuller3D.WriteBucket(bktMem, 0, 36u, 0u, 0, 0u, 16u);
+            MetalHiZMdiCuller3D.WriteBucket(bktMem, 1, 72u, 36u, 24, 16u, 32u);
+            if (NativeMemory.Read<uint>(bktMem + (nint)0) != 36u
+                || NativeMemory.Read<uint>(bktMem + (nint)16) != 16u
+                || NativeMemory.Read<uint>(bktMem + (nint)32) != 72u
+                || NativeMemory.Read<uint>(bktMem + (nint)36) != 36u
+                || NativeMemory.Read<int>(bktMem + (nint)40) != 24
+                || NativeMemory.Read<uint>(bktMem + (nint)44) != 16u
+                || NativeMemory.Read<uint>(bktMem + (nint)48) != 32u) {
+                Console.WriteLine("FAIL_BUCKET_LAYOUT");
+                return;
+            }
+            MetalHiZMdiCuller3D.WriteInstanceBounds(bndMem, 0, 1.5f, -2.0f, 3.25f, 0.75f, 1, 0.0f, 50.0f);
+            if (NativeMemory.Read<float>(bndMem + (nint)0) != 1.5f
+                || NativeMemory.Read<float>(bndMem + (nint)12) != 0.75f
+                || NativeMemory.Read<uint>(bndMem + (nint)16) != 1u
+                || NativeMemory.Read<float>(bndMem + (nint)28) != 50.0f) {
+                Console.WriteLine("FAIL_BOUNDS_LAYOUT");
+                return;
+            }
+        } finally {
+            NativeMemory.Free(bndMem);
+            NativeMemory.Free(bktMem);
+        }
+
+        // 4. 空设备安全拒绝 + 无崩溃释放
+        MetalHiZMdiCuller3D nullCuller = new MetalHiZMdiCuller3D(null);
+        if (nullCuller.IsReady || nullCuller.Initialize(64, 64, 64, 4)) {
+            Console.WriteLine("FAIL_NULL_DEVICE");
+            return;
+        }
+        int dummyDraws = 0;
+        int dummyVis = 0;
+        if (nullCuller.ReadbackStats(out dummyDraws, out dummyVis)) {
+            Console.WriteLine("FAIL_NULL_READBACK");
+            return;
+        }
+        nullCuller.Dispose();
+
+        // 5. UniversalMasterRenderer3D Software 后端安全回落契约
+        using (UniversalMasterRenderer3D sw = new UniversalMasterRenderer3D()) {
+            if (!sw.InitializeBackend(GpuBackendKind3D.Software, 64, 64, 256, 64, UniversalMasterRenderer3D.DeviceIndexAuto)) {
+                Console.WriteLine("FAIL_SW_INIT");
+                return;
+            }
+            if (sw.HiZMdiCullerReady || sw.EnableHiZMdiCuller(64, 4)) {
+                Console.WriteLine("FAIL_SW_HIZ");
+                return;
+            }
+        }
+
+        // 6. 实机 Apple Silicon Metal GPU 闭环验证（若环境允许访问 Metal 设备）
+        using (MetalDevice3D mdev = new MetalDevice3D()) {
+            if (mdev.Initialize()) {
+                MetalHiZMdiCuller3D culler = new MetalHiZMdiCuller3D(mdev);
+                try {
+                    if (!culler.Initialize(64, 64, 64, 4) || !culler.IsReady || culler.HiZMipCount != 7) {
+                        Console.WriteLine("FAIL_MTL_INIT");
+                        return;
+                    }
+                    nint bkts = NativeMemory.Alloc(64L);
+                    nint insts = NativeMemory.Alloc(320L);
+                    nint bnds = NativeMemory.Alloc(128L);
+                    try {
+                        NativeMemory.Fill(bkts, 0, 64L);
+                        NativeMemory.Fill(insts, 0, 320L);
+                        NativeMemory.Fill(bnds, 0, 128L);
+                        // 2 个桶：桶 0 放 2 个实例，桶 1 放 2 个实例
+                        MetalHiZMdiCuller3D.WriteBucket(bkts, 0, 36u, 0u, 0, 0u, 16u);
+                        MetalHiZMdiCuller3D.WriteBucket(bkts, 1, 36u, 0u, 0, 16u, 16u);
+                        // 相机在 (0,0,5) 看向 (0,0,0)
+                        // inst 0 (bucket 0): (0,0,0), r=0.5 -> 可见且在近墙前
+                        MetalHiZMdiCuller3D.WriteInstanceBounds(bnds, 0, 0.0f, 0.0f, 0.0f, 0.5f, 0, 0.0f, 100.0f);
+                        // inst 1 (bucket 0): (0,0,-20), r=0.5 -> 在视锥内但被深度墙遮挡
+                        MetalHiZMdiCuller3D.WriteInstanceBounds(bnds, 1, 0.0f, 0.0f, -20.0f, 0.5f, 0, 0.0f, 100.0f);
+                        // inst 2 (bucket 1): (500,0,0), r=0.5 -> 视锥外
+                        MetalHiZMdiCuller3D.WriteInstanceBounds(bnds, 2, 500.0f, 0.0f, 0.0f, 0.5f, 1, 0.0f, 100.0f);
+                        // inst 3 (bucket 1): (0,0,0), r=0.5 -> 超过 LOD maxDist=2.0
+                        MetalHiZMdiCuller3D.WriteInstanceBounds(bnds, 3, 0.0f, 0.0f, 0.0f, 0.5f, 1, 0.0f, 2.0f);
+
+                        float[] vp = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                            0.0f, 0.0f, 5.0f, 0.0f, 0.0f, 0.0f,
+                            60.0f * 3.14159265f / 180.0f, 1.0f, 0.5f, 100.0f, false);
+
+                        // 全屏深度墙 z=0.92：z=0 处约 NDC 0.904 < 0.92（可见），z=-20 处约 NDC 0.985 > 0.92（被遮挡）
+                        float[] depth = new float[64 * 64];
+                        for (int i = 0; i < depth.Length; i = i + 1) { depth[i] = 0.92f; }
+
+                        bool ok = culler.UploadMeshBuckets(bkts, 2)
+                            && culler.UploadScene(insts, bnds, 4)
+                            && culler.BuildHiZFromHostDepth(depth)
+                            && culler.IsHiZValid
+                            && culler.ExecuteCullAndCompact(vp, 0.0f, 0.0f, 5.0f, 4, true, 0.002f, false, true);
+                        int draws = -1;
+                        int vis = -1;
+                        if (!ok || !culler.ReadbackStats(out draws, out vis) || draws != 1 || vis != 1) {
+                            Console.WriteLine("FAIL_MTL_CULL_STATS draws=" + draws.ToString() + " vis=" + vis.ToString());
+                            return;
+                        }
+                    } finally {
+                        NativeMemory.Free(bnds);
+                        NativeMemory.Free(insts);
+                        NativeMemory.Free(bkts);
+                    }
+                } finally {
+                    culler.Dispose();
+                }
+            }
+        }
+
+        Console.WriteLine("METAL_HIZ_MDI_OK");
+    }
+}
