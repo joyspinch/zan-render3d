@@ -315,13 +315,16 @@ public sealed class UniversalSkinnedRenderer3D {
 
     public bool SetOrmTextureRgba8(int texW, int texH, nint rgbaPtr) {
         if (!this.ready || rgbaPtr == (nint)0) { return false; }
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) { return this.vkPipe.UploadOrmTextureRgba8(rgbaPtr, texW, texH); }
+#endif
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) { return this.d3dPipe.SetOrmTextureRgba8(texW, texH, rgbaPtr); }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe.SetOrmTextureRgba8(texW, texH, rgbaPtr); }
 #endif
-        return this.activeBackend == GpuBackendKind3D.Vulkan || this.activeBackend == GpuBackendKind3D.Software;
+        return this.activeBackend == GpuBackendKind3D.Software;
     }
 
     public bool UploadMesh(nint verts96B, int vertexCount, nint indicesU32, int indexCount) {
@@ -385,6 +388,10 @@ public sealed class UniversalSkinnedRenderer3D {
             vm.Roughness = m.Roughness; vm.Metallic = m.Metallic;   vm.Ambient = m.Ambient;
             vm.EnableSkinning = m.EnableSkinning; vm.NormalStrength = m.NormalStrength;
             vm.UseAlbedoTexture = m.UseAlbedoTexture; vm.UseNormalTexture = m.UseNormalTexture;
+            vm.UseOrmTexture = m.UseOrmTexture; vm.AoStrength = m.AoStrength;
+            vm.HemiSkyR = m.HemiSkyR; vm.HemiSkyG = m.HemiSkyG; vm.HemiSkyB = m.HemiSkyB;
+            vm.HemiGroundR = m.HemiGroundR; vm.HemiGroundG = m.HemiGroundG; vm.HemiGroundB = m.HemiGroundB;
+            vm.HemiEnabled = m.HemiEnabled; vm.RimStrength = m.RimStrength;
             vm.Exposure = m.Exposure;
             return this.vkPipe.RenderSkinnedMesh(this.gpuVb, this.gpuIb, this.idxCount, vm, clearR, clearG, clearB, copyToReadback, false);
         }

@@ -27,7 +27,12 @@ internal sealed class VulkanSkinnedMaterial3D {
     public float NormalStrength;
     public bool UseAlbedoTexture;
     public bool UseNormalTexture;
-    public float SkyTintR; public float SkyTintG; public float SkyTintB;
+    public bool UseOrmTexture;
+    public float AoStrength;
+    public float HemiSkyR;    public float HemiSkyG;    public float HemiSkyB;
+    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
+    public bool HemiEnabled;
+    public float RimStrength;
     public float Exposure;
 
     public VulkanSkinnedMaterial3D() {
@@ -44,7 +49,12 @@ internal sealed class VulkanSkinnedMaterial3D {
         this.NormalStrength = 1.0f;
         this.UseAlbedoTexture = true;
         this.UseNormalTexture = true;
-        this.SkyTintR = 1.0f; this.SkyTintG = 1.0f; this.SkyTintB = 1.0f;
+        this.UseOrmTexture = true;
+        this.AoStrength = 1.0f;
+        this.HemiSkyR = 0.28f;    this.HemiSkyG = 0.34f;    this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.RimStrength = 0.0f;
         this.Exposure = 1.0f;
     }
 }
@@ -68,6 +78,7 @@ public sealed class VulkanSkinnedPipeline3D {
     private ulong texSampler;
     private ulong albedoImg; private ulong albedoMem; private ulong albedoView;
     private ulong normalImg; private ulong normalMem; private ulong normalView;
+    private ulong ormImg;    private ulong ormMem;    private ulong ormView;
 
     private long[] uboBufs;
     private long bonesSsbo;
@@ -134,8 +145,9 @@ public sealed class VulkanSkinnedPipeline3D {
         nint px = NativeMemory.Alloc(4);
         NativeMemory.Write<uint>(px, 0xFFFFFFFFu);
         bool okA = this.vk.UploadRgba8ToNewImage2D(1, 1, px, out this.albedoImg, out this.albedoMem, out this.albedoView);
+        bool okO = okA && this.vk.UploadRgba8ToNewImage2D(1, 1, px, out this.ormImg, out this.ormMem, out this.ormView);
         NativeMemory.Write<uint>(px, 0xFFFF8080u);
-        bool okN = okA && this.vk.UploadRgba8ToNewImage2D(1, 1, px, out this.normalImg, out this.normalMem, out this.normalView);
+        bool okN = okO && this.vk.UploadRgba8ToNewImage2D(1, 1, px, out this.normalImg, out this.normalMem, out this.normalView);
         NativeMemory.Free(px);
         if (!okN || !this.CreateBuffersAndDescriptors()) {
             this.Dispose();
@@ -170,6 +182,10 @@ public sealed class VulkanSkinnedPipeline3D {
 
     public bool UploadNormalTextureRgba8(nint rgbaPixels, int texW, int texH) {
         return this.ReplaceTextureSlot(rgbaPixels, texW, texH, 3u, ref this.normalImg, ref this.normalMem, ref this.normalView);
+    }
+
+    public bool UploadOrmTextureRgba8(nint rgbaPixels, int texW, int texH) {
+        return this.ReplaceTextureSlot(rgbaPixels, texW, texH, 4u, ref this.ormImg, ref this.ormMem, ref this.ormView);
     }
 
     private bool ReplaceTextureSlot(nint rgbaPixels, int texW, int texH, uint binding,
@@ -306,9 +322,13 @@ public sealed class VulkanSkinnedPipeline3D {
         NativeMemory.At<float>(p, 45L) = m.NormalStrength;
         NativeMemory.At<float>(p, 46L) = m.UseAlbedoTexture ? 1.0f : 0.0f;
         NativeMemory.At<float>(p, 47L) = m.UseNormalTexture ? 1.0f : 0.0f;
-        NativeMemory.At<float>(p, 48L) = m.SkyTintR;  NativeMemory.At<float>(p, 49L) = m.SkyTintG;
-        NativeMemory.At<float>(p, 50L) = m.SkyTintB;  NativeMemory.At<float>(p, 51L) = m.Exposure;
-        return this.vk.UploadBuffer(this.uboBufs[slot], p, 208L, 0L);
+        NativeMemory.At<float>(p, 48L) = m.Exposure;  NativeMemory.At<float>(p, 49L) = 0.0f;
+        NativeMemory.At<float>(p, 50L) = m.AoStrength; NativeMemory.At<float>(p, 51L) = m.UseOrmTexture ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 52L) = m.HemiSkyR;    NativeMemory.At<float>(p, 53L) = m.HemiSkyG;
+        NativeMemory.At<float>(p, 54L) = m.HemiSkyB;    NativeMemory.At<float>(p, 55L) = m.HemiEnabled ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 56L) = m.HemiGroundR; NativeMemory.At<float>(p, 57L) = m.HemiGroundG;
+        NativeMemory.At<float>(p, 58L) = m.HemiGroundB; NativeMemory.At<float>(p, 59L) = m.RimStrength;
+        return this.vk.UploadBuffer(this.uboBufs[slot], p, 240L, 0L);
     }
 
     private bool CreateBuffersAndDescriptors() {
@@ -332,11 +352,11 @@ public sealed class VulkanSkinnedPipeline3D {
         NativeMemory.Free(idBones);
 
         this.descSetLayout = this.vk.CreateDescSetLayout(
-            new uint[] { 6u, 7u, 1u, 1u },
-            new uint[] { 0x11u, 0x01u, 0x10u, 0x10u });
+            new uint[] { 6u, 7u, 1u, 1u, 1u },
+            new uint[] { 0x11u, 0x01u, 0x10u, 0x10u, 0x10u });
         this.descPool = this.vk.CreateDescPool(3u, 0u,
             new uint[] { 6u, 7u, 1u },
-            new uint[] { 3u, 3u, 6u });
+            new uint[] { 3u, 3u, 9u });
         if (this.descSetLayout == 0UL || this.descPool == 0UL) { return false; }
 
         this.descSets = new ulong[3];
@@ -347,10 +367,11 @@ public sealed class VulkanSkinnedPipeline3D {
 
         ulong bonesVk = this.vk.GetVkBufferHandle(this.bonesSsbo);
         for (int s = 0; s < 3; s++) {
-            this.vk.UpdateSingleBufferDesc(this.descSets[s], 0u, 6u, this.vk.GetVkBufferHandle(this.uboBufs[s]), 208UL);
+            this.vk.UpdateSingleBufferDesc(this.descSets[s], 0u, 6u, this.vk.GetVkBufferHandle(this.uboBufs[s]), 240UL);
             this.vk.UpdateSingleBufferDesc(this.descSets[s], 1u, 7u, bonesVk, (ulong)bonesBytes);
             this.vk.UpdateSingleImageDesc(this.descSets[s], 2u, 1u, this.texSampler, this.albedoView, 5u);
             this.vk.UpdateSingleImageDesc(this.descSets[s], 3u, 1u, this.texSampler, this.normalView, 5u);
+            this.vk.UpdateSingleImageDesc(this.descSets[s], 4u, 1u, this.texSampler, this.ormView, 5u);
         }
         return true;
     }
@@ -373,6 +394,7 @@ public sealed class VulkanSkinnedPipeline3D {
             this.vk.DestroyDescPool(ref this.descPool);
             this.vk.DestroyDescSetLayout(ref this.descSetLayout);
             this.vk.DestroySampler(ref this.texSampler);
+            this.vk.DestroyImageTriple(ref this.ormImg, ref this.ormMem, ref this.ormView);
             this.vk.DestroyImageTriple(ref this.normalImg, ref this.normalMem, ref this.normalView);
             this.vk.DestroyImageTriple(ref this.albedoImg, ref this.albedoMem, ref this.albedoView);
             this.vk.DestroyFramebuffer(ref this.framebuffer);
