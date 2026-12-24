@@ -1,0 +1,39 @@
+using System;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Universal;
+
+namespace Render3DMetalHdrVrrSwapchainTest;
+
+public class Program {
+    public static int Main() {
+        // 1) ColorMode -> MTLPixelFormat 映射契约校验
+        if (MetalSwapchain3D.ResolvePixelFormat(MetalSwapchain3D.ColorModeSdr8) != MetalSwapchain3D.MtlPixelFormatRgba8Unorm) { return 1; }
+        if (MetalSwapchain3D.ResolvePixelFormat(MetalSwapchain3D.ColorModeHdr10Pq) != MetalSwapchain3D.MtlPixelFormatRgb10A2Unorm) { return 2; }
+        if (MetalSwapchain3D.ResolvePixelFormat(MetalSwapchain3D.ColorModeHdr16Float) != MetalSwapchain3D.MtlPixelFormatRgba16Float) { return 3; }
+        if (MetalSwapchain3D.ResolvePixelFormat(99) != MetalSwapchain3D.MtlPixelFormatRgba8Unorm) { return 4; }
+
+        // 2) 空设备与未初始化护栏 + 幂等 Dispose
+        MetalSwapchain3D nullSw = new MetalSwapchain3D(null);
+        if (nullSw.IsReady || nullSw.IsHdrActive || nullSw.IsVrrLowLatencyMode) { nullSw.Dispose(); return 5; }
+        if (nullSw.ActiveColorMode != MetalSwapchain3D.ColorModeSdr8) { nullSw.Dispose(); return 6; }
+        if (nullSw.ActivePixelFormat != MetalSwapchain3D.MtlPixelFormatRgba8Unorm) { nullSw.Dispose(); return 7; }
+        if (nullSw.InitializeMetalLayer((nint)16, 64, 64)) { nullSw.Dispose(); return 8; }
+        if (nullSw.InitializeMetalLayerEx((nint)16, 64, 64, MetalSwapchain3D.ColorModeHdr16Float, true)) { nullSw.Dispose(); return 9; }
+        if (nullSw.SetDisplaySync(false)) { nullSw.Dispose(); return 10; }
+        if (nullSw.Resize(128, 128)) { nullSw.Dispose(); return 11; }
+        if (nullSw.PresentFromTexture((nint)16, false)) { nullSw.Dispose(); return 12; }
+        nullSw.Dispose();
+        nullSw.Dispose();
+
+        // 3) UniversalMasterRenderer3D 端到端护栏校验（零句柄安全拒绝、无泄漏）
+        UniversalMasterRenderer3D r = new UniversalMasterRenderer3D();
+        if (!r.InitializeAuto(64, 64, 256, 16)) { r.Dispose(); return 13; }
+        if (r.SwapchainHdrActive || r.SwapchainVrrActive) { r.Dispose(); return 14; }
+        if (r.AttachWindowHdrVrr((nint)0, MetalSwapchain3D.ColorModeHdr16Float, true)) { r.Dispose(); return 15; }
+        r.Dispose();
+
+        Console.WriteLine("METAL_HDR_VRR_SWAPCHAIN_OK");
+        return 0;
+    }
+}

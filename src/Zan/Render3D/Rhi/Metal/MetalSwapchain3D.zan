@@ -1,9 +1,9 @@
-// MetalSwapchain3D.zan: 纯 Zan Apple Metal 原生 CAMetalLayer 零拷贝窗口呈现交换链（macOS / iOS arm64，零 C 胶水）。
+// MetalSwapchain3D.zan: 纯 Zan Apple Metal 原生 CAMetalLayer 零拷贝窗口呈现交换链（支持 16-bit Float EDR/HDR10 PQ 广色域与 VRR 低延迟，macOS / iOS arm64，零 C 胶水）。
 //
 // 特性：
-//   - 绑定宿主窗口的 CAMetalLayer，配置 MTLDevice、BGRA8Unorm/RGBA8Unorm 像素格式与 drawableSize；
-//   - PresentFromPipeline 通过 nextDrawable + MTLBlitCommandEncoder::copyFromTexture:toTexture: + presentDrawable:
-//     将 MetalRasterPipeline3D 渲染目标零 CPU 回读直出屏幕；
+//   - 绑定宿主窗口的 CAMetalLayer，配置 MTLDevice、SDR RGBA8 / HDR10 RGB10A2 / EDR RGBA16Float 像素格式、CoreGraphics 广色域与 drawableSize；
+//   - 支持 wantsExtendedDynamicRangeContent (EDR) 与 displaySyncEnabled (VRR/低延迟) 硬件呈现控制，与 D3D12Swapchain3D / VulkanSwapchain3D 1:1 齐平；
+//   - PresentFromPipeline / PresentFromTexture 通过 nextDrawable + MTLBlitCommandEncoder::copyFromTexture:toTexture: + presentDrawable: 零 CPU 回读直出屏幕；
 //   - 支持动态 Resize(w, h) 更新 drawableSize，在非 Apple 平台编译期安全降级返回 false。
 
 using System;
@@ -12,10 +12,23 @@ using System.Runtime.InteropServices;
 namespace Zan.Render3D.Rhi.Metal;
 
 public sealed class MetalSwapchain3D : IDisposable {
+    public const int ColorModeSdr8 = 0;
+    public const int ColorModeHdr10Pq = 1;
+    public const int ColorModeHdr16Float = 2;
+
+    public const ulong MtlPixelFormatRgba8Unorm = 70UL;
+    public const ulong MtlPixelFormatRgb10A2Unorm = 90UL;
+    public const ulong MtlPixelFormatRgba16Float = 115UL;
+
     private MetalDevice3D mtl;
     private nint metalLayer;
     private int width;
     private int height;
+    private int colorMode;
+    private ulong pixelFormat;
+    private bool hdrActive;
+    private bool vrrLowLatency;
+    private bool displaySyncEnabled;
     private long presentCount;
     private bool ready;
 
@@ -25,10 +38,21 @@ public sealed class MetalSwapchain3D : IDisposable {
     private static nint fnSelReg;
     private static nint fnPoolPush;
     private static nint fnPoolPop;
+    private static nint fnCgColorSpaceCreateWithName;
+    private static nint fnCgColorSpaceRelease;
+    private static nint symCsSrgb;
+    private static nint symCsHdr10Pq;
+    private static nint symCsExtLinearP3;
+
+    private static nint selRespondsToSel;
     private static nint selSetDevice;
     private static nint selSetPixelFmt;
     private static nint selSetFramebufferOnly;
     private static nint selSetDrawableSize;
+    private static nint selSetColorspace;
+    private static nint selSetWantsEdr;
+    private static nint selSetDisplaySyncEnabled;
+    private static nint selSetMaxDrawableCount;
     private static nint selNextDrawable;
     private static nint selTexture;
     private static nint selCmdBuffer;
@@ -58,10 +82,25 @@ public sealed class MetalSwapchain3D : IDisposable {
         fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
         fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
         if (fnSend == (nint)0 || fnSelReg == (nint)0) { return false; }
+
+        nint cg = Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+        if (cg != (nint)0) {
+            fnCgColorSpaceCreateWithName = Interop.Symbol(cg, "CGColorSpaceCreateWithName");
+            fnCgColorSpaceRelease = Interop.Symbol(cg, "CGColorSpaceRelease");
+            symCsSrgb = Interop.Symbol(cg, "kCGColorSpaceSRGB");
+            symCsHdr10Pq = Interop.Symbol(cg, "kCGColorSpaceITUR_2100_PQ");
+            symCsExtLinearP3 = Interop.Symbol(cg, "kCGColorSpaceExtendedLinearDisplayP3");
+        }
+
+        selRespondsToSel = RegSel("respondsToSelector:");
         selSetDevice = RegSel("setDevice:");
         selSetPixelFmt = RegSel("setPixelFormat:");
         selSetFramebufferOnly = RegSel("setFramebufferOnly:");
         selSetDrawableSize = RegSel("setDrawableSize:");
+        selSetColorspace = RegSel("setColorspace:");
+        selSetWantsEdr = RegSel("setWantsExtendedDynamicRangeContent:");
+        selSetDisplaySyncEnabled = RegSel("setDisplaySyncEnabled:");
+        selSetMaxDrawableCount = RegSel("setMaximumDrawableCount:");
         selNextDrawable = RegSel("nextDrawable");
         selTexture = RegSel("texture");
         selCmdBuffer = RegSel("commandBuffer");
@@ -72,39 +111,122 @@ public sealed class MetalSwapchain3D : IDisposable {
         selCommit = RegSel("commit");
         return true;
     }
+
+    private static bool RespondsTo(nint obj, nint sel) {
+        if (obj == (nint)0 || sel == (nint)0 || selRespondsToSel == (nint)0) { return false; }
+        return NativeMemory.Invoke<byte>(fnSend, obj, selRespondsToSel, sel) != 0;
+    }
+
+    private static bool ApplyColorSpace(nint layer, int mode) {
+        if (layer == (nint)0 || selSetColorspace == (nint)0
+            || fnCgColorSpaceCreateWithName == (nint)0 || fnCgColorSpaceRelease == (nint)0) {
+            return false;
+        }
+        nint sym = mode == ColorModeHdr16Float ? symCsExtLinearP3
+            : (mode == ColorModeHdr10Pq ? symCsHdr10Pq : symCsSrgb);
+        if (sym == (nint)0) { return false; }
+        nint csName = NativeMemory.Read<nint>(sym);
+        if (csName == (nint)0) { return false; }
+        nint cs = NativeMemory.Invoke<nint>(fnCgColorSpaceCreateWithName, csName);
+        if (cs == (nint)0) { return false; }
+        try {
+            NativeMemory.InvokeVoid(fnSend, layer, selSetColorspace, cs);
+            return true;
+        } finally {
+            NativeMemory.InvokeVoid(fnCgColorSpaceRelease, cs);
+        }
+    }
 #endif
 
     public MetalSwapchain3D(MetalDevice3D device) {
         this.mtl = device;
+        this.colorMode = ColorModeSdr8;
+        this.pixelFormat = MtlPixelFormatRgba8Unorm;
+        this.displaySyncEnabled = true;
     }
 
     public bool IsReady { get { return this.ready; } }
     public int Width { get { return this.width; } }
     public int Height { get { return this.height; } }
     public long PresentCount { get { return this.presentCount; } }
+    public int ActiveColorMode { get { return this.colorMode; } }
+    public ulong ActivePixelFormat { get { return this.pixelFormat; } }
+    public bool IsHdrActive { get { return this.hdrActive; } }
+    public bool IsVrrLowLatencyMode { get { return this.vrrLowLatency; } }
+
+    public static ulong ResolvePixelFormat(int reqColorMode) {
+        if (reqColorMode == ColorModeHdr10Pq) { return MtlPixelFormatRgb10A2Unorm; }
+        if (reqColorMode == ColorModeHdr16Float) { return MtlPixelFormatRgba16Float; }
+        return MtlPixelFormatRgba8Unorm;
+    }
 
     public bool InitializeMetalLayer(nint caMetalLayer, int targetWidth, int targetHeight) {
+        return this.InitializeMetalLayerEx(caMetalLayer, targetWidth, targetHeight, ColorModeSdr8, false);
+    }
+
+    public bool InitializeMetalLayerEx(nint caMetalLayer, int targetWidth, int targetHeight, int reqColorMode, bool allowVrr) {
 #if (MACOS || IOS) && ARM64
         if (this.mtl == null || !this.mtl.IsReady || caMetalLayer == (nint)0 || targetWidth <= 0 || targetHeight <= 0) {
             return false;
         }
         if (!LoadSelectors()) { return false; }
+        int mode = (reqColorMode == ColorModeHdr10Pq || reqColorMode == ColorModeHdr16Float) ? reqColorMode : ColorModeSdr8;
+        ulong fmt = ResolvePixelFormat(mode);
+        bool wantHdr = mode != ColorModeSdr8;
+
         this.metalLayer = caMetalLayer;
         this.width = targetWidth;
         this.height = targetHeight;
+        this.colorMode = mode;
+        this.pixelFormat = fmt;
+        this.hdrActive = false;
+        this.vrrLowLatency = false;
+        this.displaySyncEnabled = !allowVrr;
 
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
         try {
             NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetDevice, this.mtl.RawDevice);
-            NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetPixelFmt, 70UL); // MTLPixelFormatRGBA8Unorm
+            NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetPixelFmt, fmt);
             NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetFramebufferOnly, 0); // NO -> allow Blit dst
             // CGSize = { double width, double height } -> ARM64 HFA in d0, d1
             NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetDrawableSize, (double)this.width, (double)this.height);
+
+            if (RespondsTo(this.metalLayer, selSetMaxDrawableCount)) {
+                NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetMaxDrawableCount, 3UL);
+            }
+            if (RespondsTo(this.metalLayer, selSetDisplaySyncEnabled)) {
+                NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetDisplaySyncEnabled, allowVrr ? 0 : 1);
+                this.vrrLowLatency = allowVrr;
+            }
+            bool csOk = ApplyColorSpace(this.metalLayer, mode);
+            if (RespondsTo(this.metalLayer, selSetWantsEdr)) {
+                NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetWantsEdr, wantHdr ? 1 : 0);
+                this.hdrActive = wantHdr && csOk;
+            }
         } finally {
             if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
         }
 
         this.ready = true;
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public bool SetDisplaySync(bool vsync) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.metalLayer == (nint)0) { return false; }
+        if (this.displaySyncEnabled == vsync) { return true; }
+        if (!RespondsTo(this.metalLayer, selSetDisplaySyncEnabled)) { return false; }
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        try {
+            NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetDisplaySyncEnabled, vsync ? 1 : 0);
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        this.displaySyncEnabled = vsync;
+        this.vrrLowLatency = !vsync;
         return true;
 #else
         return false;
@@ -134,9 +256,16 @@ public sealed class MetalSwapchain3D : IDisposable {
     }
 
     public bool PresentFromTexture(nint srcTexObj) {
+        return this.PresentFromTexture(srcTexObj, this.displaySyncEnabled);
+    }
+
+    public bool PresentFromTexture(nint srcTexObj, bool vsync) {
 #if (MACOS || IOS) && ARM64
         if (!this.ready || srcTexObj == (nint)0) {
             return false;
+        }
+        if (this.displaySyncEnabled != vsync) {
+            this.SetDisplaySync(vsync);
         }
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
         try {
@@ -168,6 +297,8 @@ public sealed class MetalSwapchain3D : IDisposable {
 
     public void Dispose() {
         this.metalLayer = (nint)0;
+        this.hdrActive = false;
+        this.vrrLowLatency = false;
         this.ready = false;
     }
 }

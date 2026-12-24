@@ -276,6 +276,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         get {
             if (this.d3dSwap != null && this.d3dSwap.IsReady) { return this.d3dSwap.VrrTearingActive; }
             if (this.vkSwap != null && this.vkSwap.IsReady) { return this.vkSwap.IsVrrLowLatencyMode; }
+            if (this.mtlSwap != null && this.mtlSwap.IsReady) { return this.mtlSwap.IsVrrLowLatencyMode; }
             return false;
         }
     }
@@ -283,6 +284,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         get {
             if (this.d3dSwap != null && this.d3dSwap.IsReady) { return this.d3dSwap.IsHdrColorSpaceApplied; }
             if (this.vkSwap != null && this.vkSwap.IsReady) { return this.vkSwap.IsHdr10Active; }
+            if (this.mtlSwap != null && this.mtlSwap.IsReady) { return this.mtlSwap.IsHdrActive; }
             return false;
         }
     }
@@ -452,7 +454,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             else if (this.lastFrameUsedDeferred && this.mtlDeferred != null && this.mtlDeferred.OutputTextureObj != (nint)0) { tex = this.mtlDeferred.OutputTextureObj; }
             else if (this.mtlShadow != null) { tex = this.mtlShadow.ColorTextureObj; }
             if (tex == (nint)0) { return false; }
-            return this.mtlSwap.PresentFromTexture(tex);
+            return this.mtlSwap.PresentFromTexture(tex, vsync);
         }
         if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null && this.boundWindowHandle != (nint)0) {
             return PresentSoftwareWin32(this.boundWindowHandle, this.softRaster);
@@ -1639,7 +1641,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         return true;
     }
 
-    // 将已有渲染器动态绑定至 10-bit HDR10 PQ / 16-bit scRGB + VRR 窗口交换链（D3D12 & Vulkan 双后端）。
+    // 将已有渲染器动态绑定至 10-bit HDR10 PQ / 16-bit scRGB/EDR + VRR 窗口交换链（D3D12 / Vulkan / Apple Metal 三后端）。
     public bool AttachWindowHdrVrr(nint nativeWindowHandle, int d3dColorMode, bool allowVrr) {
         if (!this.ready || nativeWindowHandle == (nint)0) { return false; }
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
@@ -1670,6 +1672,17 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
                 sw.Dispose(); return false;
             }
             this.vkSwap = sw; this.boundWindowHandle = nativeWindowHandle; this.windowAttached = true;
+            return true;
+        }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null) {
+            if (this.mtlSwap != null) { this.mtlSwap.Dispose(); this.mtlSwap = null; }
+            MetalSwapchain3D sw = new MetalSwapchain3D(this.mtlDev);
+            if (!sw.InitializeMetalLayerEx(nativeWindowHandle, this.width, this.height, d3dColorMode, allowVrr)) {
+                sw.Dispose(); return false;
+            }
+            this.mtlSwap = sw; this.boundWindowHandle = nativeWindowHandle; this.windowAttached = true;
             return true;
         }
 #endif
