@@ -172,6 +172,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     private MetalSsrTaaConfig3D reuseMetalSsrTaa;
     private MetalPostProcess3D mtlPost;
     private MetalPostConfig3D reuseMetalPost;
+    private MetalMeshletCuller3D mtlMeshletCuller;
 
     private SoftRaster3D softRaster;
 
@@ -244,7 +245,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     public bool RayTracingDenoiserReady { get { return this.d3dSvgf != null && this.d3dSvgf.IsReady; } }
     public bool DdgiReady { get { return this.d3dDdgi != null && this.d3dDdgi.IsReady; } }
     public bool DdgiHardwareDxr11 { get { return this.d3dDdgi != null && this.d3dDdgi.UsingHardwareDxr11; } }
-    public bool MeshletCullerReady { get { return (this.d3dMeshletCuller != null && this.d3dMeshletCuller.IsReady) || (this.vkMeshletCuller != null && this.vkMeshletCuller.IsReady); } }
+    public bool MeshletCullerReady { get { return (this.d3dMeshletCuller != null && this.d3dMeshletCuller.IsReady) || (this.vkMeshletCuller != null && this.vkMeshletCuller.IsReady) || (this.mtlMeshletCuller != null && this.mtlMeshletCuller.IsReady); } }
     public int HardwareMeshShaderTier { get {
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
         return this.d3dDev != null && this.d3dDev.IsReady ? D3D12MeshletCuller3D.ProbeMeshShaderTier(this.d3dDev) : 0;
@@ -256,6 +257,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         get {
             if (this.d3dMeshletCuller != null && this.d3dMeshletCuller.IsReady) { return this.d3dMeshletCuller.LastVisibleMeshlets; }
             if (this.vkMeshletCuller != null && this.vkMeshletCuller.IsReady) { return this.vkMeshletCuller.LastVisibleMeshlets; }
+            if (this.mtlMeshletCuller != null && this.mtlMeshletCuller.IsReady) { return this.mtlMeshletCuller.LastVisibleMeshlets; }
             return 0;
         }
     }
@@ -263,6 +265,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         get {
             if (this.d3dMeshletCuller != null && this.d3dMeshletCuller.IsReady) { return this.d3dMeshletCuller.LastVisibleTriangles; }
             if (this.vkMeshletCuller != null && this.vkMeshletCuller.IsReady) { return this.vkMeshletCuller.LastVisibleTriangles; }
+            if (this.mtlMeshletCuller != null && this.mtlMeshletCuller.IsReady) { return this.mtlMeshletCuller.LastVisibleTriangles; }
             return 0;
         }
     }
@@ -1471,7 +1474,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         return true;
     }
 
-    // 按需启用 GPU Meshlet 视锥+背面法线锥集群裁剪器（支持 D3D12 与 Vulkan 双后端 1:1 齐平）。
+    // 按需启用 GPU Meshlet 视锥+背面法线锥集群裁剪器（支持 D3D12 / Vulkan / Apple Metal 三后端 1:1 齐平）。
     public bool EnableMeshletCuller(int maxMeshlets) {
         if (!this.ready) { return false; }
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
@@ -1493,6 +1496,15 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             return true;
         }
 #endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null) {
+            if (this.mtlMeshletCuller != null && this.mtlMeshletCuller.IsReady) { return true; }
+            MetalMeshletCuller3D mc = new MetalMeshletCuller3D(this.mtlDev);
+            if (!mc.Initialize(maxMeshlets)) { mc.Dispose(); return false; }
+            this.mtlMeshletCuller = mc;
+            return true;
+        }
+#endif
         return false;
     }
 
@@ -1503,6 +1515,9 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkMeshletCuller != null && this.vkMeshletCuller.IsReady) {
             return this.vkMeshletCuller.UploadMeshlets(data);
         }
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlMeshletCuller != null && this.mtlMeshletCuller.IsReady) {
+            return this.mtlMeshletCuller.UploadMeshlets(data);
+        }
         return false;
     }
 
@@ -1512,6 +1527,9 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         }
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkMeshletCuller != null && this.vkMeshletCuller.IsReady) {
             return this.vkMeshletCuller.DispatchCull(viewProjColMajor, camX, camY, camZ, enableConeCull, readbackStats);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlMeshletCuller != null && this.mtlMeshletCuller.IsReady) {
+            return this.mtlMeshletCuller.DispatchCull(viewProjColMajor, camX, camY, camZ, enableConeCull, readbackStats);
         }
         return false;
     }
@@ -1900,6 +1918,9 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
 #endif
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.d3dDev != null) { this.d3dDev.Dispose(); this.d3dDev = null; }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.mtlMeshletCuller != null) { this.mtlMeshletCuller.Dispose(); this.mtlMeshletCuller = null; }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.mtlSwap != null) { this.mtlSwap.Dispose(); this.mtlSwap = null; }

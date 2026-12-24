@@ -1,0 +1,346 @@
+// MetalMeshletCuller3D.zan: 纯 Zan Apple Metal 2.x 原生 GPU Meshlet 视锥+背面法线锥集群裁剪器（零 C 胶水）。
+//
+// 与 VulkanMeshletCuller3D / D3D12MeshletCuller3D 1:1 齐平：
+//   - 直接复用跨平台 MeshletData3D（64B/Meshlet：包围球 + 背面法线锥 + 偏移/数量）；
+//   - 单次 Compute Dispatch (64×1×1) 完成 6 平面视锥包围球裁剪 + 背面法线锥整簇裁剪 + atomic_fetch_add 原子压缩；
+//   - 同步产出紧凑可见索引与 20B MTLDrawIndexedPrimitivesIndirectArguments 缓冲。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+public sealed class MetalMeshletCuller3D : IDisposable {
+    private MetalDevice3D mtl;
+    private int maxMeshlets;
+    private int meshletCount;
+    private bool ready;
+
+    private nint library;
+    private nint computePso;
+    private nint sizeBuf;
+    private long cbBuf;
+    private long meshletBuf;
+    private long visIdsBuf;
+    private long counterBuf;
+    private long indirectBuf;
+
+    private int lastVisibleMeshlets;
+    private int lastVisibleTriangles;
+    private int lastFrustumCulled;
+    private int lastConeCulled;
+
+#if (MACOS || IOS) && ARM64
+    private static bool selsLoaded;
+    private static nint fnSend;
+    private static nint fnGetClass;
+    private static nint fnSelReg;
+    private static nint fnPoolPush;
+    private static nint fnPoolPop;
+    private static nint clsNsString;
+
+    private static nint selRelease;
+    private static nint selStringUtf8;
+    private static nint selNewLibSrc;
+    private static nint selNewFuncName;
+    private static nint selNewComputePso;
+    private static nint selCmdBuffer;
+    private static nint selComputeEncoder;
+    private static nint selSetComputePso;
+    private static nint selSetBuffer;
+    private static nint selDispatchThreadgroups;
+    private static nint selEndEncoding;
+    private static nint selCommit;
+    private static nint selWaitCompleted;
+
+    private static nint RegSel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnSelReg, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static nint GetCls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnGetClass, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static nint MakeNsString(string text) {
+        nint p = Marshal.StringToHGlobalUtf8(text);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnSend, clsNsString, selStringUtf8, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static bool LoadSelectors() {
+        if (selsLoaded) { return fnSend != (nint)0 && clsNsString != (nint)0; }
+        selsLoaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objc == (nint)0) { return false; }
+        fnSend = Interop.Symbol(objc, "objc_msgSend");
+        fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnSend == (nint)0 || fnGetClass == (nint)0 || fnSelReg == (nint)0) { return false; }
+        clsNsString = GetCls("NSString");
+        if (clsNsString == (nint)0) { return false; }
+        selRelease = RegSel("release");
+        selStringUtf8 = RegSel("stringWithUTF8String:");
+        selNewLibSrc = RegSel("newLibraryWithSource:options:error:");
+        selNewFuncName = RegSel("newFunctionWithName:");
+        selNewComputePso = RegSel("newComputePipelineStateWithFunction:error:");
+        selCmdBuffer = RegSel("commandBuffer");
+        selComputeEncoder = RegSel("computeCommandEncoder");
+        selSetComputePso = RegSel("setComputePipelineState:");
+        selSetBuffer = RegSel("setBuffer:offset:atIndex:");
+        selDispatchThreadgroups = RegSel("dispatchThreadgroups:threadsPerThreadgroup:");
+        selEndEncoding = RegSel("endEncoding");
+        selCommit = RegSel("commit");
+        selWaitCompleted = RegSel("waitUntilCompleted");
+        return selRelease != (nint)0 && selDispatchThreadgroups != (nint)0;
+    }
+#endif
+
+    public MetalMeshletCuller3D(MetalDevice3D device) {
+        this.mtl = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int MaxCapacity { get { return this.maxMeshlets; } }
+    public int MeshletCount { get { return this.meshletCount; } }
+    public int LastVisibleMeshlets { get { return this.lastVisibleMeshlets; } }
+    public int LastVisibleTriangles { get { return this.lastVisibleTriangles; } }
+    public int LastFrustumCulled { get { return this.lastFrustumCulled; } }
+    public int LastConeCulled { get { return this.lastConeCulled; } }
+    public long VisibleIdsBufferHandle { get { return this.visIdsBuf; } }
+    public long IndirectArgsBufferHandle { get { return this.indirectBuf; } }
+    public long CounterBufferHandle { get { return this.counterBuf; } }
+
+    public static string BuildMeshletCullMsl() {
+        return "#include <metal_stdlib>\n"
+             + "using namespace metal;\n"
+             + "struct MeshletCullCB {\n"
+             + "  float4 uPlanes[6];\n"
+             + "  float4 uCamCone;\n"
+             + "  uint4  uCounts;\n"
+             + "};\n"
+             + "struct MeshletDesc {\n"
+             + "  uint vOff; uint tOff; uint vCnt; uint tCnt;\n"
+             + "  float4 bound;\n"
+             + "  float4 coneApexCut;\n"
+             + "  float4 coneAxisF;\n"
+             + "};\n"
+             + "kernel void CSMeshletCull(constant MeshletCullCB& cb [[buffer(0)]],\n"
+             + "                          const device MeshletDesc* uMeshlets [[buffer(1)]],\n"
+             + "                          device uint* uVisIds [[buffer(2)]],\n"
+             + "                          device atomic_uint* uCounters [[buffer(3)]],\n"
+             + "                          device uint* uIndirect [[buffer(4)]],\n"
+             + "                          uint idx [[thread_position_in_grid]]) {\n"
+             + "  if (idx >= cb.uCounts.x) { return; }\n"
+             + "  MeshletDesc m = uMeshlets[idx];\n"
+             + "  float3 bc = m.bound.xyz;\n"
+             + "  float br = m.bound.w;\n"
+             + "  for (int p = 0; p < 6; p++) {\n"
+             + "    if (dot(cb.uPlanes[p].xyz, bc) + cb.uPlanes[p].w < -br) {\n"
+             + "      atomic_fetch_add_explicit(&uCounters[2], 1u, memory_order_relaxed);\n"
+             + "      return;\n"
+             + "    }\n"
+             + "  }\n"
+             + "  if (cb.uCamCone.w > 0.5 && m.coneApexCut.w < 0.999) {\n"
+             + "    float3 v = bc - cb.uCamCone.xyz;\n"
+             + "    float dist = length(v);\n"
+             + "    if (dot(v, m.coneAxisF.xyz) >= m.coneApexCut.w * dist + br) {\n"
+             + "      atomic_fetch_add_explicit(&uCounters[3], 1u, memory_order_relaxed);\n"
+             + "      return;\n"
+             + "    }\n"
+             + "  }\n"
+             + "  uint slot = atomic_fetch_add_explicit(&uCounters[0], 1u, memory_order_relaxed);\n"
+             + "  atomic_fetch_add_explicit(&uCounters[1], m.tCnt, memory_order_relaxed);\n"
+             + "  uVisIds[slot] = idx;\n"
+             + "  uint iBase = slot * 5u;\n"
+             + "  uIndirect[iBase + 0u] = m.tCnt * 3u;\n"
+             + "  uIndirect[iBase + 1u] = 1u;\n"
+             + "  uIndirect[iBase + 2u] = m.tOff * 3u;\n"
+             + "  uIndirect[iBase + 3u] = 0u;\n"
+             + "  uIndirect[iBase + 4u] = idx;\n"
+             + "}\n";
+    }
+
+    public bool Initialize(int capacityMeshlets) {
+#if (MACOS || IOS) && ARM64
+        if (this.mtl == null || !this.mtl.IsReady || capacityMeshlets <= 0) { return false; }
+        if (!LoadSelectors()) { return false; }
+        this.Dispose();
+
+        this.maxMeshlets = capacityMeshlets;
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint fn = (nint)0;
+        bool adopted = false;
+        try {
+            nint err = (nint)0;
+            this.library = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selNewLibSrc, MakeNsString(BuildMeshletCullMsl()), (nint)0, ref err);
+            if (this.library == (nint)0) { return false; }
+
+            fn = NativeMemory.Invoke<nint>(fnSend, this.library, selNewFuncName, MakeNsString("CSMeshletCull"));
+            if (fn != (nint)0) {
+                nint pErr = (nint)0;
+                this.computePso = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selNewComputePso, fn, ref pErr);
+            }
+            this.cbBuf       = this.mtl.CreateBuffer(128L, GpuBufferUsage3D.Upload);
+            this.meshletBuf  = this.mtl.CreateBuffer((long)this.maxMeshlets * (long)MeshletDesc3D.GpuStrideBytes, GpuBufferUsage3D.Upload);
+            this.visIdsBuf   = this.mtl.CreateBuffer((long)this.maxMeshlets * 4L, GpuBufferUsage3D.Upload);
+            this.counterBuf  = this.mtl.CreateBuffer(16L, GpuBufferUsage3D.Upload);
+            this.indirectBuf = this.mtl.CreateBuffer((long)this.maxMeshlets * 20L, GpuBufferUsage3D.Upload);
+            this.sizeBuf     = NativeMemory.Alloc(48);
+            if (this.computePso == (nint)0 || this.cbBuf == 0L || this.meshletBuf == 0L
+                || this.visIdsBuf == 0L || this.counterBuf == 0L || this.indirectBuf == 0L || this.sizeBuf == (nint)0) {
+                return false;
+            }
+            NativeMemory.Write<ulong>(this.sizeBuf + (nint)24, 64UL);
+            NativeMemory.Write<ulong>(this.sizeBuf + (nint)32, 1UL);
+            NativeMemory.Write<ulong>(this.sizeBuf + (nint)40, 1UL);
+            this.ready = true;
+            adopted = true;
+            return true;
+        } finally {
+            if (fn != (nint)0) { NativeMemory.InvokeVoid(fnSend, fn, selRelease); }
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            if (!adopted) { this.Dispose(); }
+        }
+#else
+        return false;
+#endif
+    }
+
+    public bool UploadMeshlets(MeshletData3D data) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || data == null || data.MeshletCount <= 0 || data.MeshletCount > this.maxMeshlets) { return false; }
+        long bytes = (long)data.MeshletCount * (long)MeshletDesc3D.GpuStrideBytes;
+        nint tmp = NativeMemory.Alloc(bytes);
+        if (tmp == (nint)0) { return false; }
+        try {
+            data.PackToNative(tmp);
+            bool ok = this.mtl.UploadBuffer(this.meshletBuf, tmp, bytes, 0L);
+            if (ok) { this.meshletCount = data.MeshletCount; }
+            return ok;
+        } finally {
+            NativeMemory.Free(tmp);
+        }
+#else
+        return false;
+#endif
+    }
+
+    public bool DispatchCull(float[] viewProjColMajor, float camX, float camY, float camZ,
+                             bool enableBackfaceConeCull, bool readbackStats) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.meshletCount <= 0 || viewProjColMajor == null || viewProjColMajor.Length < 16) { return false; }
+        this.mtl.WaitIdle();
+
+        nint cbPtr = this.mtl.MappedPointerUnsynced(this.cbBuf);
+        nint cntPtr = this.mtl.MappedPointerUnsynced(this.counterBuf);
+        if (cbPtr == (nint)0 || cntPtr == (nint)0) { return false; }
+
+        NativeMemory.Fill(cbPtr, 0, 128);
+        PixelTransfer3D.WriteFrustumPlanesColMajor(cbPtr, viewProjColMajor);
+        NativeMemory.Write<float>(cbPtr + (nint)96,  camX);
+        NativeMemory.Write<float>(cbPtr + (nint)100, camY);
+        NativeMemory.Write<float>(cbPtr + (nint)104, camZ);
+        NativeMemory.Write<float>(cbPtr + (nint)108, enableBackfaceConeCull ? 1.0f : 0.0f);
+        NativeMemory.Write<uint>(cbPtr + (nint)112, (uint)this.meshletCount);
+
+        NativeMemory.Fill(cntPtr, 0, 16);
+
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)0, (ulong)((this.meshletCount + 63) / 64));
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)8, 1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)16, 1UL);
+
+        nint cbObj   = this.mtl.GetBufferObj(this.cbBuf);
+        nint mObj    = this.mtl.GetBufferObj(this.meshletBuf);
+        nint visObj  = this.mtl.GetBufferObj(this.visIdsBuf);
+        nint cntObj  = this.mtl.GetBufferObj(this.counterBuf);
+        nint indObj  = this.mtl.GetBufferObj(this.indirectBuf);
+        if (cbObj == (nint)0 || mObj == (nint)0 || visObj == (nint)0 || cntObj == (nint)0 || indObj == (nint)0) {
+            return false;
+        }
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        bool ok = false;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
+                if (enc != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.computePso);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, mObj, 0UL, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, visObj, 0UL, 2UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cntObj, 0UL, 3UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, indObj, 0UL, 4UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, this.sizeBuf, this.sizeBuf + (nint)24);
+                    NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    if (readbackStats) {
+                        NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+                    } else {
+                        this.mtl.NoteSubmitted(cb);
+                    }
+                    ok = true;
+                }
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        if (ok && readbackStats) {
+            this.lastVisibleMeshlets  = (int)NativeMemory.Read<uint>(cntPtr + (nint)0);
+            this.lastVisibleTriangles = (int)NativeMemory.Read<uint>(cntPtr + (nint)4);
+            this.lastFrustumCulled    = (int)NativeMemory.Read<uint>(cntPtr + (nint)8);
+            this.lastConeCulled       = (int)NativeMemory.Read<uint>(cntPtr + (nint)12);
+        }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    public void Dispose() {
+        if (this.sizeBuf != (nint)0) { NativeMemory.Free(this.sizeBuf); this.sizeBuf = (nint)0; }
+        if (this.mtl != null && this.mtl.IsReady) {
+            this.mtl.WaitIdle();
+            if (this.indirectBuf != 0L) { this.mtl.DestroyBuffer(this.indirectBuf); this.indirectBuf = 0L; }
+            if (this.counterBuf != 0L)  { this.mtl.DestroyBuffer(this.counterBuf);  this.counterBuf = 0L; }
+            if (this.visIdsBuf != 0L)   { this.mtl.DestroyBuffer(this.visIdsBuf);   this.visIdsBuf = 0L; }
+            if (this.meshletBuf != 0L)  { this.mtl.DestroyBuffer(this.meshletBuf);  this.meshletBuf = 0L; }
+            if (this.cbBuf != 0L)       { this.mtl.DestroyBuffer(this.cbBuf);       this.cbBuf = 0L; }
+        }
+#if (MACOS || IOS) && ARM64
+        if (this.computePso != (nint)0 && fnSend != (nint)0 && selRelease != (nint)0) {
+            NativeMemory.InvokeVoid(fnSend, this.computePso, selRelease);
+        }
+        if (this.library != (nint)0 && fnSend != (nint)0 && selRelease != (nint)0) {
+            NativeMemory.InvokeVoid(fnSend, this.library, selRelease);
+        }
+#endif
+        this.computePso = (nint)0;
+        this.library = (nint)0;
+        this.meshletCount = 0;
+        this.lastVisibleMeshlets = 0;
+        this.lastVisibleTriangles = 0;
+        this.lastFrustumCulled = 0;
+        this.lastConeCulled = 0;
+        this.ready = false;
+    }
+}

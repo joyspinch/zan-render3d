@@ -1,0 +1,93 @@
+// render3d_metal_meshlet_culler.zan: Apple Silicon Metal GPU Meshlet 视锥+背面法线锥集群裁剪器与 UniversalMasterRenderer3D 接入测试。
+// 在具备 Metal GPU 访问权限的宿主机上执行完整 UV 球 Meshlet 切分、GPU 裁剪、背面锥剔除降幅验收；
+// 在无 GPU 权限的沙盒/无头 CI 环境下执行 MSL 契约、Meshlet 切分打包、非法参数防御与幂等 Dispose 零泄漏验收。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Universal;
+
+static class Program {
+    public static int Main() {
+        string msl = MetalMeshletCuller3D.BuildMeshletCullMsl();
+        if (msl == null || !msl.Contains("CSMeshletCull") || !msl.Contains("struct MeshletCullCB")
+            || !msl.Contains("struct MeshletDesc") || !msl.Contains("atomic_fetch_add_explicit")
+            || !msl.Contains("uIndirect")) {
+            Console.WriteLine("FAIL:MSL");
+            return 1;
+        }
+
+        // 构建 UV 球并验证跨平台 Meshlet 切分 + 64B 原生打包
+        float[] pos;
+        uint[] idx;
+        MeshletBuilder3D.BuildUvSphereMesh(1.5f, 16, 32, out pos, out idx);
+        MeshletData3D mdata = MeshletBuilder3D.Build(pos, idx, 64, 124);
+        if (mdata == null || mdata.MeshletCount < 4) {
+            Console.WriteLine("FAIL:BUILD_MESHLETS");
+            return 2;
+        }
+
+        // 空设备防御与幂等 Dispose 契约
+        MetalMeshletCuller3D dummy = new MetalMeshletCuller3D(null);
+        float[] vp = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+            0.0f, 0.0f, 6.0f, 0.0f, 0.0f, 0.0f,
+            55.0f * 3.14159265f / 180.0f, 1.0f, 0.2f, 50.0f, true);
+        if (dummy.Initialize(64) || dummy.IsReady || dummy.UploadMeshlets(mdata)
+            || dummy.DispatchCull(vp, 0.0f, 0.0f, 6.0f, true, true)) {
+            Console.WriteLine("FAIL:GUARD");
+            dummy.Dispose();
+            return 3;
+        }
+        dummy.Dispose();
+        dummy.Dispose();
+
+        // UniversalMasterRenderer3D 接入验证（实机 Metal GPU 路径 / 无头回落路径）
+        UniversalMasterRenderer3D r = new UniversalMasterRenderer3D();
+        try {
+            if (r.InitializeBackend(GpuBackendKind3D.Metal, 128, 128, 256, 64, UniversalMasterRenderer3D.DeviceIndexAuto)) {
+                if (!r.EnableMeshletCuller(mdata.MeshletCount + 16) || !r.MeshletCullerReady) {
+                    Console.WriteLine("FAIL:ENABLE_MTL");
+                    return 4;
+                }
+                if (!r.UploadMeshlets(mdata)) {
+                    Console.WriteLine("FAIL:UPLOAD_MTL");
+                    return 5;
+                }
+                if (!r.CullMeshlets(vp, 0.0f, 0.0f, 6.0f, false, true)) {
+                    Console.WriteLine("FAIL:CULL_NOCONE");
+                    return 6;
+                }
+                int visNoCone = r.LastVisibleMeshlets;
+                int triNoCone = r.LastVisibleMeshletTriangles;
+                if (visNoCone <= 0 || triNoCone <= 0) {
+                    Console.WriteLine("FAIL:VIS_NOCONE");
+                    return 7;
+                }
+                if (!r.CullMeshlets(vp, 0.0f, 0.0f, 6.0f, true, true)) {
+                    Console.WriteLine("FAIL:CULL_CONE");
+                    return 8;
+                }
+                int visCone = r.LastVisibleMeshlets;
+                if (visCone <= 0 || visCone >= visNoCone) {
+                    Console.WriteLine("FAIL:CONE_EFFECT");
+                    return 9;
+                }
+            } else {
+                if (!r.InitializeBackend(GpuBackendKind3D.Software, 64, 64, 0, 16, UniversalMasterRenderer3D.DeviceIndexAuto)) {
+                    Console.WriteLine("FAIL:SW_INIT");
+                    return 10;
+                }
+                if (r.EnableMeshletCuller(64) || r.MeshletCullerReady) {
+                    Console.WriteLine("FAIL:SW_GUARD");
+                    return 11;
+                }
+            }
+        } finally {
+            r.Dispose();
+        }
+
+        Console.WriteLine("METAL_MESHLET_CULLER_OK");
+        return 0;
+    }
+}
