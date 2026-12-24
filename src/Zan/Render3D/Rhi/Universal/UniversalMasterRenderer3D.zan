@@ -2,7 +2,7 @@
 //
 // 一次调用自动串联全部管线阶段并无缝适配所有平台与硬件：
 //   - 前向大场景阴影模式（RenderFrame）：硬件实例化 + 2048²/1024² PCF 阴影 + 4-Pass Compute 后处理；
-//   - 延迟多光源模式（RenderDeferredFrame）：3-MRT G-Buffer + 16×16 共享内存分块 1,024 动态点光源 + 程序天空 IBL + 4-Pass Compute 后处理（Vulkan & Direct3D 12 HW/WARP 原生零拷贝，其余平台安全回落）；
+//   - 延迟多光源模式（RenderDeferredFrame）：3-MRT G-Buffer + 16×16 共享内存分块 1,024 动态点光源 + 程序天空 IBL + 4-Pass Compute 后处理（Vulkan / Direct3D 12 / Apple Metal 原生零拷贝，其余平台安全回落）；
 //   - 提供 ReadbackNativeBitmapPtr() 直接产出与 GuiRuntime.BlitPixels / IGpuViewport.PresentSoftware 完全兼容的原生位图头。
 
 using System;
@@ -164,6 +164,8 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     private nint sharedNativeDevice;
     private MetalSwapchain3D mtlSwap;
     private MetalInstancedShadowPipeline3D mtlShadow;
+    private MetalDeferredPipeline3D mtlDeferred;
+    private MetalDeferredScene3D reuseMetalDef;
     private MetalPostProcess3D mtlPost;
     private MetalPostConfig3D reuseMetalPost;
 
@@ -432,10 +434,12 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             }
             return this.d3dSwap.PresentFromResource(res, st, vsync);
         }
-        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlSwap != null && this.mtlSwap.IsReady && this.mtlShadow != null) {
-            nint tex = (this.lastFrameUsedPost && this.mtlPost != null && this.mtlPost.OutputTextureObj != (nint)0)
-                ? this.mtlPost.OutputTextureObj
-                : this.mtlShadow.ColorTextureObj;
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlSwap != null && this.mtlSwap.IsReady) {
+            nint tex = (nint)0;
+            if (this.lastFrameUsedPost && this.mtlPost != null && this.mtlPost.OutputTextureObj != (nint)0) { tex = this.mtlPost.OutputTextureObj; }
+            else if (this.lastFrameUsedDeferred && this.mtlDeferred != null && this.mtlDeferred.OutputTextureObj != (nint)0) { tex = this.mtlDeferred.OutputTextureObj; }
+            else if (this.mtlShadow != null) { tex = this.mtlShadow.ColorTextureObj; }
+            if (tex == (nint)0) { return false; }
             return this.mtlSwap.PresentFromTexture(tex);
         }
         if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null && this.boundWindowHandle != (nint)0) {
@@ -574,15 +578,16 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             int sSize = shadowSize >= 256 ? shadowSize : 2048;
             MetalInstancedShadowPipeline3D ms = new MetalInstancedShadowPipeline3D(md);
             if (!ms.Initialize(targetWidth, targetHeight, sSize, this.maxInstances)) { ms.Dispose(); md.Dispose(); return false; }
-            this.mtlDev = md; this.mtlShadow = ms; this.mtlPost = null;
+            this.mtlDev = md; this.mtlShadow = ms; this.mtlDeferred = null; this.mtlPost = null;
             this.activeBackend = GpuBackendKind3D.Metal;
             this.activeDeviceName = md.Capabilities.RendererName;
             this.activeVendorName = md.Capabilities.VendorName;
             this.activeTier = RenderDeviceTier3D.DesktopHigh;
             this.qualityProfile = new RenderQualityProfile3D(RenderDeviceTier3D.DesktopHigh);
             this.shadowMapSize = ms.ShadowMapSize;
-            this.deferredReady = false;
+            this.deferredReady = true;
             this.postProcessReady = true;
+            this.deferredInstancesSynced = false;
             this.ready = true;
             return true;
         }
@@ -771,6 +776,23 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
 #endif
     }
 
+    private bool EnsureMtlDeferred() {
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.mtlDeferred != null) { return true; }
+        if (this.mtlDev == null) { this.deferredReady = false; return false; }
+        MetalDeferredPipeline3D mdf = new MetalDeferredPipeline3D(this.mtlDev);
+        if (!mdf.Initialize(this.width, this.height, this.maxInstances)) { mdf.Dispose(); this.deferredReady = false; return false; }
+        this.mtlDeferred = mdf;
+        if (!this.deferredInstancesSynced && this.cpuInstances != (nint)0 && this.instCount > 0) {
+            this.mtlDeferred.UploadInstances(this.cpuInstances, this.instCount);
+            this.deferredInstancesSynced = true;
+        }
+        return true;
+#else
+        return false;
+#endif
+    }
+
     private bool EnsureMtlPost() {
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.mtlPost != null) { return true; }
@@ -826,8 +848,13 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             }
             return ok;
         }
-        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlShadow != null) {
-            return this.mtlShadow.UploadInstances(instances80B, instanceCount);
+        if (this.activeBackend == GpuBackendKind3D.Metal) {
+            bool ok = this.mtlShadow != null && this.mtlShadow.UploadInstances(instances80B, instanceCount);
+            if (ok) {
+                if (this.mtlDeferred != null) { this.mtlDeferred.UploadInstances(instances80B, instanceCount); this.deferredInstancesSynced = true; }
+                else { this.CacheInstancesForLazyDeferred(instances80B, instanceCount); }
+            }
+            return ok;
         }
         if (this.activeBackend == GpuBackendKind3D.Software) {
             this.CacheInstancesForLazyDeferred(instances80B, instanceCount);
@@ -845,6 +872,10 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.activeBackend == GpuBackendKind3D.Direct3D12) {
             if (!this.EnsureD3dDeferred() || this.d3dDeferred == null) { return false; }
             return this.d3dDeferred.UploadPointLights(lights32B, count);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Metal) {
+            if (!this.EnsureMtlDeferred() || this.mtlDeferred == null) { return false; }
+            return this.mtlDeferred.UploadPointLights(lights32B, count);
         }
         return true;
     }
@@ -1002,7 +1033,36 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         }
 #endif
 
-        // 不支持延迟管线的后端（Metal / CPU Software）自动回落至前向光照保证渲染不中断（复用配置对象）
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.EnsureMtlDeferred() && this.mtlDeferred != null) {
+            if (this.reuseMetalDef == null) { this.reuseMetalDef = new MetalDeferredScene3D(); }
+            MetalDeferredScene3D md = this.reuseMetalDef;
+            md.ViewProjColMajor = s.ViewProjColMajor;
+            md.CamPosX = s.EyeX; md.CamPosY = s.EyeY; md.CamPosZ = s.EyeZ;
+            md.LightDirX = s.SunDirX; md.LightDirY = s.SunDirY; md.LightDirZ = s.SunDirZ;
+            md.SunIntensity = s.SunIntensity; md.SunR = s.SunR; md.SunG = s.SunG; md.SunB = s.SunB;
+            md.Roughness = s.Roughness; md.Metallic = s.Metallic; md.Ambient = s.Ambient;
+            md.IblStrength = s.IblStrength; md.Exposure = s.Exposure; md.PointLightCount = s.PointLightCount;
+            md.FlipYForVulkanViewProj = true;
+            if (!this.mtlDeferred.RenderDeferred(this.gpuVb, this.vertCount, this.gpuIb, this.idxCount, this.instCount, md)) {
+                return false;
+            }
+            this.lastFrameUsedDeferred = true;
+            if (wantPost && this.EnsureMtlPost() && this.mtlPost != null) {
+                if (this.reuseMetalPost == null) { this.reuseMetalPost = new MetalPostConfig3D(); }
+                MetalPostConfig3D mp = this.reuseMetalPost;
+                mp.BloomThreshold = postCfg.BloomThreshold; mp.BloomIntensity = postCfg.BloomIntensity;
+                mp.Exposure = postCfg.Exposure; mp.VignetteStrength = postCfg.VignetteStrength;
+                mp.FxaaStrength = postCfg.FxaaStrength;
+                mp.EnableBloom = true; mp.EnableFxaa = true; mp.EnableAces = true;
+                if (!this.mtlPost.Execute(this.mtlDeferred.OutputTextureObj, mp)) { return false; }
+                this.lastFrameUsedPost = true;
+            }
+            return true;
+        }
+#endif
+
+        // 不支持延迟管线的后端（CPU Software）自动回落至前向光照保证渲染不中断（复用配置对象）
         if (this.reuseFallbackShadow == null) { this.reuseFallbackShadow = new UniversalShadowScene3D(); }
         UniversalShadowScene3D fb = this.reuseFallbackShadow;
         fb.ViewProjColMajor = s.ViewProjColMajor;
@@ -1531,6 +1591,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         }
         if (this.activeBackend == GpuBackendKind3D.Metal) {
             if (this.lastFrameUsedPost && this.mtlPost != null) { return this.mtlPost.ReadbackRgba8(dstRgbaPtr); }
+            if (this.lastFrameUsedDeferred && this.mtlDeferred != null) { return this.mtlDeferred.ReadbackRgba8(dstRgbaPtr); }
             if (this.mtlShadow != null) { return this.mtlShadow.ReadbackRgba8(dstRgbaPtr); }
         }
         if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null) {
@@ -1562,10 +1623,11 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         flipY = false;
         if (!this.ready || this.width <= 0 || this.height <= 0) { return false; }
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
-        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null && this.mtlShadow != null) {
-            nint tex = (this.lastFrameUsedPost && this.mtlPost != null && this.mtlPost.OutputTextureObj != (nint)0)
-                ? this.mtlPost.OutputTextureObj
-                : this.mtlShadow.ColorTextureObj;
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null && (this.mtlShadow != null || this.mtlDeferred != null)) {
+            nint tex = (nint)0;
+            if (this.lastFrameUsedPost && this.mtlPost != null && this.mtlPost.OutputTextureObj != (nint)0) { tex = this.mtlPost.OutputTextureObj; }
+            else if (this.lastFrameUsedDeferred && this.mtlDeferred != null && this.mtlDeferred.OutputTextureObj != (nint)0) { tex = this.mtlDeferred.OutputTextureObj; }
+            else if (this.mtlShadow != null) { tex = this.mtlShadow.ColorTextureObj; }
             if (tex == (nint)0) { return false; }
             this.mtlDev.EnsureScheduled();
             backendKind = GpuExternalBackend3D.Metal;
@@ -1770,6 +1832,9 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.mtlPost != null) { this.mtlPost.Dispose(); this.mtlPost = null; }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.mtlDeferred != null) { this.mtlDeferred.Dispose(); this.mtlDeferred = null; }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.mtlShadow != null) { this.mtlShadow.Dispose(); this.mtlShadow = null; }

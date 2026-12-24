@@ -1,0 +1,218 @@
+// render3d_metal_deferred.zan: Apple Silicon Metal 3-MRT 延迟管线 + 16×16 分块 1,024 点光源与 UniversalMasterRenderer3D 闭环测试。
+// 在具备 Metal GPU 访问权限的 Apple Silicon 宿主机上执行完整实机 3-MRT 延迟渲染、动态点光源、PostProcess 串联与纹理导出验证；
+// 在无 GPU 权限的沙盒/无头 CI 环境下执行 MSL 契约、非法参数防护与 Software 渲染回退验证。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Abstractions;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Universal;
+
+static class Program {
+    private static void WriteVertex(nint dst, int idx, float px, float py, float pz, float nx, float ny, float nz, float u, float v) {
+        long f = (long)idx * 12L;
+        NativeMemory.At<float>(dst, f + 0L) = px;
+        NativeMemory.At<float>(dst, f + 1L) = py;
+        NativeMemory.At<float>(dst, f + 2L) = pz;
+        NativeMemory.At<float>(dst, f + 3L) = nx;
+        NativeMemory.At<float>(dst, f + 4L) = ny;
+        NativeMemory.At<float>(dst, f + 5L) = nz;
+        NativeMemory.At<float>(dst, f + 6L) = u;
+        NativeMemory.At<float>(dst, f + 7L) = v;
+        NativeMemory.At<float>(dst, f + 8L) = 1.0f;
+        NativeMemory.At<float>(dst, f + 9L) = 1.0f;
+        NativeMemory.At<float>(dst, f + 10L) = 1.0f;
+        NativeMemory.At<float>(dst, f + 11L) = 1.0f;
+    }
+
+    private static void WriteInstance(nint dst, int idx, float tx, float ty, float tz, float scale, float r, float g, float b) {
+        long f = (long)idx * 20L;
+        for (int k = 0; k < 20; k = k + 1) { NativeMemory.At<float>(dst, f + (long)k) = 0.0f; }
+        NativeMemory.At<float>(dst, f + 0L) = scale;
+        NativeMemory.At<float>(dst, f + 5L) = scale;
+        NativeMemory.At<float>(dst, f + 10L) = scale;
+        NativeMemory.At<float>(dst, f + 12L) = tx;
+        NativeMemory.At<float>(dst, f + 13L) = ty;
+        NativeMemory.At<float>(dst, f + 14L) = tz;
+        NativeMemory.At<float>(dst, f + 15L) = 1.0f;
+        NativeMemory.At<float>(dst, f + 16L) = r;
+        NativeMemory.At<float>(dst, f + 17L) = g;
+        NativeMemory.At<float>(dst, f + 18L) = b;
+        NativeMemory.At<float>(dst, f + 19L) = 1.0f;
+    }
+
+    public static int Main() {
+        string msl = MetalDeferredPipeline3D.BuildDeferredMsl();
+        if (msl == null || !msl.Contains("GbufVS") || !msl.Contains("GbufFS")
+            || !msl.Contains("CSTiledDeferredLight") || !msl.Contains("threadgroup uint tgIndices[1024];")
+            || !msl.Contains("rt0") || !msl.Contains("rt1") || !msl.Contains("rt2")) {
+            Console.WriteLine("FAIL:MSL_CONTRACT");
+            return 1;
+        }
+
+        // 无设备/非法参数防御与幂等 Dispose 契约
+        MetalDeferredPipeline3D dummyDef = new MetalDeferredPipeline3D(null);
+        if (dummyDef.Initialize(128, 128, 64) || dummyDef.IsReady
+            || dummyDef.UploadInstances((nint)0, 1)
+            || dummyDef.UploadPointLights((nint)0, 1)
+            || dummyDef.ReadbackRgba8((nint)0)) {
+            Console.WriteLine("FAIL:DUMMY_GUARD");
+            dummyDef.Dispose();
+            return 2;
+        }
+        dummyDef.Dispose();
+        dummyDef.Dispose();
+
+        // PointLight 32B 布局写入契约
+        nint lights = NativeMemory.Alloc(4L * 32L);
+        if (lights == (nint)0) {
+            Console.WriteLine("FAIL:LIGHT_ALLOC");
+            return 3;
+        }
+        MetalDeferredPipeline3D.WritePointLight(lights, 0, -0.8f, 0.4f, 1.5f, 6.0f, 1.0f, 0.35f, 0.2f, 3.5f);
+        MetalDeferredPipeline3D.WritePointLight(lights, 1,  0.8f, 0.4f, 1.5f, 6.0f, 0.2f, 0.55f, 1.0f, 3.5f);
+        if (NativeMemory.At<float>(lights, 3L) < 5.9f || NativeMemory.At<float>(lights, 15L) < 3.4f) {
+            NativeMemory.Free(lights);
+            Console.WriteLine("FAIL:LIGHT_LAYOUT");
+            return 4;
+        }
+
+        const int W = 128;
+        const int H = 128;
+        UniversalMasterRenderer3D r = new UniversalMasterRenderer3D();
+        nint verts = (nint)0;
+        nint indices = (nint)0;
+        nint insts = (nint)0;
+        nint defBuf = (nint)0;
+        nint postBuf = (nint)0;
+        try {
+            verts = NativeMemory.Alloc(4L * 48L);
+            indices = NativeMemory.Alloc(6L * 4L);
+            insts = NativeMemory.Alloc(2L * 80L);
+            defBuf = NativeMemory.Alloc((long)W * (long)H * 4L);
+            postBuf = NativeMemory.Alloc((long)W * (long)H * 4L);
+            if (verts == (nint)0 || indices == (nint)0 || insts == (nint)0 || defBuf == (nint)0 || postBuf == (nint)0) {
+                Console.WriteLine("FAIL:ALLOC");
+                return 5;
+            }
+
+            WriteVertex(verts, 0, -1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            WriteVertex(verts, 1,  1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f);
+            WriteVertex(verts, 2,  1.0f,  1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f);
+            WriteVertex(verts, 3, -1.0f,  1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f);
+            NativeMemory.At<uint>(indices, 0L) = 0u; NativeMemory.At<uint>(indices, 1L) = 1u; NativeMemory.At<uint>(indices, 2L) = 2u;
+            NativeMemory.At<uint>(indices, 3L) = 0u; NativeMemory.At<uint>(indices, 4L) = 2u; NativeMemory.At<uint>(indices, 5L) = 3u;
+
+            WriteInstance(insts, 0, 0.0f, 0.0f, 0.0f, 1.25f, 0.85f, 0.85f, 0.88f);
+            WriteInstance(insts, 1, 0.0f, 0.0f, -1.5f, 3.2f, 0.25f, 0.30f, 0.42f);
+
+            UniversalDeferredScene3D sc = new UniversalDeferredScene3D();
+            sc.ConfigureCamera(0.0f, 0.0f, 4.0f, 0.0f, 0.0f, 0.0f, 52.0f * 3.14159265f / 180.0f, 1.0f, 0.1f, 30.0f);
+            sc.SunDirX = 0.25f; sc.SunDirY = 0.45f; sc.SunDirZ = 0.85f;
+            sc.SunIntensity = 1.2f;
+            sc.Roughness = 0.35f;
+            sc.Metallic = 0.10f;
+            sc.Ambient = 0.18f;
+            sc.IblStrength = 0.85f;
+            sc.Exposure = 1.1f;
+            sc.PointLightCount = 2;
+
+            bool hasMetalGpu = r.InitializeBackend(GpuBackendKind3D.Metal, W, H, 512, 64, UniversalMasterRenderer3D.DeviceIndexAuto);
+            if (hasMetalGpu) {
+                if (!r.DeferredReady || !r.PostProcessReady) {
+                    Console.WriteLine("FAIL:FLAGS_NOT_READY");
+                    return 6;
+                }
+                if (!r.UploadMesh(verts, 4, indices, 6) || !r.UploadInstances(insts, 2) || !r.UploadPointLights(lights, 2)) {
+                    Console.WriteLine("FAIL:UPLOAD");
+                    return 7;
+                }
+
+                UniversalPostConfig3D postOff = new UniversalPostConfig3D();
+                postOff.EnablePostProcess = false;
+                if (!r.RenderDeferredFrame(sc, postOff, true)) {
+                    Console.WriteLine("FAIL:RENDER_DEFERRED");
+                    return 8;
+                }
+                int bk1 = 0; nint dev1 = (nint)0; nint tex1 = (nint)0; int tw1 = 0; int th1 = 0; uint st1 = 0u; bool fy1 = false;
+                if (!r.TryExportGpuTexture(out bk1, out dev1, out tex1, out tw1, out th1, out st1, out fy1) || bk1 != GpuExternalBackend3D.Metal || tex1 == (nint)0) {
+                    Console.WriteLine("FAIL:EXPORT_DEFERRED");
+                    return 9;
+                }
+                if (!r.ReadbackRgba8(defBuf)) {
+                    Console.WriteLine("FAIL:READBACK_DEFERRED");
+                    return 10;
+                }
+
+                UniversalPostConfig3D postOn = new UniversalPostConfig3D();
+                postOn.EnablePostProcess = true;
+                postOn.BloomThreshold = 0.45f;
+                postOn.BloomIntensity = 1.0f;
+                postOn.Exposure = 1.1f;
+                postOn.VignetteStrength = 0.30f;
+                postOn.FxaaStrength = 0.80f;
+                if (!r.RenderDeferredFrame(sc, postOn, true)) {
+                    Console.WriteLine("FAIL:RENDER_DEFERRED_POST");
+                    return 11;
+                }
+                int bk2 = 0; nint dev2 = (nint)0; nint tex2 = (nint)0; int tw2 = 0; int th2 = 0; uint st2 = 0u; bool fy2 = false;
+                if (!r.TryExportGpuTexture(out bk2, out dev2, out tex2, out tw2, out th2, out st2, out fy2) || bk2 != GpuExternalBackend3D.Metal || tex2 == (nint)0 || tex2 == tex1) {
+                    Console.WriteLine("FAIL:EXPORT_DEFERRED_POST");
+                    return 12;
+                }
+                if (!r.ReadbackRgba8(postBuf)) {
+                    Console.WriteLine("FAIL:READBACK_DEFERRED_POST");
+                    return 13;
+                }
+
+                int defLit = 0;
+                int postLit = 0;
+                int diffPixels = 0;
+                for (int i = 0; i < W * H; i = i + 1) {
+                    long o = (long)i * 4L;
+                    int r0 = (int)NativeMemory.Read<byte>(defBuf + (nint)(o + 0L));
+                    int g0 = (int)NativeMemory.Read<byte>(defBuf + (nint)(o + 1L));
+                    int b0 = (int)NativeMemory.Read<byte>(defBuf + (nint)(o + 2L));
+                    int r1 = (int)NativeMemory.Read<byte>(postBuf + (nint)(o + 0L));
+                    int g1 = (int)NativeMemory.Read<byte>(postBuf + (nint)(o + 1L));
+                    int b1 = (int)NativeMemory.Read<byte>(postBuf + (nint)(o + 2L));
+                    if (r0 + g0 + b0 > 150) { defLit = defLit + 1; }
+                    if (r1 + g1 + b1 > 150) { postLit = postLit + 1; }
+                    int d = (r1 > r0 ? r1 - r0 : r0 - r1) + (g1 > g0 ? g1 - g0 : g0 - g1) + (b1 > b0 ? b1 - b0 : b0 - b1);
+                    if (d >= 8) { diffPixels = diffPixels + 1; }
+                }
+                if (defLit < 100 || postLit < 100 || diffPixels < 150) {
+                    Console.WriteLine("FAIL:PIXELS def=" + defLit.ToString() + " post=" + postLit.ToString() + " diff=" + diffPixels.ToString());
+                    return 14;
+                }
+            } else {
+                // 无头/沙盒环境下验证 Software 延迟回退路径零崩溃、零泄漏
+                if (!r.InitializeBackend(GpuBackendKind3D.Software, W, H, 0, 64, UniversalMasterRenderer3D.DeviceIndexAuto)
+                    || !r.UploadMesh(verts, 4, indices, 6)
+                    || !r.UploadInstances(insts, 2)
+                    || !r.UploadPointLights(lights, 2)) {
+                    Console.WriteLine("FAIL:SW_FALLBACK_INIT");
+                    return 15;
+                }
+                UniversalPostConfig3D postOn = new UniversalPostConfig3D();
+                postOn.EnablePostProcess = true;
+                if (!r.RenderDeferredFrame(sc, postOn, true) || !r.ReadbackRgba8(defBuf)) {
+                    Console.WriteLine("FAIL:SW_FALLBACK_RENDER");
+                    return 16;
+                }
+            }
+        } finally {
+            if (postBuf != (nint)0) { NativeMemory.Free(postBuf); }
+            if (defBuf != (nint)0) { NativeMemory.Free(defBuf); }
+            if (insts != (nint)0) { NativeMemory.Free(insts); }
+            if (indices != (nint)0) { NativeMemory.Free(indices); }
+            if (verts != (nint)0) { NativeMemory.Free(verts); }
+            if (lights != (nint)0) { NativeMemory.Free(lights); }
+            r.Dispose();
+        }
+
+        Console.WriteLine("METAL_DEFERRED_OK");
+        return 0;
+    }
+}
