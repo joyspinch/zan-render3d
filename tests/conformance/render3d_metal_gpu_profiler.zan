@@ -1,0 +1,71 @@
+using System;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Universal;
+
+namespace Render3DMetalGpuProfilerTest;
+
+public class Program {
+    public static int Main() {
+        // 1) 容量夹紧与时间换算契约校验
+        if (MetalGpuProfiler3D.ClampMaxPasses(0) != 32) { return 1; }
+        if (MetalGpuProfiler3D.ClampMaxPasses(-5) != 32) { return 2; }
+        if (MetalGpuProfiler3D.ClampMaxPasses(16) != 16) { return 3; }
+        if (MetalGpuProfiler3D.ClampMaxPasses(999) != 128) { return 4; }
+        if (MetalGpuProfiler3D.ComputeDurationMs(0.0, 1.0) != 0.0) { return 5; }
+        if (MetalGpuProfiler3D.ComputeDurationMs(2.0, 1.5) != 0.0) { return 6; }
+        double ms = MetalGpuProfiler3D.ComputeDurationMs(10.0, 10.0045);
+        if (ms < 4.49 || ms > 4.51) { return 7; }
+
+        // 2) 空设备与未初始化护栏 + 幂等 Dispose
+        MetalGpuProfiler3D nullP = new MetalGpuProfiler3D(null);
+        if (nullP.IsReady || nullP.HasPendingCommandBuffers) { nullP.Dispose(); return 8; }
+        if (nullP.Initialize(32)) { nullP.Dispose(); return 9; }
+        if (nullP.RecordCommandBuffer("A", (nint)16) != -1) { nullP.Dispose(); return 10; }
+        if (nullP.RecordCompletedTiming("A", 1.0, 1.002) != -1) { nullP.Dispose(); return 11; }
+        if (nullP.ReadbackResults()) { nullP.Dispose(); return 12; }
+        if (nullP.MeasureCommandBlock("A", (nint cb) => { }) >= 0.0) { nullP.Dispose(); return 13; }
+        nullP.BeginFrame();
+        nullP.Dispose();
+        nullP.Dispose();
+
+        // 3) 真实 Metal 设备路径（存在硬件 GPU 时验证 MeasureCommandBlock 与多 Pass 累加统计）
+        MetalDevice3D dev = new MetalDevice3D();
+        if (dev.Initialize()) {
+            MetalGpuProfiler3D prof = new MetalGpuProfiler3D(dev);
+            if (!prof.Initialize(16)) { prof.Dispose(); dev.Dispose(); return 14; }
+            if (!prof.IsReady || prof.MaxPasses != 16) { prof.Dispose(); dev.Dispose(); return 15; }
+
+            prof.BeginFrame();
+            int p0 = prof.RecordCompletedTiming("Shadow", 100.0, 100.002);
+            int p1 = prof.RecordCompletedTiming("Deferred", 100.002, 100.007);
+            if (p0 != 0 || p1 != 1 || prof.RecordedPassCount != 2) { prof.Dispose(); dev.Dispose(); return 16; }
+            if (prof.GetPassName(0) != "Shadow" || prof.GetPassName(1) != "Deferred") { prof.Dispose(); dev.Dispose(); return 17; }
+            if (prof.TotalGpuMs < 6.99 || prof.TotalGpuMs > 7.01) { prof.Dispose(); dev.Dispose(); return 18; }
+
+            double emptyMs = prof.MeasureCommandBlock("EmptyBlock", (nint cb) => { });
+            if (emptyMs < 0.0 || prof.RecordedPassCount != 1) { prof.Dispose(); dev.Dispose(); return 19; }
+
+            prof.Dispose();
+            prof.Dispose();
+            dev.Dispose();
+        } else {
+            dev.Dispose();
+        }
+
+        // 4) UniversalMasterRenderer3D.GpuProfilerReady / LastGpuFrameMs / SampleLastGpuFrameForDrs 端到端闭环
+        UniversalMasterRenderer3D r = new UniversalMasterRenderer3D();
+        if (!r.InitializeAuto(64, 64, 256, 16)) { r.Dispose(); return 20; }
+        if (r.ActiveBackend == GpuBackendKind3D.Metal) {
+            if (!r.GpuProfilerReady || r.MetalGpuProfiler == null) { r.Dispose(); return 21; }
+        }
+        double frameMs = r.LastGpuFrameMs;
+        if (frameMs < 0.0) { r.Dispose(); return 22; }
+        float drsScale = r.SampleLastGpuFrameForDrs();
+        if (drsScale <= 0.0f || drsScale > 1.0f) { r.Dispose(); return 23; }
+        r.Dispose();
+
+        Console.WriteLine("METAL_GPU_PROFILER_OK");
+        return 0;
+    }
+}

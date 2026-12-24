@@ -1,0 +1,263 @@
+// MetalGpuProfiler3D.zan: 纯 Zan Apple Silicon Metal 硬件 GPU 时间戳性能分析器（零 C 胶水）。
+//
+// 基于 MTLCommandBuffer 硬件 GPUStartTime / GPUEndTime 与 kernelStartTime / kernelEndTime：
+//   - 记录每帧各渲染/计算 Pass 对应的 MTLCommandBuffer（BeginFrame / RecordCommandBuffer / ReadbackResults）；
+//   - 渲染热路径零阻塞，仅在回读统计或触发 DRS 动态分辨率采样时读取 GPU 硬件时钟差值并换算毫秒耗时；
+//   - 对齐 D3D12GpuProfiler3D，打通 Apple Silicon 端 LastGpuFrameMs 与 SampleLastGpuFrameForDrs() 闭环。
+
+using System;
+using System.Runtime.InteropServices;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+public sealed class MetalGpuProfiler3D : IDisposable {
+    private const ulong MtlCmdBufStatusCompleted = 4UL;
+
+    private MetalDevice3D mtl;
+    private int maxPasses;
+    private int passCount;
+    private string[] passNames;
+    private nint[] passCbs;
+    private double[] passGpuMs;
+    private double[] passKernelMs;
+    private double totalGpuMs;
+    private double totalKernelMs;
+    private bool hasPendingCbs;
+    private bool ready;
+
+#if (MACOS || IOS) && ARM64
+    private static bool selsLoaded;
+    private static nint fnSend;
+    private static nint fnSelReg;
+    private static nint fnPoolPush;
+    private static nint fnPoolPop;
+
+    private static nint selRetain;
+    private static nint selRelease;
+    private static nint selCmdBuffer;
+    private static nint selCommit;
+    private static nint selWaitCompleted;
+    private static nint selStatus;
+    private static nint selGpuStartTime;
+    private static nint selGpuEndTime;
+    private static nint selKernelStartTime;
+    private static nint selKernelEndTime;
+
+    private static nint RegSel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnSelReg, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static bool LoadSelectors() {
+        if (selsLoaded) { return fnSend != (nint)0 && selGpuStartTime != (nint)0; }
+        selsLoaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objc == (nint)0) { return false; }
+        fnSend = Interop.Symbol(objc, "objc_msgSend");
+        fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnSend == (nint)0 || fnSelReg == (nint)0) { return false; }
+
+        selRetain = RegSel("retain");
+        selRelease = RegSel("release");
+        selCmdBuffer = RegSel("commandBuffer");
+        selCommit = RegSel("commit");
+        selWaitCompleted = RegSel("waitUntilCompleted");
+        selStatus = RegSel("status");
+        selGpuStartTime = RegSel("GPUStartTime");
+        selGpuEndTime = RegSel("GPUEndTime");
+        selKernelStartTime = RegSel("kernelStartTime");
+        selKernelEndTime = RegSel("kernelEndTime");
+        return selGpuStartTime != (nint)0 && selGpuEndTime != (nint)0;
+    }
+#endif
+
+    public MetalGpuProfiler3D(MetalDevice3D device) {
+        this.mtl = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int MaxPasses { get { return this.maxPasses; } }
+    public int RecordedPassCount { get { return this.passCount; } }
+    public double TotalGpuMs { get { return this.totalGpuMs; } }
+    public double TotalKernelMs { get { return this.totalKernelMs; } }
+    public bool HasPendingCommandBuffers { get { return this.hasPendingCbs; } }
+
+    public static int ClampMaxPasses(int maxPassCapacity) {
+        return maxPassCapacity > 0 ? (maxPassCapacity > 128 ? 128 : maxPassCapacity) : 32;
+    }
+
+    public static double ComputeDurationMs(double startSec, double endSec) {
+        if (startSec <= 0.0 || endSec <= startSec) { return 0.0; }
+        return (endSec - startSec) * 1000.0;
+    }
+
+    public bool Initialize(int maxPassCapacity) {
+#if (MACOS || IOS) && ARM64
+        if (this.mtl == null || !this.mtl.IsReady) { return false; }
+        if (!LoadSelectors()) { return false; }
+        this.Dispose();
+
+        this.maxPasses = ClampMaxPasses(maxPassCapacity);
+        this.passNames = new string[this.maxPasses];
+        this.passCbs = new nint[this.maxPasses];
+        this.passGpuMs = new double[this.maxPasses];
+        this.passKernelMs = new double[this.maxPasses];
+        this.passCount = 0;
+        this.totalGpuMs = 0.0;
+        this.totalKernelMs = 0.0;
+        this.hasPendingCbs = false;
+        this.ready = true;
+        return true;
+#else
+        if (this.mtl == null || !this.mtl.IsReady) { return false; }
+        this.ready = false;
+        return false;
+#endif
+    }
+
+    private void ReleasePendingCommandBuffers() {
+#if (MACOS || IOS) && ARM64
+        if (this.passCbs != null) {
+            for (int i = 0; i < this.passCbs.Length; i = i + 1) {
+                nint cb = this.passCbs[i];
+                if (cb != (nint)0) {
+                    this.passCbs[i] = (nint)0;
+                    NativeMemory.InvokeVoid(fnSend, cb, selRelease);
+                }
+            }
+        }
+#endif
+        this.hasPendingCbs = false;
+    }
+
+    public void BeginFrame() {
+        this.ReleasePendingCommandBuffers();
+        this.passCount = 0;
+        this.totalGpuMs = 0.0;
+        this.totalKernelMs = 0.0;
+    }
+
+    // 登记一个已提交（或待提交）的 MTLCommandBuffer 以便在 ReadbackResults 时读取其硬件 GPU 耗时。
+    public int RecordCommandBuffer(string passName, nint mtlCommandBuffer) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || mtlCommandBuffer == (nint)0 || this.passCount >= this.maxPasses) { return -1; }
+        int idx = this.passCount;
+        this.passCount = this.passCount + 1;
+        this.passNames[idx] = passName != null ? passName : ("Pass" + idx);
+        this.passGpuMs[idx] = 0.0;
+        this.passKernelMs[idx] = 0.0;
+        NativeMemory.Invoke<nint>(fnSend, mtlCommandBuffer, selRetain);
+        this.passCbs[idx] = mtlCommandBuffer;
+        this.hasPendingCbs = true;
+        return idx;
+#else
+        return -1;
+#endif
+    }
+
+    // 直接写入已知起止时间戳（秒），便于离线回放或自定义硬件采样注入。
+    public int RecordCompletedTiming(string passName, double gpuStartSec, double gpuEndSec) {
+        if (!this.ready || this.passCount >= this.maxPasses) { return -1; }
+        int idx = this.passCount;
+        this.passCount = this.passCount + 1;
+        this.passNames[idx] = passName != null ? passName : ("Pass" + idx);
+        this.passCbs[idx] = (nint)0;
+        double ms = ComputeDurationMs(gpuStartSec, gpuEndSec);
+        this.passGpuMs[idx] = ms;
+        this.passKernelMs[idx] = 0.0;
+        this.totalGpuMs = this.totalGpuMs + ms;
+        return idx;
+    }
+
+    // 等待在途命令缓冲完成并读取全部 Pass 的硬件 GPUStartTime / GPUEndTime 毫秒耗时。
+    public bool ReadbackResults() {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.passCount <= 0) { return false; }
+        double gpuSum = 0.0;
+        double kernSum = 0.0;
+        for (int i = 0; i < this.passCount; i = i + 1) {
+            nint cb = this.passCbs[i];
+            if (cb != (nint)0) {
+                this.passCbs[i] = (nint)0;
+                ulong st = selStatus != (nint)0 ? NativeMemory.Invoke<ulong>(fnSend, cb, selStatus) : 0UL;
+                if (st < MtlCmdBufStatusCompleted) {
+                    NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+                }
+                double gs = NativeMemory.Invoke<double>(fnSend, cb, selGpuStartTime);
+                double ge = NativeMemory.Invoke<double>(fnSend, cb, selGpuEndTime);
+                double ks = selKernelStartTime != (nint)0 ? NativeMemory.Invoke<double>(fnSend, cb, selKernelStartTime) : 0.0;
+                double ke = selKernelEndTime != (nint)0 ? NativeMemory.Invoke<double>(fnSend, cb, selKernelEndTime) : 0.0;
+                NativeMemory.InvokeVoid(fnSend, cb, selRelease);
+                this.passGpuMs[i] = ComputeDurationMs(gs, ge);
+                this.passKernelMs[i] = ComputeDurationMs(ks, ke);
+            }
+            gpuSum = gpuSum + this.passGpuMs[i];
+            kernSum = kernSum + this.passKernelMs[i];
+        }
+        this.totalGpuMs = gpuSum;
+        this.totalKernelMs = kernSum;
+        this.hasPendingCbs = false;
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    // 便捷测量单个 Metal 命令块并返回真实硬件 GPU 毫秒耗时（失败返回 -1.0）。
+    public double MeasureCommandBlock(string passName, Action<nint> record) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || record == null || this.mtl == null || this.mtl.RawCommandQueue == (nint)0) { return -1.0; }
+        this.BeginFrame();
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        int passId = -1;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                record(cb);
+                passId = this.RecordCommandBuffer(passName, cb);
+                NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        if (passId < 0 || !this.ReadbackResults()) { return -1.0; }
+        return this.passGpuMs[0];
+#else
+        return -1.0;
+#endif
+    }
+
+    public string GetPassName(int index) {
+        if (this.passNames == null || index < 0 || index >= this.passCount) { return ""; }
+        return this.passNames[index];
+    }
+
+    public double GetPassGpuMs(int index) {
+        if (this.passGpuMs == null || index < 0 || index >= this.passCount) { return 0.0; }
+        return this.passGpuMs[index];
+    }
+
+    public double GetPassKernelMs(int index) {
+        if (this.passKernelMs == null || index < 0 || index >= this.passCount) { return 0.0; }
+        return this.passKernelMs[index];
+    }
+
+    public void Dispose() {
+        this.ReleasePendingCommandBuffers();
+        this.ready = false;
+        this.passCount = 0;
+        this.totalGpuMs = 0.0;
+        this.totalKernelMs = 0.0;
+        this.passNames = null;
+        this.passCbs = null;
+        this.passGpuMs = null;
+        this.passKernelMs = null;
+    }
+}

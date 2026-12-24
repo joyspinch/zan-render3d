@@ -312,6 +312,7 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D, IDisposable {
     // 渲染管线提交帧后不再逐帧 waitUntilCompleted（CPU 与 GPU 串行），只在 CPU 要读写共享显存
     // （UploadBuffer/ReadbackBuffer）或销毁设备前才等；命令缓冲默认强引用所用资源，释放对象无需等待。
     private nint pendingCb;
+    internal nint LastSubmittedCommandBuffer { get { return this.pendingCb; } }
 
     internal void NoteSubmitted(nint cb) {
 #if (MACOS || IOS) && ARM64
