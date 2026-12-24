@@ -1089,6 +1089,18 @@ public sealed class UniversalRenderer3D : IDisposable {
             dl.Metallic = u.Metallic >= 0.0f ? u.Metallic : l.Metallic;
             dl.Ambient = l.Ambient;     dl.Exposure = l.Exposure;
             dl.AlbedoR = u.AlbedoR;     dl.AlbedoG = u.AlbedoG;     dl.AlbedoB = u.AlbedoB;
+            dl.NormalScale = u.NormalScale;
+            dl.AoStrength = u.AoStrength;
+            dl.HemiSkyR = l.HemiSkyR;       dl.HemiSkyG = l.HemiSkyG;       dl.HemiSkyB = l.HemiSkyB;
+            dl.HemiGroundR = l.HemiGroundR; dl.HemiGroundG = l.HemiGroundG; dl.HemiGroundB = l.HemiGroundB;
+            dl.HemiEnabled = l.HemiEnabled;
+            dl.WeatherStrength = l.WeatherStrength;
+            dl.ShadowsEnabled = l.ShadowsEnabled;
+            dl.ShadowStrength = l.ShadowStrength;
+            dl.ShadowHalfExtent = l.ShadowHalfExtent;
+            dl.ShadowCenterX = l.ShadowCenterX;
+            dl.ShadowCenterY = l.ShadowCenterY;
+            dl.ShadowCenterZ = l.ShadowCenterZ;
             dl.FlipYForVulkanViewProj = l.FlipYForVulkanViewProj;
 
             it.VertexBuffer = e.GpuVb;
@@ -1096,6 +1108,8 @@ public sealed class UniversalRenderer3D : IDisposable {
             it.IndexBuffer = e.GpuIb;
             it.IndexCount = e.IndexCount;
             it.TextureHandle = u.TextureHandle;
+            it.NormalTextureHandle = u.NormalTextureHandle;
+            it.OrmTextureHandle = u.OrmTextureHandle;
             it.Lighting = dl;
             list.Add(it);
         }
