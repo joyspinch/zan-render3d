@@ -164,6 +164,8 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     private nint sharedNativeDevice;
     private MetalSwapchain3D mtlSwap;
     private MetalInstancedShadowPipeline3D mtlShadow;
+    private MetalPostProcess3D mtlPost;
+    private MetalPostConfig3D reuseMetalPost;
 
     private SoftRaster3D softRaster;
 
@@ -431,7 +433,10 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             return this.d3dSwap.PresentFromResource(res, st, vsync);
         }
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlSwap != null && this.mtlSwap.IsReady && this.mtlShadow != null) {
-            return this.mtlSwap.PresentFromTexture(this.mtlShadow.ColorTextureObj);
+            nint tex = (this.lastFrameUsedPost && this.mtlPost != null && this.mtlPost.OutputTextureObj != (nint)0)
+                ? this.mtlPost.OutputTextureObj
+                : this.mtlShadow.ColorTextureObj;
+            return this.mtlSwap.PresentFromTexture(tex);
         }
         if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null && this.boundWindowHandle != (nint)0) {
             return PresentSoftwareWin32(this.boundWindowHandle, this.softRaster);
@@ -569,14 +574,15 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             int sSize = shadowSize >= 256 ? shadowSize : 2048;
             MetalInstancedShadowPipeline3D ms = new MetalInstancedShadowPipeline3D(md);
             if (!ms.Initialize(targetWidth, targetHeight, sSize, this.maxInstances)) { ms.Dispose(); md.Dispose(); return false; }
-            this.mtlDev = md; this.mtlShadow = ms;
+            this.mtlDev = md; this.mtlShadow = ms; this.mtlPost = null;
             this.activeBackend = GpuBackendKind3D.Metal;
             this.activeDeviceName = md.Capabilities.RendererName;
             this.activeVendorName = md.Capabilities.VendorName;
             this.activeTier = RenderDeviceTier3D.DesktopHigh;
+            this.qualityProfile = new RenderQualityProfile3D(RenderDeviceTier3D.DesktopHigh);
             this.shadowMapSize = ms.ShadowMapSize;
             this.deferredReady = false;
-            this.postProcessReady = false;
+            this.postProcessReady = true;
             this.ready = true;
             return true;
         }
@@ -760,6 +766,18 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         D3D12PostProcess3D p = new D3D12PostProcess3D(this.d3dDev);
         if (!p.InitializeWithTransientHeap(this.width, this.height, this.EnsureD3dTransientHeap())) { p.Dispose(); this.postProcessReady = false; return false; }
         this.d3dPost = p; return true;
+#else
+        return false;
+#endif
+    }
+
+    private bool EnsureMtlPost() {
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.mtlPost != null) { return true; }
+        if (this.mtlDev == null) { this.postProcessReady = false; return false; }
+        MetalPostProcess3D p = new MetalPostProcess3D(this.mtlDev);
+        if (!p.Initialize(this.width, this.height)) { p.Dispose(); this.postProcessReady = false; return false; }
+        this.mtlPost = p; return true;
 #else
         return false;
 #endif
@@ -1125,8 +1143,21 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             ms.Roughness = s.Roughness; ms.Metallic = s.Metallic; ms.Ambient = s.Ambient;
             ms.ShadowBias = s.ShadowBias; ms.ShadowStrength = s.ShadowStrength;
             ms.Exposure = s.Exposure; ms.FlipYForVulkanViewProj = s.FlipYForVulkanViewProj;
-            return this.mtlShadow.RenderInstanced(this.gpuVb, this.vertCount, this.gpuIb, this.idxCount,
-                                                  this.instCount, ms, clearR, clearG, clearB);
+            if (!this.mtlShadow.RenderInstanced(this.gpuVb, this.vertCount, this.gpuIb, this.idxCount,
+                                                this.instCount, ms, clearR, clearG, clearB)) {
+                return false;
+            }
+            if (wantPost && this.EnsureMtlPost() && this.mtlPost != null) {
+                if (this.reuseMetalPost == null) { this.reuseMetalPost = new MetalPostConfig3D(); }
+                MetalPostConfig3D mp = this.reuseMetalPost;
+                mp.BloomThreshold = postCfg.BloomThreshold; mp.BloomIntensity = postCfg.BloomIntensity;
+                mp.Exposure = postCfg.Exposure; mp.VignetteStrength = postCfg.VignetteStrength;
+                mp.FxaaStrength = postCfg.FxaaStrength;
+                mp.EnableBloom = true; mp.EnableFxaa = true; mp.EnableAces = true;
+                if (!this.mtlPost.Execute(this.mtlShadow.ColorTextureObj, mp)) { return false; }
+                this.lastFrameUsedPost = true;
+            }
+            return true;
         }
 #endif
 
@@ -1498,8 +1529,9 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             if (this.lastFrameUsedDeferred && this.d3dDeferred != null) { return this.d3dDeferred.ReadbackRgba8(dstRgbaPtr); }
             if (this.d3dShadow != null) { return this.d3dShadow.ReadbackRgba8(dstRgbaPtr); }
         }
-        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlShadow != null) {
-            return this.mtlShadow.ReadbackRgba8(dstRgbaPtr);
+        if (this.activeBackend == GpuBackendKind3D.Metal) {
+            if (this.lastFrameUsedPost && this.mtlPost != null) { return this.mtlPost.ReadbackRgba8(dstRgbaPtr); }
+            if (this.mtlShadow != null) { return this.mtlShadow.ReadbackRgba8(dstRgbaPtr); }
         }
         if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null) {
             nint src = this.softRaster.ColorPtr;
@@ -1531,7 +1563,9 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (!this.ready || this.width <= 0 || this.height <= 0) { return false; }
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null && this.mtlShadow != null) {
-            nint tex = this.mtlShadow.ColorTextureObj;
+            nint tex = (this.lastFrameUsedPost && this.mtlPost != null && this.mtlPost.OutputTextureObj != (nint)0)
+                ? this.mtlPost.OutputTextureObj
+                : this.mtlShadow.ColorTextureObj;
             if (tex == (nint)0) { return false; }
             this.mtlDev.EnsureScheduled();
             backendKind = GpuExternalBackend3D.Metal;
@@ -1733,6 +1767,9 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.mtlSwap != null) { this.mtlSwap.Dispose(); this.mtlSwap = null; }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.mtlPost != null) { this.mtlPost.Dispose(); this.mtlPost = null; }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.mtlShadow != null) { this.mtlShadow.Dispose(); this.mtlShadow = null; }
