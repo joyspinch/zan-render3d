@@ -25,6 +25,7 @@ public sealed class VulkanFrameRing3D : IDisposable {
     private bool[] slotInFlight;
     private nint submitScratch; // 128B: +0:32B beginInfo, +32:8B cbPtr, +40:72B submitInfo, +112:8B fencePtr
     private int cursor;
+    private int lastSlot;
     private long submittedFrames;
     private long waitCount;
 
@@ -45,14 +46,25 @@ public sealed class VulkanFrameRing3D : IDisposable {
 
     public bool IsReady { get { return this.ready; } }
     public int CurrentSlot { get { return this.cursor; } }
+    public int LastUsedSlot { get { return this.lastSlot; } }
     public int SliceBytes { get { return this.sliceBytes; } }
     public long SubmittedFrameCount { get { return this.submittedFrames; } }
     public long SyncWaitCount { get { return this.waitCount; } }
     public ulong ConstantVkBuffer { get { return this.cbVkBuffer; } }
 
+    public long SlotBufferHandle(int slot) {
+        if (!this.ready || slot < 0 || slot >= FrameCount) { return 0L; }
+        return this.cbRingHandle;
+    }
+
     public static int AlignSliceBytes(int perFrameCbBytes) {
         int aligned = perFrameCbBytes > 0 ? ((perFrameCbBytes + 255) & ~255) : 65536;
         return aligned < 4096 ? 4096 : aligned;
+    }
+
+    public bool Initialize(long perFrameUploadBytes) {
+        int capped = perFrameUploadBytes > 2147483647L ? 2147483647 : (int)perFrameUploadBytes;
+        return this.Initialize(capped);
     }
 
     public bool Initialize(int perFrameCbBytes) {
@@ -139,6 +151,7 @@ public sealed class VulkanFrameRing3D : IDisposable {
         NativeMemory.Fill(this.submitScratch, 0, 128);
 
         this.cursor = 0;
+        this.lastSlot = 0;
         this.submittedFrames = 0L;
         this.waitCount = 0L;
         this.ready = true;
@@ -215,6 +228,7 @@ public sealed class VulkanFrameRing3D : IDisposable {
         if (rc != VkSuccess) { return false; }
 
         this.slotInFlight[slot] = true;
+        this.lastSlot = slot;
         this.cursor = (slot + 1) % FrameCount;
         this.submittedFrames = this.submittedFrames + 1L;
         return true;
@@ -226,6 +240,15 @@ public sealed class VulkanFrameRing3D : IDisposable {
         int slot; nint cb;
         if (!this.BeginFrame(out slot, out cb)) { return false; }
         record(slot, cb);
+        return this.SubmitFrame(slot);
+    }
+
+    // 兼容旧版回调签名（附带常量环缓冲句柄）。
+    public bool SubmitPipelined(Action<int, nint, long> record) {
+        if (record == null) { return false; }
+        int slot; nint cb;
+        if (!this.BeginFrame(out slot, out cb)) { return false; }
+        record(slot, cb, this.cbRingHandle);
         return this.SubmitFrame(slot);
     }
 
