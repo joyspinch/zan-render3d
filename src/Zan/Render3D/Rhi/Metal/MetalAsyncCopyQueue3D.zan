@@ -1,0 +1,443 @@
+// MetalAsyncCopyQueue3D.zan: Apple Silicon Metal 独立异步 Blit/DMA 拷贝队列 + 三帧统一内存环形 Staging 池 + MTLSharedEvent 跨队列同步（零 C 胶水）。
+//
+// 特性：
+//   - 在同一 MTLDevice 上创建独立于主图形队列的专用 MTLCommandQueue，Blit 拷贝与主渲染/计算并发执行；
+//   - 三槽环形 Staging 共享显存（默认 16 MiB，64 KiB 槽对齐），直写统一内存零主队列 WaitIdle、热路径零缓冲分配；
+//   - 通过 MTLSharedEvent (encodeSignalEvent / encodeWaitForEvent / signaledValue) 实现非阻塞提交、完成态查询与 GPU-to-GPU 零 CPU 停顿同步；
+//   - 对齐 D3D12AsyncCopyQueue3D 与 VulkanAsyncCopyQueue3D，补齐三后端异步 DMA 拷贝队列 1:1 契约。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+public sealed class MetalAsyncCopyQueue3D : IDisposable {
+    public const int RingSlots = 3;
+    public const long DefaultStagingBytes = 16L * 1024L * 1024L;
+
+    private MetalDevice3D mtl;
+    private bool ready;
+    private nint copyQueue;
+    private nint sharedEvent;
+    private nint[] slotPendingCbs;
+    private ulong[] slotEventVals;
+    private int cursor;
+
+    private long stagingBuf;
+    private long stagingSlotBytes;
+    private nint originSizeBuf; // 48B: +0 MTLOrigin(24B), +24 MTLSize(24B)
+
+    private ulong copyEventVal;
+    private long totalBytesUploaded;
+    private long totalSubmissions;
+
+#if (MACOS || IOS) && ARM64
+    private static bool selsLoaded;
+    private static nint fnSend;
+    private static nint fnSelReg;
+    private static nint fnPoolPush;
+    private static nint fnPoolPop;
+
+    private static nint selRelease;
+    private static nint selRetain;
+    private static nint selNewCmdQueue;
+    private static nint selNewSharedEvent;
+    private static nint selSignaledValue;
+    private static nint selCmdBuffer;
+    private static nint selBlitEncoder;
+    private static nint selCopyBufToBuf;
+    private static nint selCopyBufToTex;
+    private static nint selEndEncoding;
+    private static nint selEncodeSignalEvent;
+    private static nint selEncodeWaitEvent;
+    private static nint selCommit;
+    private static nint selWaitCompleted;
+
+    private static nint RegSel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.Invoke<nint>(fnSelReg, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static bool LoadSelectors() {
+        if (selsLoaded) { return fnSend != (nint)0 && selNewCmdQueue != (nint)0; }
+        selsLoaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objc == (nint)0) { return false; }
+        fnSend = Interop.Symbol(objc, "objc_msgSend");
+        fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnSend == (nint)0 || fnSelReg == (nint)0) { return false; }
+
+        selRelease = RegSel("release");
+        selRetain = RegSel("retain");
+        selNewCmdQueue = RegSel("newCommandQueue");
+        selNewSharedEvent = RegSel("newSharedEvent");
+        selSignaledValue = RegSel("signaledValue");
+        selCmdBuffer = RegSel("commandBuffer");
+        selBlitEncoder = RegSel("blitCommandEncoder");
+        selCopyBufToBuf = RegSel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:");
+        selCopyBufToTex = RegSel("copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:");
+        selEndEncoding = RegSel("endEncoding");
+        selEncodeSignalEvent = RegSel("encodeSignalEvent:value:");
+        selEncodeWaitEvent = RegSel("encodeWaitForEvent:value:");
+        selCommit = RegSel("commit");
+        selWaitCompleted = RegSel("waitUntilCompleted");
+        return selNewCmdQueue != (nint)0 && selCmdBuffer != (nint)0 && selBlitEncoder != (nint)0;
+    }
+#endif
+
+    public MetalAsyncCopyQueue3D(MetalDevice3D device) {
+        this.mtl = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public bool IsDedicatedHardwareQueue {
+        get { return this.ready && this.copyQueue != (nint)0 && this.mtl != null && this.copyQueue != this.mtl.RawCommandQueue; }
+    }
+    public long StagingRingBytes { get { return this.stagingSlotBytes * (long)RingSlots; } }
+    public long MaxSingleUploadBytes { get { return this.stagingSlotBytes; } }
+    public ulong LastCopyFenceValue { get { return this.copyEventVal; } }
+    public long TotalBytesUploaded { get { return this.totalBytesUploaded; } }
+    public long TotalCopySubmissions { get { return this.totalSubmissions; } }
+
+    public static long AlignSlotBytes(long totalStagingBytes) {
+        long reqBytes = totalStagingBytes >= (3L * 65536L) ? totalStagingBytes : (3L * 65536L);
+        return ((reqBytes / (long)RingSlots) + 65535L) & ~65535L;
+    }
+
+    public static int AlignRowPitch(int srcRowBytes) {
+        if (srcRowBytes <= 0) { return 0; }
+        return ((srcRowBytes + 255) / 256) * 256;
+    }
+
+    public bool Initialize() {
+        return this.Initialize(DefaultStagingBytes);
+    }
+
+    public bool Initialize(long totalStagingBytes) {
+#if (MACOS || IOS) && ARM64
+        if (this.mtl == null || !this.mtl.IsReady) { return false; }
+        if (!LoadSelectors()) { return false; }
+        this.Dispose();
+
+        long slotSz = AlignSlotBytes(totalStagingBytes);
+        nint dev = this.mtl.RawDevice;
+        if (dev == (nint)0) { return false; }
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        try {
+            this.copyQueue = NativeMemory.Invoke<nint>(fnSend, dev, selNewCmdQueue);
+            if (this.copyQueue == (nint)0) { this.Dispose(); return false; }
+            if (selNewSharedEvent != (nint)0) {
+                this.sharedEvent = NativeMemory.Invoke<nint>(fnSend, dev, selNewSharedEvent);
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+
+        this.stagingBuf = this.mtl.CreateBuffer(slotSz * (long)RingSlots, GpuBufferUsage3D.Upload);
+        if (this.stagingBuf == 0L) { this.Dispose(); return false; }
+        this.originSizeBuf = NativeMemory.Alloc(48L);
+        if (this.originSizeBuf == (nint)0) { this.Dispose(); return false; }
+        NativeMemory.Fill(this.originSizeBuf, 0, 48L);
+
+        this.slotPendingCbs = new nint[RingSlots];
+        this.slotEventVals = new ulong[RingSlots];
+        this.stagingSlotBytes = slotSz;
+        this.cursor = 0;
+        this.copyEventVal = 0UL;
+        this.totalBytesUploaded = 0L;
+        this.totalSubmissions = 0L;
+        this.ready = true;
+        return true;
+#else
+        if (this.mtl == null || !this.mtl.IsReady) { return false; }
+        this.ready = false;
+        return false;
+#endif
+    }
+
+    // 非阻塞向目标 Metal 缓冲异步 Blit 上传字节块，返回单调递增的事件序列号（零主队列停顿）。
+    public ulong UploadBufferAsync(long dstDeviceBuffer, long dstOffset, nint srcPtr, long sizeBytes) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || dstDeviceBuffer == 0L || dstOffset < 0L || srcPtr == (nint)0
+            || sizeBytes <= 0L || sizeBytes > this.stagingSlotBytes) {
+            return 0UL;
+        }
+        nint dstObj = this.mtl.GetBufferObj(dstDeviceBuffer);
+        nint stgObj = this.mtl.GetBufferObj(this.stagingBuf);
+        nint stgPtr = this.mtl.MappedPointerUnsynced(this.stagingBuf);
+        if (dstObj == (nint)0 || stgObj == (nint)0 || stgPtr == (nint)0) { return 0UL; }
+
+        int slot = this.AcquireSlot();
+        long stgOff = (long)slot * this.stagingSlotBytes;
+        NativeMemory.Copy(stgPtr + (nint)stgOff, srcPtr, sizeBytes);
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        ulong target = 0UL;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.copyQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                nint blit = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
+                if (blit != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, blit, selCopyBufToBuf,
+                        stgObj, (ulong)stgOff, dstObj, (ulong)dstOffset, (ulong)sizeBytes);
+                    NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
+                    target = this.SignalAndCommitSlot(slot, cb);
+                }
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        if (target != 0UL) {
+            this.totalBytesUploaded = this.totalBytesUploaded + sizeBytes;
+            this.totalSubmissions = this.totalSubmissions + 1L;
+        }
+        return target;
+#else
+        return 0UL;
+#endif
+    }
+
+    // 非阻塞向 2D Metal 纹理指定 Mip 级与 Slice 异步 Blit 上传像素/压缩块（自动按 256B 行距对齐）。
+    public ulong UploadTextureMipAsync(nint dstTextureObj, uint mipLevel, uint slice,
+                                       int mipW, int mipH,
+                                       byte[] srcBytes, int srcOffset, int srcRowBytes, int srcRowCount) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || dstTextureObj == (nint)0 || srcBytes == null
+            || mipW <= 0 || mipH <= 0 || srcRowBytes <= 0 || srcRowCount <= 0) {
+            return 0UL;
+        }
+        int pitch = AlignRowPitch(srcRowBytes);
+        long pitchedBytes = (long)pitch * (long)srcRowCount;
+        if (pitchedBytes <= 0L || pitchedBytes > this.stagingSlotBytes) { return 0UL; }
+        long srcNeed = (long)srcOffset + (long)srcRowBytes * (long)srcRowCount;
+        if (srcOffset < 0 || srcNeed > (long)srcBytes.Length) { return 0UL; }
+
+        nint stgObj = this.mtl.GetBufferObj(this.stagingBuf);
+        nint stgPtr = this.mtl.MappedPointerUnsynced(this.stagingBuf);
+        if (stgObj == (nint)0 || stgPtr == (nint)0) { return 0UL; }
+
+        int slot = this.AcquireSlot();
+        long stgOff = (long)slot * this.stagingSlotBytes;
+        nint slotBase = stgPtr + (nint)stgOff;
+        if (pitch == srcRowBytes) {
+            for (int i = 0; i < (int)pitchedBytes; i = i + 1) {
+                NativeMemory.Write<byte>(slotBase + (nint)i, srcBytes[srcOffset + i]);
+            }
+        } else {
+            NativeMemory.Fill(slotBase, 0, pitchedBytes);
+            for (int r = 0; r < srcRowCount; r = r + 1) {
+                nint dstRow = slotBase + (nint)((long)r * (long)pitch);
+                int sRow = srcOffset + r * srcRowBytes;
+                for (int b = 0; b < srcRowBytes; b = b + 1) {
+                    NativeMemory.Write<byte>(dstRow + (nint)b, srcBytes[sRow + b]);
+                }
+            }
+        }
+
+        NativeMemory.Write<ulong>(this.originSizeBuf + (nint)0,  0UL);
+        NativeMemory.Write<ulong>(this.originSizeBuf + (nint)8,  0UL);
+        NativeMemory.Write<ulong>(this.originSizeBuf + (nint)16, 0UL);
+        NativeMemory.Write<ulong>(this.originSizeBuf + (nint)24, (ulong)mipW);
+        NativeMemory.Write<ulong>(this.originSizeBuf + (nint)32, (ulong)mipH);
+        NativeMemory.Write<ulong>(this.originSizeBuf + (nint)40, 1UL);
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        ulong target = 0UL;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.copyQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                nint blit = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
+                if (blit != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, blit, selCopyBufToTex,
+                        stgObj, (ulong)stgOff, (ulong)pitch, (ulong)pitchedBytes,
+                        this.originSizeBuf + (nint)24,
+                        dstTextureObj, (ulong)slice, (ulong)mipLevel,
+                        this.originSizeBuf);
+                    NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
+                    target = this.SignalAndCommitSlot(slot, cb);
+                }
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        if (target != 0UL) {
+            this.totalBytesUploaded = this.totalBytesUploaded + (long)srcRowBytes * (long)srcRowCount;
+            this.totalSubmissions = this.totalSubmissions + 1L;
+        }
+        return target;
+#else
+        return 0UL;
+#endif
+    }
+
+    // 非阻塞查询指定异步拷贝批次是否已在 GPU 硬件端完成。
+    public bool IsComplete(ulong eventValue) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || eventValue == 0UL) { return true; }
+        if (this.sharedEvent != (nint)0 && selSignaledValue != (nint)0) {
+            ulong done = NativeMemory.Invoke<ulong>(fnSend, this.sharedEvent, selSignaledValue);
+            return done >= eventValue;
+        }
+        return false;
+#else
+        return true;
+#endif
+    }
+
+    // GPU-to-GPU 零 CPU 停顿同步：在主图形 MTLCommandQueue 编码 MTLSharedEvent 等待屏障。
+    public bool GraphicsWaitOnCopy(ulong copyEventValue) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || copyEventValue == 0UL || this.mtl == null || this.mtl.RawCommandQueue == (nint)0) {
+            return false;
+        }
+        if (this.sharedEvent == (nint)0 || selEncodeWaitEvent == (nint)0) {
+            this.WaitForCopy(copyEventValue);
+            return true;
+        }
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        bool ok = false;
+        try {
+            nint gfxCb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (gfxCb != (nint)0) {
+                NativeMemory.InvokeVoid(fnSend, gfxCb, selEncodeWaitEvent, this.sharedEvent, copyEventValue);
+                NativeMemory.InvokeVoid(fnSend, gfxCb, selCommit);
+                this.mtl.NoteSubmitted(gfxCb);
+                ok = true;
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    // GPU-to-GPU 零 CPU 停顿同步并在同一主图形 CommandBuffer 中录制后续渲染指令（对齐 Vulkan SubmitGraphicsWaitingOnCopy）。
+    public bool SubmitGraphicsWaitingOnCopy(Action<nint> recordGraphics, ulong copyEventValue) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || recordGraphics == null || this.mtl == null || this.mtl.RawCommandQueue == (nint)0) {
+            return false;
+        }
+        if (copyEventValue != 0UL && (this.sharedEvent == (nint)0 || selEncodeWaitEvent == (nint)0)) {
+            this.WaitForCopy(copyEventValue);
+        }
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        bool ok = false;
+        try {
+            nint gfxCb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (gfxCb != (nint)0) {
+                if (copyEventValue != 0UL && this.sharedEvent != (nint)0 && selEncodeWaitEvent != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, gfxCb, selEncodeWaitEvent, this.sharedEvent, copyEventValue);
+                }
+                recordGraphics(gfxCb);
+                NativeMemory.InvokeVoid(fnSend, gfxCb, selCommit);
+                this.mtl.NoteSubmitted(gfxCb);
+                ok = true;
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    public void WaitForCopy(ulong target) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || target == 0UL) { return; }
+        if (this.IsComplete(target)) { return; }
+        if (this.slotPendingCbs != null && this.slotEventVals != null) {
+            for (int i = 0; i < RingSlots; i = i + 1) {
+                if (this.slotPendingCbs[i] != (nint)0 && this.slotEventVals[i] >= target) {
+                    nint cb = this.slotPendingCbs[i];
+                    this.slotPendingCbs[i] = (nint)0;
+                    NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+                    NativeMemory.InvokeVoid(fnSend, cb, selRelease);
+                    if (this.IsComplete(target)) { return; }
+                }
+            }
+        }
+        this.WaitIdle();
+#endif
+    }
+
+    public void WaitIdle() {
+#if (MACOS || IOS) && ARM64
+        if (this.slotPendingCbs == null) { return; }
+        for (int i = 0; i < RingSlots; i = i + 1) {
+            nint cb = this.slotPendingCbs[i];
+            if (cb != (nint)0) {
+                this.slotPendingCbs[i] = (nint)0;
+                NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+                NativeMemory.InvokeVoid(fnSend, cb, selRelease);
+            }
+        }
+#endif
+    }
+
+#if (MACOS || IOS) && ARM64
+    private int AcquireSlot() {
+        int slot = this.cursor;
+        this.cursor = (slot + 1) % RingSlots;
+        nint prevCb = this.slotPendingCbs[slot];
+        if (prevCb != (nint)0) {
+            this.slotPendingCbs[slot] = (nint)0;
+            if (!this.IsComplete(this.slotEventVals[slot])) {
+                NativeMemory.InvokeVoid(fnSend, prevCb, selWaitCompleted);
+            }
+            NativeMemory.InvokeVoid(fnSend, prevCb, selRelease);
+        }
+        return slot;
+    }
+
+    private ulong SignalAndCommitSlot(int slot, nint cb) {
+        this.copyEventVal = this.copyEventVal + 1UL;
+        ulong target = this.copyEventVal;
+        if (this.sharedEvent != (nint)0 && selEncodeSignalEvent != (nint)0) {
+            NativeMemory.InvokeVoid(fnSend, cb, selEncodeSignalEvent, this.sharedEvent, target);
+        }
+        NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+        this.slotPendingCbs[slot] = cb;
+        this.slotEventVals[slot] = target;
+        NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+        return target;
+    }
+#endif
+
+    public void Dispose() {
+        this.WaitIdle();
+        if (this.stagingBuf != 0L && this.mtl != null && this.mtl.IsReady) {
+            this.mtl.DestroyBuffer(this.stagingBuf);
+            this.stagingBuf = 0L;
+        }
+        if (this.originSizeBuf != (nint)0) {
+            NativeMemory.Free(this.originSizeBuf);
+            this.originSizeBuf = (nint)0;
+        }
+#if (MACOS || IOS) && ARM64
+        if (this.sharedEvent != (nint)0) {
+            NativeMemory.InvokeVoid(fnSend, this.sharedEvent, selRelease);
+            this.sharedEvent = (nint)0;
+        }
+        if (this.copyQueue != (nint)0) {
+            NativeMemory.InvokeVoid(fnSend, this.copyQueue, selRelease);
+            this.copyQueue = (nint)0;
+        }
+#endif
+        this.slotPendingCbs = null;
+        this.slotEventVals = null;
+        this.stagingSlotBytes = 0L;
+        this.ready = false;
+    }
+}

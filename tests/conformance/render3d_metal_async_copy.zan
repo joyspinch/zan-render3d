@@ -1,0 +1,113 @@
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Universal;
+
+namespace Render3DMetalAsyncCopyTest;
+
+public class Program {
+    public static int Main() {
+        // 1) 对齐与槽位容量契约校验
+        if (MetalAsyncCopyQueue3D.AlignSlotBytes(1024L) != 65536L) { return 1; }
+        if (MetalAsyncCopyQueue3D.AlignSlotBytes(MetalAsyncCopyQueue3D.DefaultStagingBytes) < 5L * 1024L * 1024L) { return 2; }
+        if ((MetalAsyncCopyQueue3D.AlignSlotBytes(1000000L) & 65535L) != 0L) { return 3; }
+        if (MetalAsyncCopyQueue3D.AlignRowPitch(0) != 0) { return 4; }
+        if (MetalAsyncCopyQueue3D.AlignRowPitch(1) != 256) { return 5; }
+        if (MetalAsyncCopyQueue3D.AlignRowPitch(256) != 256) { return 6; }
+        if (MetalAsyncCopyQueue3D.AlignRowPitch(257) != 512) { return 7; }
+
+        // 2) 空设备与未初始化护栏 + 幂等 Dispose
+        MetalAsyncCopyQueue3D nullQ = new MetalAsyncCopyQueue3D(null);
+        if (nullQ.IsReady) { nullQ.Dispose(); return 8; }
+        if (nullQ.IsDedicatedHardwareQueue) { nullQ.Dispose(); return 9; }
+        if (nullQ.Initialize()) { nullQ.Dispose(); return 10; }
+        if (nullQ.UploadBufferAsync(1L, 0L, (nint)16, 64L) != 0UL) { nullQ.Dispose(); return 11; }
+        if (nullQ.UploadTextureMipAsync((nint)16, 0u, 0u, 4, 4, new byte[64], 0, 16, 4) != 0UL) { nullQ.Dispose(); return 12; }
+        if (!nullQ.IsComplete(0UL)) { nullQ.Dispose(); return 13; }
+        if (nullQ.GraphicsWaitOnCopy(1UL)) { nullQ.Dispose(); return 14; }
+        nullQ.WaitForCopy(1UL);
+        nullQ.WaitIdle();
+        nullQ.Dispose();
+        nullQ.Dispose();
+
+        // 3) 真实 Metal 设备路径（存在硬件 GPU 时验证独立队列、环形上传回绕、MTLSharedEvent 同步与字节回读一致性）
+        MetalDevice3D dev = new MetalDevice3D();
+        if (dev.Initialize()) {
+            MetalAsyncCopyQueue3D q = new MetalAsyncCopyQueue3D(dev);
+            if (!q.Initialize(3L * 65536L)) { q.Dispose(); dev.Dispose(); return 15; }
+            if (!q.IsReady || !q.IsDedicatedHardwareQueue) { q.Dispose(); dev.Dispose(); return 16; }
+            if (q.StagingRingBytes != 3L * 65536L || q.MaxSingleUploadBytes != 65536L) { q.Dispose(); dev.Dispose(); return 17; }
+
+            long dstBuf = dev.CreateBuffer(1024L, GpuBufferUsage3D.Readback);
+            if (dstBuf == 0L) { q.Dispose(); dev.Dispose(); return 18; }
+            nint srcMem = NativeMemory.Alloc(256L);
+            nint rbMem = NativeMemory.Alloc(256L);
+            if (srcMem == (nint)0 || rbMem == (nint)0) {
+                if (srcMem != (nint)0) { NativeMemory.Free(srcMem); }
+                if (rbMem != (nint)0) { NativeMemory.Free(rbMem); }
+                dev.DestroyBuffer(dstBuf);
+                q.Dispose();
+                dev.Dispose();
+                return 19;
+            }
+            for (int i = 0; i < 256; i = i + 1) { NativeMemory.Write<byte>(srcMem + (nint)i, (byte)((i * 7 + 13) & 255)); }
+
+            // 连续提交 4 次（超过 3 槽触发环形回绕复用）
+            ulong ev = 0UL;
+            for (int k = 0; k < 4; k = k + 1) {
+                ev = q.UploadBufferAsync(dstBuf, (long)(k * 256), srcMem, 256L);
+                if (ev == 0UL) {
+                    NativeMemory.Free(srcMem); NativeMemory.Free(rbMem);
+                    dev.DestroyBuffer(dstBuf); q.Dispose(); dev.Dispose();
+                    return 20;
+                }
+            }
+            if (!q.GraphicsWaitOnCopy(ev)) {
+                NativeMemory.Free(srcMem); NativeMemory.Free(rbMem);
+                dev.DestroyBuffer(dstBuf); q.Dispose(); dev.Dispose();
+                return 21;
+            }
+            q.WaitForCopy(ev);
+            if (!q.IsComplete(ev) || q.TotalCopySubmissions != 4L || q.TotalBytesUploaded != 1024L) {
+                NativeMemory.Free(srcMem); NativeMemory.Free(rbMem);
+                dev.DestroyBuffer(dstBuf); q.Dispose(); dev.Dispose();
+                return 22;
+            }
+            if (!dev.ReadbackBuffer(dstBuf, rbMem, 256L, 768L)) {
+                NativeMemory.Free(srcMem); NativeMemory.Free(rbMem);
+                dev.DestroyBuffer(dstBuf); q.Dispose(); dev.Dispose();
+                return 23;
+            }
+            for (int i = 0; i < 256; i = i + 1) {
+                if (NativeMemory.Read<byte>(rbMem + (nint)i) != (byte)((i * 7 + 13) & 255)) {
+                    NativeMemory.Free(srcMem); NativeMemory.Free(rbMem);
+                    dev.DestroyBuffer(dstBuf); q.Dispose(); dev.Dispose();
+                    return 24;
+                }
+            }
+            NativeMemory.Free(srcMem);
+            NativeMemory.Free(rbMem);
+            dev.DestroyBuffer(dstBuf);
+            q.Dispose();
+            q.Dispose();
+            dev.Dispose();
+        } else {
+            dev.Dispose();
+        }
+
+        // 4) UniversalMasterRenderer3D.EnableAsyncCopyQueue 端到端闭环
+        UniversalMasterRenderer3D r = new UniversalMasterRenderer3D();
+        if (!r.InitializeAuto(64, 64, 256, 16)) { r.Dispose(); return 25; }
+        bool enabled = r.EnableAsyncCopyQueue(MetalAsyncCopyQueue3D.DefaultStagingBytes);
+        if (r.ActiveBackend == GpuBackendKind3D.Metal || r.ActiveBackend == GpuBackendKind3D.Direct3D12 || r.ActiveBackend == GpuBackendKind3D.Vulkan) {
+            if (!enabled || !r.AsyncCopyQueueReady) { r.Dispose(); return 26; }
+        } else {
+            if (enabled || r.AsyncCopyQueueReady) { r.Dispose(); return 27; }
+        }
+        r.Dispose();
+
+        Console.WriteLine("METAL_ASYNC_COPY_OK");
+        return 0;
+    }
+}

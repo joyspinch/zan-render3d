@@ -173,6 +173,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     private MetalPostProcess3D mtlPost;
     private MetalPostConfig3D reuseMetalPost;
     private MetalMeshletCuller3D mtlMeshletCuller;
+    private MetalAsyncCopyQueue3D mtlAsyncCopy;
 
     private SoftRaster3D softRaster;
 
@@ -270,7 +271,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         }
     }
     public bool VectorPath2DReady { get { return this.d3dVector2D != null && this.d3dVector2D.IsReady; } }
-    public bool AsyncCopyQueueReady { get { return (this.d3dAsyncCopy != null && this.d3dAsyncCopy.IsReady) || (this.vkAsyncCopy != null && this.vkAsyncCopy.IsReady); } }
+    public bool AsyncCopyQueueReady { get { return (this.d3dAsyncCopy != null && this.d3dAsyncCopy.IsReady) || (this.vkAsyncCopy != null && this.vkAsyncCopy.IsReady) || (this.mtlAsyncCopy != null && this.mtlAsyncCopy.IsReady); } }
     public bool SwapchainVrrActive {
         get {
             if (this.d3dSwap != null && this.d3dSwap.IsReady) { return this.d3dSwap.VrrTearingActive; }
@@ -1559,7 +1560,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         return true;
     }
 
-    // 按需启用独立硬件 DMA 异步拷贝队列（D3D12 COPY 队列 / Vulkan TRANSFER 队列）。
+    // 按需启用独立硬件 DMA 异步拷贝队列（D3D12 COPY / Vulkan TRANSFER / Apple Metal 独立 Blit 队列）。
     public bool EnableAsyncCopyQueue(long stagingRingBytes) {
         if (!this.ready) { return false; }
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
@@ -1577,6 +1578,15 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             VulkanAsyncCopyQueue3D q = new VulkanAsyncCopyQueue3D(this.vkDev);
             if (!q.Initialize(stagingRingBytes)) { q.Dispose(); return false; }
             this.vkAsyncCopy = q;
+            return true;
+        }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null) {
+            if (this.mtlAsyncCopy != null && this.mtlAsyncCopy.IsReady) { return true; }
+            MetalAsyncCopyQueue3D q = new MetalAsyncCopyQueue3D(this.mtlDev);
+            if (!q.Initialize(stagingRingBytes)) { q.Dispose(); return false; }
+            this.mtlAsyncCopy = q;
             return true;
         }
 #endif
@@ -1928,6 +1938,9 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
 #endif
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
         if (this.d3dDev != null) { this.d3dDev.Dispose(); this.d3dDev = null; }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.mtlAsyncCopy != null) { this.mtlAsyncCopy.Dispose(); this.mtlAsyncCopy = null; }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.mtlMeshletCuller != null) { this.mtlMeshletCuller.Dispose(); this.mtlMeshletCuller = null; }
