@@ -1,0 +1,290 @@
+// VulkanVectorPath2D.zan: 纯 Zan Vulkan 1.2 原生 2-Pass GPU Compute 矢量路径光栅化器（16× SSAA，100% 纯 Zan SPIR-V 1.0，零 C 胶水）。
+//
+// 与 D3D12VectorPath2D / MetalVectorPath2D 1:1 齐平：
+//   - Pass 1 (CSBinPathsToTiles, 8×8×1): 16×16 屏幕瓦片无原子包围盒分箱；
+//   - Pass 2 (CSRasterizeVectorTiles, 16×16×1): 4×4 RGSS 16× SSAA 精确解析绕数求值与多层 Alpha 合成；
+//   - 支持零拷贝 PresentToSwapchain 与可选 GPU->CPU 回读。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.Vulkan.Shaders;
+
+namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+public sealed class VulkanVectorPath2D : IDisposable {
+    private const int TileSize = 16;
+    private const int MaxPathsPerTile = 64;
+    private const long UboBytes = 64L;
+
+    private VulkanDevice3D dev;
+    private bool ready;
+    private int width;
+    private int height;
+    private int tilesX;
+    private int tilesY;
+    private int maxPaths;
+    private int maxSegs;
+
+    private long uboBuf;
+    private long pathBuf;
+    private long segBuf;
+    private long tileCountBuf;
+    private long tileListBuf;
+    private long readbackBuf;
+
+    private ulong outImg;
+    private ulong outMem;
+    private ulong outView;
+
+    private ulong dslBin; private ulong plBin; private ulong pipeBin; private ulong dsBin;
+    private ulong dslRast; private ulong plRast; private ulong pipeRast; private ulong dsRast;
+    private ulong descPool;
+
+    public VulkanVectorPath2D(VulkanDevice3D device) {
+        this.dev = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int Width { get { return this.width; } }
+    public int Height { get { return this.height; } }
+    public int TilesX { get { return this.tilesX; } }
+    public int TilesY { get { return this.tilesY; } }
+    public ulong OutputImage { get { return this.outImg; } }
+    public ulong OutputImageView { get { return this.outView; } }
+
+    public bool Initialize(int targetWidth, int targetHeight, int capacityPaths, int capacitySegments) {
+        if (this.ready) { return true; }
+        if (this.dev == null || !this.dev.IsReady || !this.dev.HasComputeImageProcs || !this.dev.SupportsStorageRgba8
+            || targetWidth <= 0 || targetHeight <= 0) {
+            return false;
+        }
+        this.width = targetWidth;
+        this.height = targetHeight;
+        this.tilesX = (targetWidth + TileSize - 1) / TileSize;
+        this.tilesY = (targetHeight + TileSize - 1) / TileSize;
+        this.maxPaths = capacityPaths >= 16 ? capacityPaths : 512;
+        this.maxSegs = capacitySegments >= 64 ? capacitySegments : 16384;
+
+        int totalTiles = this.tilesX * this.tilesY;
+        long pathBytes = (long)this.maxPaths * (long)VectorPathScene2D.PathStrideBytes;
+        long segBytes = (long)this.maxSegs * (long)VectorPathScene2D.SegStrideBytes;
+        long tcBytes = (long)totalTiles * 4L;
+        long tlBytes = (long)totalTiles * (long)MaxPathsPerTile * 4L;
+
+        this.uboBuf = this.dev.CreateBuffer(UboBytes, GpuBufferUsage3D.Upload | GpuBufferUsage3D.Uniform);
+        this.pathBuf = this.dev.CreateBuffer(pathBytes, GpuBufferUsage3D.Upload | GpuBufferUsage3D.Storage);
+        this.segBuf = this.dev.CreateBuffer(segBytes, GpuBufferUsage3D.Upload | GpuBufferUsage3D.Storage);
+        this.tileCountBuf = this.dev.CreateBuffer(tcBytes, GpuBufferUsage3D.DeviceLocal | GpuBufferUsage3D.Storage);
+        this.tileListBuf = this.dev.CreateBuffer(tlBytes, GpuBufferUsage3D.DeviceLocal | GpuBufferUsage3D.Storage);
+        if (this.uboBuf == 0L || this.pathBuf == 0L || this.segBuf == 0L
+            || this.tileCountBuf == 0L || this.tileListBuf == 0L) {
+            this.Dispose(); return false;
+        }
+
+        if (!this.dev.CreateImage2D(this.width, this.height, 37u, 0x0Du, 1u, out this.outImg, out this.outMem, out this.outView)) {
+            this.Dispose(); return false;
+        }
+
+        this.dslBin = this.dev.CreateSequentialDescSetLayout(new uint[] { 6u, 7u, 7u, 7u }, 0x20u);
+        this.dslRast = this.dev.CreateSequentialDescSetLayout(new uint[] { 6u, 7u, 7u, 7u, 7u, 3u }, 0x20u);
+        if (this.dslBin == 0UL || this.dslRast == 0UL) { this.Dispose(); return false; }
+
+        this.plBin = this.dev.CreatePipelineLayout(this.dslBin, 0u, 0u);
+        this.plRast = this.dev.CreatePipelineLayout(this.dslRast, 0u, 0u);
+        if (this.plBin == 0UL || this.plRast == 0UL) { this.Dispose(); return false; }
+
+        this.descPool = this.dev.CreateDescPool(
+            2u, 0u,
+            new uint[] { 6u, 7u, 3u },
+            new uint[] { 2u, 7u, 1u });
+        if (this.descPool == 0UL) { this.Dispose(); return false; }
+
+        this.dsBin = this.dev.AllocDescSet(this.descPool, this.dslBin);
+        this.dsRast = this.dev.AllocDescSet(this.descPool, this.dslRast);
+        if (this.dsBin == 0UL || this.dsRast == 0UL) { this.Dispose(); return false; }
+
+        ulong vkUbo = this.dev.GetVkBufferHandle(this.uboBuf);
+        ulong vkPath = this.dev.GetVkBufferHandle(this.pathBuf);
+        ulong vkSeg = this.dev.GetVkBufferHandle(this.segBuf);
+        ulong vkTc = this.dev.GetVkBufferHandle(this.tileCountBuf);
+        ulong vkTl = this.dev.GetVkBufferHandle(this.tileListBuf);
+
+        this.dev.UpdateSingleBufferDesc(this.dsBin, 0u, 6u, vkUbo, (ulong)UboBytes);
+        this.dev.UpdateSingleBufferDesc(this.dsBin, 1u, 7u, vkPath, (ulong)pathBytes);
+        this.dev.UpdateSingleBufferDesc(this.dsBin, 2u, 7u, vkTc, (ulong)tcBytes);
+        this.dev.UpdateSingleBufferDesc(this.dsBin, 3u, 7u, vkTl, (ulong)tlBytes);
+
+        this.dev.UpdateSingleBufferDesc(this.dsRast, 0u, 6u, vkUbo, (ulong)UboBytes);
+        this.dev.UpdateSingleBufferDesc(this.dsRast, 1u, 7u, vkPath, (ulong)pathBytes);
+        this.dev.UpdateSingleBufferDesc(this.dsRast, 2u, 7u, vkSeg, (ulong)segBytes);
+        this.dev.UpdateSingleBufferDesc(this.dsRast, 3u, 7u, vkTc, (ulong)tcBytes);
+        this.dev.UpdateSingleBufferDesc(this.dsRast, 4u, 7u, vkTl, (ulong)tlBytes);
+        this.dev.UpdateSingleImageDesc(this.dsRast, 5u, 3u, 0UL, this.outView, 1u);
+
+        ulong smBin = this.dev.CreateShaderModule(VulkanVectorPathShaders2D.BuildBinPathsSpirv());
+        ulong smRast = this.dev.CreateShaderModule(VulkanVectorPathShaders2D.BuildRasterizeTilesSpirv());
+        if (smBin == 0UL || smRast == 0UL) {
+            this.dev.DestroyShaderModule(ref smRast);
+            this.dev.DestroyShaderModule(ref smBin);
+            this.Dispose(); return false;
+        }
+        this.pipeBin = this.dev.CreateComputePipeline(smBin, this.plBin);
+        this.pipeRast = this.dev.CreateComputePipeline(smRast, this.plRast);
+        this.dev.DestroyShaderModule(ref smRast);
+        this.dev.DestroyShaderModule(ref smBin);
+        if (this.pipeBin == 0UL || this.pipeRast == 0UL) { this.Dispose(); return false; }
+
+        this.ready = true;
+        return true;
+    }
+
+    public bool Rasterize(VectorPathScene2D scene, float bgR, float bgG, float bgB, float bgA, bool copyToReadback) {
+        if (!this.ready || scene == null) { return false; }
+        scene.EndPath();
+        int pCnt = scene.PathCount;
+        int sCnt = scene.SegmentCount;
+        if (pCnt > this.maxPaths || sCnt > this.maxSegs) { return false; }
+
+        if (pCnt > 0 && sCnt > 0) {
+            long pBytes = (long)pCnt * (long)VectorPathScene2D.PathStrideBytes;
+            long sBytes = (long)sCnt * (long)VectorPathScene2D.SegStrideBytes;
+            nint pTmp = NativeMemory.Alloc(pBytes);
+            nint sTmp = NativeMemory.Alloc(sBytes);
+            if (pTmp == (nint)0 || sTmp == (nint)0) {
+                if (sTmp != (nint)0) { NativeMemory.Free(sTmp); }
+                if (pTmp != (nint)0) { NativeMemory.Free(pTmp); }
+                return false;
+            }
+            scene.PackToNative(pTmp, sTmp);
+            bool upOk = this.dev.UploadBuffer(this.pathBuf, pTmp, pBytes, 0L)
+                     && this.dev.UploadBuffer(this.segBuf, sTmp, sBytes, 0L);
+            NativeMemory.Free(sTmp);
+            NativeMemory.Free(pTmp);
+            if (!upOk) { return false; }
+        }
+
+        nint ubo = NativeMemory.Alloc(UboBytes);
+        if (ubo == (nint)0) { return false; }
+        NativeMemory.Fill(ubo, 0, UboBytes);
+        NativeMemory.At<float>(ubo, 0L)  = bgR;
+        NativeMemory.At<float>(ubo, 1L)  = bgG;
+        NativeMemory.At<float>(ubo, 2L)  = bgB;
+        NativeMemory.At<float>(ubo, 3L)  = bgA;
+        NativeMemory.At<float>(ubo, 4L)  = (float)this.width;
+        NativeMemory.At<float>(ubo, 5L)  = (float)this.height;
+        NativeMemory.At<float>(ubo, 6L)  = (float)this.tilesX;
+        NativeMemory.At<float>(ubo, 7L)  = (float)this.tilesY;
+        NativeMemory.At<float>(ubo, 8L)  = (float)pCnt;
+        NativeMemory.At<float>(ubo, 9L)  = (float)sCnt;
+        NativeMemory.At<float>(ubo, 10L) = (float)MaxPathsPerTile;
+        bool uboOk = this.dev.UploadBuffer(this.uboBuf, ubo, UboBytes, 0L);
+        NativeMemory.Free(ubo);
+        if (!uboOk) { return false; }
+
+        ulong rbVk = 0UL;
+        if (copyToReadback) {
+            rbVk = this.dev.EnsureReadbackVkBuffer(ref this.readbackBuf, this.width, this.height);
+            if (rbVk == 0UL) { return false; }
+        }
+
+        nint dsPtrs = NativeMemory.Alloc(16);
+        nint mb24 = NativeMemory.Alloc(24);
+        nint bar = NativeMemory.Alloc(72);
+        nint copyReg = NativeMemory.Alloc(56);
+        bool ok = false;
+        try {
+            if (dsPtrs == (nint)0 || mb24 == (nint)0 || bar == (nint)0 || copyReg == (nint)0) { return false; }
+            NativeMemory.Write<ulong>(dsPtrs + (nint)0, this.dsBin);
+            NativeMemory.Write<ulong>(dsPtrs + (nint)8, this.dsRast);
+            NativeMemory.Fill(copyReg, 0, 56);
+            NativeMemory.Write<uint>(copyReg + (nint)16, 1u);
+            NativeMemory.Write<uint>(copyReg + (nint)28, 1u);
+            NativeMemory.Write<uint>(copyReg + (nint)44, (uint)this.width);
+            NativeMemory.Write<uint>(copyReg + (nint)48, (uint)this.height);
+            NativeMemory.Write<uint>(copyReg + (nint)52, 1u);
+
+            uint gxBin = (uint)((this.tilesX + 7) / 8);
+            uint gyBin = (uint)((this.tilesY + 7) / 8);
+            uint gxRast = (uint)this.tilesX;
+            uint gyRast = (uint)this.tilesY;
+
+            ok = this.dev.SubmitCommandInternal(() => {
+                nint cmd = this.dev.RawCommandBuffer;
+                // Pass 1: Tile Binning
+                NativeMemory.InvokeVoid(this.dev.FnCmdBindPipeline, cmd, 1u, this.pipeBin);
+                NativeMemory.InvokeVoid(this.dev.FnCmdBindDescriptorSets, cmd, 1u, this.plBin, 0u, 1u, dsPtrs + (nint)0, 0u, (nint)0);
+                NativeMemory.InvokeVoid(this.dev.FnCmdDispatch, cmd, gxBin, gyBin, 1u);
+
+                this.dev.EmitMemoryBarrier(cmd, mb24, 0x40u, 0x20u, 0x0800u, 0x0800u);
+                this.dev.EmitImageBarrier(cmd, bar, this.outImg, 0u, 1u, 0u, 0x40u, 0x0001u, 0x0800u);
+
+                // Pass 2: 16× SSAA Tile Rasterization
+                NativeMemory.InvokeVoid(this.dev.FnCmdBindPipeline, cmd, 1u, this.pipeRast);
+                NativeMemory.InvokeVoid(this.dev.FnCmdBindDescriptorSets, cmd, 1u, this.plRast, 0u, 1u, dsPtrs + (nint)8, 0u, (nint)0);
+                NativeMemory.InvokeVoid(this.dev.FnCmdDispatch, cmd, gxRast, gyRast, 1u);
+
+                this.dev.EmitImageBarrier(cmd, bar, this.outImg, 1u, 6u, 0x40u, 0x0800u, 0x0800u, 0x1000u);
+                if (copyToReadback && rbVk != 0UL) {
+                    NativeMemory.InvokeVoid(this.dev.FnCmdCopyImageToBuffer, cmd, this.outImg, 6u, rbVk, 1u, copyReg);
+                }
+            });
+        } finally {
+            if (copyReg != (nint)0) { NativeMemory.Free(copyReg); }
+            if (bar != (nint)0) { NativeMemory.Free(bar); }
+            if (mb24 != (nint)0) { NativeMemory.Free(mb24); }
+            if (dsPtrs != (nint)0) { NativeMemory.Free(dsPtrs); }
+        }
+        return ok;
+    }
+
+    public bool PresentToSwapchain(VulkanSwapchain3D swapchain) {
+        if (!this.ready || swapchain == null || !swapchain.IsReady || this.outImg == 0UL) { return false; }
+        return swapchain.PresentFromImage(this.outImg, this.width, this.height);
+    }
+
+    public bool ReadbackRgba8(byte[] dstRgba) {
+        if (!this.ready || this.readbackBuf == 0L || dstRgba == null) { return false; }
+        long bytes = (long)this.width * (long)this.height * 4L;
+        if ((long)dstRgba.Length < bytes) { return false; }
+        nint tmp = NativeMemory.Alloc(bytes);
+        if (tmp == (nint)0) { return false; }
+        try {
+            if (!this.dev.ReadbackBuffer(this.readbackBuf, tmp, bytes, 0L)) { return false; }
+            for (int i = 0; i < (int)bytes; i = i + 1) { dstRgba[i] = NativeMemory.At<byte>(tmp, (long)i); }
+            return true;
+        } finally {
+            NativeMemory.Free(tmp);
+        }
+    }
+
+    public bool ReadbackRgba8Ptr(nint dstRgbaPtr) {
+        if (!this.ready || this.readbackBuf == 0L || dstRgbaPtr == (nint)0) { return false; }
+        return this.dev.ReadbackBuffer(this.readbackBuf, dstRgbaPtr, (long)this.width * (long)this.height * 4L, 0L);
+    }
+
+    public void Dispose() {
+        if (this.dev != null && this.dev.IsReady) {
+            this.dev.WaitIdle();
+            this.dev.DestroyPipeline(ref this.pipeRast);
+            this.dev.DestroyPipeline(ref this.pipeBin);
+            this.dev.DestroyPipelineLayout(ref this.plRast);
+            this.dev.DestroyPipelineLayout(ref this.plBin);
+            this.dev.DestroyDescPool(ref this.descPool);
+            this.dev.DestroyDescSetLayout(ref this.dslRast);
+            this.dev.DestroyDescSetLayout(ref this.dslBin);
+            this.dev.DestroyImageTriple(ref this.outImg, ref this.outMem, ref this.outView);
+            if (this.readbackBuf != 0L)  { this.dev.DestroyBuffer(this.readbackBuf);  this.readbackBuf = 0L; }
+            if (this.tileListBuf != 0L)  { this.dev.DestroyBuffer(this.tileListBuf);  this.tileListBuf = 0L; }
+            if (this.tileCountBuf != 0L) { this.dev.DestroyBuffer(this.tileCountBuf); this.tileCountBuf = 0L; }
+            if (this.segBuf != 0L)       { this.dev.DestroyBuffer(this.segBuf);       this.segBuf = 0L; }
+            if (this.pathBuf != 0L)      { this.dev.DestroyBuffer(this.pathBuf);      this.pathBuf = 0L; }
+            if (this.uboBuf != 0L)       { this.dev.DestroyBuffer(this.uboBuf);       this.uboBuf = 0L; }
+        }
+        this.dsBin = 0UL;
+        this.dsRast = 0UL;
+        this.ready = false;
+    }
+}

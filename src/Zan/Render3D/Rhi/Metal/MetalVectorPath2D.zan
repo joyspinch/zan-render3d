@@ -1,0 +1,481 @@
+// MetalVectorPath2D.zan: 纯 Zan Apple Metal 2.x/3.x 原生 2-Pass GPU Compute 矢量路径光栅化器（16× SSAA 精确解析抗锯齿，零 C 胶水）。
+//
+// 与 D3D12VectorPath2D / VulkanVectorPath2D 1:1 齐平：
+//   - Pass 1 (CSBinPathsToTiles, 8×8×1): 无原子竞争将矢量路径按包围盒分箱至 16×16 屏幕瓦片；
+//   - Pass 2 (CSRasterizeVectorTiles, 16×16×1): 每像素 4×4 RGSS（16× SSAA）精确绕数求值（Non-Zero / Even-Odd）与多层 Alpha 合成。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+public sealed class MetalVectorPath2D : IDisposable {
+    private const int TileSize = 16;
+    private const int MaxPathsPerTile = 64;
+    private const ulong MtlPixelFormatRgba8Unorm = 70UL;
+
+    private MetalDevice3D mtl;
+    private int width;
+    private int height;
+    private int tilesX;
+    private int tilesY;
+    private int maxPaths;
+    private int maxSegs;
+    private bool ready;
+
+    private nint library;
+    private nint psoBin;
+    private nint psoRaster;
+    private nint outTex;
+
+    private long cbBuf;
+    private long pathBuf;
+    private long segBuf;
+    private long tileCountBuf;
+    private long tileListBuf;
+    private long readbackBuf;
+    // 144B MTLSize/MTLOrigin:
+    // +0 binGrid, +24 tg8x8, +48 rastGrid, +72 tg16x16, +96 origin(0,0,0), +120 texSz
+    private nint sizeBuf;
+    private nint lastFence;
+
+#if (MACOS || IOS) && ARM64
+    private static bool selsLoaded;
+    private static nint fnSend;
+    private static nint fnGetClass;
+    private static nint fnSelReg;
+    private static nint fnPoolPush;
+    private static nint fnPoolPop;
+    private static nint clsNsString;
+    private static nint clsTexDesc;
+
+    private static nint selRelease;
+    private static nint selRetain;
+    private static nint selStringUtf8;
+    private static nint selNewLibSrc;
+    private static nint selNewFuncName;
+    private static nint selNewComputePso;
+    private static nint selTex2DDesc;
+    private static nint selSetUsage;
+    private static nint selSetStorageMode;
+    private static nint selNewTex;
+    private static nint selCmdBuffer;
+    private static nint selComputeEncoder;
+    private static nint selBlitEncoder;
+    private static nint selSetComputePso;
+    private static nint selSetBuffer;
+    private static nint selSetTexture;
+    private static nint selDispatchThreadgroups;
+    private static nint selCopyTexToBuf;
+    private static nint selEndEncoding;
+    private static nint selCommit;
+    private static nint selWaitCompleted;
+
+    private static nint RegSel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.Invoke<nint>(fnSelReg, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint GetCls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.Invoke<nint>(fnGetClass, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint MakeNsString(string text) {
+        nint p = Marshal.StringToHGlobalUtf8(text);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.Invoke<nint>(fnSend, clsNsString, selStringUtf8, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static bool LoadSelectors() {
+        if (selsLoaded) { return fnSend != (nint)0 && clsTexDesc != (nint)0; }
+        selsLoaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objc == (nint)0) { return false; }
+        fnSend = Interop.Symbol(objc, "objc_msgSend");
+        fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnSend == (nint)0 || fnGetClass == (nint)0 || fnSelReg == (nint)0) { return false; }
+        clsNsString = GetCls("NSString");
+        clsTexDesc = GetCls("MTLTextureDescriptor");
+        if (clsNsString == (nint)0 || clsTexDesc == (nint)0) { return false; }
+
+        selRelease = RegSel("release");
+        selRetain = RegSel("retain");
+        selStringUtf8 = RegSel("stringWithUTF8String:");
+        selNewLibSrc = RegSel("newLibraryWithSource:options:error:");
+        selNewFuncName = RegSel("newFunctionWithName:");
+        selNewComputePso = RegSel("newComputePipelineStateWithFunction:error:");
+        selTex2DDesc = RegSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
+        selSetUsage = RegSel("setUsage:");
+        selSetStorageMode = RegSel("setStorageMode:");
+        selNewTex = RegSel("newTextureWithDescriptor:");
+        selCmdBuffer = RegSel("commandBuffer");
+        selComputeEncoder = RegSel("computeCommandEncoder");
+        selBlitEncoder = RegSel("blitCommandEncoder");
+        selSetComputePso = RegSel("setComputePipelineState:");
+        selSetBuffer = RegSel("setBuffer:offset:atIndex:");
+        selSetTexture = RegSel("setTexture:atIndex:");
+        selDispatchThreadgroups = RegSel("dispatchThreadgroups:threadsPerThreadgroup:");
+        selCopyTexToBuf = RegSel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:");
+        selEndEncoding = RegSel("endEncoding");
+        selCommit = RegSel("commit");
+        selWaitCompleted = RegSel("waitUntilCompleted");
+        return true;
+    }
+
+    private nint CreateComputePso(nint dev, nint lib, string fnName) {
+        nint fn = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString(fnName));
+        if (fn == (nint)0) { return (nint)0; }
+        try {
+            nint err = (nint)0;
+            return NativeMemory.Invoke<nint>(fnSend, dev, selNewComputePso, fn, ref err);
+        } finally {
+            NativeMemory.InvokeVoid(fnSend, fn, selRelease);
+        }
+    }
+#endif
+
+    public MetalVectorPath2D(MetalDevice3D device) {
+        this.mtl = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int Width { get { return this.width; } }
+    public int Height { get { return this.height; } }
+    public int TilesX { get { return this.tilesX; } }
+    public int TilesY { get { return this.tilesY; } }
+    public nint OutputTextureObj { get { return this.outTex; } }
+
+    public static string BuildVectorMsl() {
+        return "#include <metal_stdlib>\n"
+             + "using namespace metal;\n"
+             + "struct VecCb {\n"
+             + "  float4 uBgColor;\n"
+             + "  uint4  uDims;\n"
+             + "  uint4  uCounts;\n"
+             + "};\n"
+             + "struct PathRec { float4 color; float4 bbox; uint4 meta; };\n"
+             + "kernel void CSBinPathsToTiles(constant VecCb& cb [[buffer(0)]],\n"
+             + "                              device const PathRec* gPaths [[buffer(1)]],\n"
+             + "                              device uint* gTileCounts [[buffer(2)]],\n"
+             + "                              device uint* gTileLists [[buffer(3)]],\n"
+             + "                              uint2 tid [[thread_position_in_grid]]) {\n"
+             + "  if (tid.x >= cb.uDims.z || tid.y >= cb.uDims.w) { return; }\n"
+             + "  uint tileIdx = tid.y * cb.uDims.z + tid.x;\n"
+             + "  float tx0 = float(tid.x * 16u); float ty0 = float(tid.y * 16u);\n"
+             + "  float tx1 = tx0 + 16.0; float ty1 = ty0 + 16.0;\n"
+             + "  uint baseOff = tileIdx * cb.uCounts.z;\n"
+             + "  uint cnt = 0u;\n"
+             + "  for (uint i = 0u; i < cb.uCounts.x; i++) {\n"
+             + "    float4 bb = gPaths[i].bbox;\n"
+             + "    if (bb.z >= tx0 && bb.x <= tx1 && bb.w >= ty0 && bb.y <= ty1) {\n"
+             + "      if (cnt < cb.uCounts.z) { gTileLists[baseOff + cnt] = i; cnt++; }\n"
+             + "    }\n"
+             + "  }\n"
+             + "  gTileCounts[tileIdx] = cnt;\n"
+             + "}\n"
+             + "kernel void CSRasterizeVectorTiles(constant VecCb& cb [[buffer(0)]],\n"
+             + "                                   device const PathRec* gPaths [[buffer(1)]],\n"
+             + "                                   device const float4* gSegs [[buffer(2)]],\n"
+             + "                                   device const uint* gTileCounts [[buffer(3)]],\n"
+             + "                                   device const uint* gTileLists [[buffer(4)]],\n"
+             + "                                   texture2d<float, access::write> gOutTex [[texture(0)]],\n"
+             + "                                   uint2 gid [[threadgroup_position_in_grid]],\n"
+             + "                                   uint2 gtid [[thread_position_in_threadgroup]]) {\n"
+             + "  uint px = gid.x * 16u + gtid.x;\n"
+             + "  uint py = gid.y * 16u + gtid.y;\n"
+             + "  if (px >= cb.uDims.x || py >= cb.uDims.y) { return; }\n"
+             + "  uint tileIdx = gid.y * cb.uDims.z + gid.x;\n"
+             + "  uint pCnt = gTileCounts[tileIdx];\n"
+             + "  float4 col = cb.uBgColor;\n"
+             + "  if (pCnt == 0u) { gOutTex.write(saturate(col), uint2(px, py)); return; }\n"
+             + "  uint baseOff = tileIdx * cb.uCounts.z;\n"
+             + "  constant float2 kSub[16] = {\n"
+             + "    float2(0.0625,0.1875), float2(0.3125,0.0625), float2(0.5625,0.1875), float2(0.8125,0.0625),\n"
+             + "    float2(0.1875,0.4375), float2(0.4375,0.3125), float2(0.6875,0.4375), float2(0.9375,0.3125),\n"
+             + "    float2(0.0625,0.6875), float2(0.3125,0.5625), float2(0.5625,0.6875), float2(0.8125,0.5625),\n"
+             + "    float2(0.1875,0.9375), float2(0.4375,0.8125), float2(0.6875,0.9375), float2(0.9375,0.8125)\n"
+             + "  };\n"
+             + "  float fx = float(px); float fy = float(py);\n"
+             + "  for (uint k = 0u; k < pCnt; k++) {\n"
+             + "    PathRec p = gPaths[gTileLists[baseOff + k]];\n"
+             + "    if (fx + 1.0 < p.bbox.x || fx > p.bbox.z || fy + 1.0 < p.bbox.y || fy > p.bbox.w) { continue; }\n"
+             + "    int wind[16];\n"
+             + "    for (int s = 0; s < 16; s++) { wind[s] = 0; }\n"
+             + "    uint sEnd = p.meta.x + p.meta.y;\n"
+             + "    for (uint si = p.meta.x; si < sEnd; si++) {\n"
+             + "      float4 seg = gSegs[si];\n"
+             + "      float yMin = min(seg.y, seg.w); float yMax = max(seg.y, seg.w);\n"
+             + "      if (yMax <= fy || yMin >= fy + 1.0) { continue; }\n"
+             + "      if (max(seg.x, seg.z) < fx) { continue; }\n"
+             + "      int dir = (seg.w > seg.y) ? 1 : -1;\n"
+             + "      float invDy = 1.0 / (seg.w - seg.y);\n"
+             + "      for (int s = 0; s < 16; s++) {\n"
+             + "        float sy = fy + kSub[s].y;\n"
+             + "        if (sy >= yMin && sy < yMax) {\n"
+             + "          float xInt = seg.x + (sy - seg.y) * invDy * (seg.z - seg.x);\n"
+             + "          if (xInt > fx + kSub[s].x) { wind[s] += dir; }\n"
+             + "        }\n"
+             + "      }\n"
+             + "    }\n"
+             + "    uint hits = 0u;\n"
+             + "    if (p.meta.z == 1u) {\n"
+             + "      for (int s = 0; s < 16; s++) { if ((wind[s] & 1) != 0) { hits++; } }\n"
+             + "    } else {\n"
+             + "      for (int s = 0; s < 16; s++) { if (wind[s] != 0) { hits++; } }\n"
+             + "    }\n"
+             + "    if (hits > 0u) {\n"
+             + "      float a = p.color.a * (float(hits) * 0.0625);\n"
+             + "      col.rgb = mix(col.rgb, p.color.rgb, a);\n"
+             + "      col.a = a + col.a * (1.0 - a);\n"
+             + "    }\n"
+             + "  }\n"
+             + "  gOutTex.write(saturate(col), uint2(px, py));\n"
+             + "}\n";
+    }
+
+    public bool Initialize(int targetWidth, int targetHeight, int capacityPaths, int capacitySegments) {
+#if (MACOS || IOS) && ARM64
+        if (this.mtl == null || !this.mtl.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
+        if (!LoadSelectors()) { return false; }
+        this.Dispose();
+
+        this.width = targetWidth;
+        this.height = targetHeight;
+        this.tilesX = (targetWidth + TileSize - 1) / TileSize;
+        this.tilesY = (targetHeight + TileSize - 1) / TileSize;
+        this.maxPaths = capacityPaths >= 16 ? capacityPaths : 512;
+        this.maxSegs = capacitySegments >= 64 ? capacitySegments : 16384;
+
+        nint dev = this.mtl.RawDevice;
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        try {
+            nint err = (nint)0;
+            this.library = NativeMemory.Invoke<nint>(fnSend, dev, selNewLibSrc, MakeNsString(BuildVectorMsl()), (nint)0, ref err);
+            if (this.library == (nint)0) { return false; }
+
+            this.psoBin    = this.CreateComputePso(dev, this.library, "CSBinPathsToTiles");
+            this.psoRaster = this.CreateComputePso(dev, this.library, "CSRasterizeVectorTiles");
+
+            nint td = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, MtlPixelFormatRgba8Unorm, (ulong)this.width, (ulong)this.height, 0);
+            if (td != (nint)0) {
+                NativeMemory.InvokeVoid(fnSend, td, selSetUsage, 3UL);       // ShaderRead | ShaderWrite
+                NativeMemory.InvokeVoid(fnSend, td, selSetStorageMode, 2UL); // MTLStorageModePrivate
+                this.outTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, td);
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+
+        int totalTiles = this.tilesX * this.tilesY;
+        this.cbBuf        = this.mtl.CreateBuffer(256L, GpuBufferUsage3D.Upload);
+        this.pathBuf      = this.mtl.CreateBuffer((long)this.maxPaths * (long)VectorPathScene2D.PathStrideBytes, GpuBufferUsage3D.Upload);
+        this.segBuf       = this.mtl.CreateBuffer((long)this.maxSegs * (long)VectorPathScene2D.SegStrideBytes, GpuBufferUsage3D.Upload);
+        this.tileCountBuf = this.mtl.CreateBuffer((long)totalTiles * 4L, GpuBufferUsage3D.DeviceLocal | GpuBufferUsage3D.Storage);
+        this.tileListBuf  = this.mtl.CreateBuffer((long)totalTiles * (long)MaxPathsPerTile * 4L, GpuBufferUsage3D.DeviceLocal | GpuBufferUsage3D.Storage);
+        this.sizeBuf      = NativeMemory.Alloc(144L);
+        if (this.psoBin == (nint)0 || this.psoRaster == (nint)0 || this.outTex == (nint)0
+            || this.cbBuf == 0L || this.pathBuf == 0L || this.segBuf == 0L
+            || this.tileCountBuf == 0L || this.tileListBuf == 0L || this.sizeBuf == (nint)0) {
+            this.Dispose();
+            return false;
+        }
+
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)0,   (ulong)((this.tilesX + 7) / 8));
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)8,   (ulong)((this.tilesY + 7) / 8));
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)16,  1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)24,  8UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)32,  8UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)40,  1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)48,  (ulong)this.tilesX);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)56,  (ulong)this.tilesY);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)64,  1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)72,  16UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)80,  16UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)88,  1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)96,  0UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)104, 0UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)112, 0UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)120, (ulong)this.width);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)128, (ulong)this.height);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)136, 1UL);
+
+        this.ready = true;
+        return true;
+#else
+        if (this.mtl == null || !this.mtl.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
+        this.width = targetWidth;
+        this.height = targetHeight;
+        this.tilesX = (targetWidth + TileSize - 1) / TileSize;
+        this.tilesY = (targetHeight + TileSize - 1) / TileSize;
+        this.ready = false;
+        return false;
+#endif
+    }
+
+    public bool Rasterize(VectorPathScene2D scene, float bgR, float bgG, float bgB, float bgA, bool copyToReadback) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || scene == null) { return false; }
+        scene.EndPath();
+        int pCnt = scene.PathCount;
+        int sCnt = scene.SegmentCount;
+        if (pCnt > this.maxPaths || sCnt > this.maxSegs) { return false; }
+
+        this.WaitLastFence();
+        if (pCnt > 0 && sCnt > 0) {
+            nint pPtr = this.mtl.MappedPointerUnsynced(this.pathBuf);
+            nint sPtr = this.mtl.MappedPointerUnsynced(this.segBuf);
+            if (pPtr == (nint)0 || sPtr == (nint)0) { return false; }
+            scene.PackToNative(pPtr, sPtr);
+        }
+
+        long outBytes = (long)this.width * (long)this.height * 4L;
+        if (copyToReadback && this.readbackBuf == 0L) {
+            this.readbackBuf = this.mtl.CreateBuffer(outBytes, GpuBufferUsage3D.Readback);
+            if (this.readbackBuf == 0L) { return false; }
+        }
+
+        nint cbPtr = this.mtl.MappedPointerUnsynced(this.cbBuf);
+        if (cbPtr == (nint)0) { return false; }
+        NativeMemory.Fill(cbPtr, 0, 64);
+        NativeMemory.Write<float>(cbPtr + (nint)0,  bgR);
+        NativeMemory.Write<float>(cbPtr + (nint)4,  bgG);
+        NativeMemory.Write<float>(cbPtr + (nint)8,  bgB);
+        NativeMemory.Write<float>(cbPtr + (nint)12, bgA);
+        NativeMemory.Write<uint>(cbPtr + (nint)16, (uint)this.width);
+        NativeMemory.Write<uint>(cbPtr + (nint)20, (uint)this.height);
+        NativeMemory.Write<uint>(cbPtr + (nint)24, (uint)this.tilesX);
+        NativeMemory.Write<uint>(cbPtr + (nint)28, (uint)this.tilesY);
+        NativeMemory.Write<uint>(cbPtr + (nint)32, (uint)pCnt);
+        NativeMemory.Write<uint>(cbPtr + (nint)36, (uint)sCnt);
+        NativeMemory.Write<uint>(cbPtr + (nint)40, (uint)MaxPathsPerTile);
+
+        nint cbObj   = this.mtl.GetBufferObj(this.cbBuf);
+        nint pathObj = this.mtl.GetBufferObj(this.pathBuf);
+        nint segObj  = this.mtl.GetBufferObj(this.segBuf);
+        nint tcObj   = this.mtl.GetBufferObj(this.tileCountBuf);
+        nint tlObj   = this.mtl.GetBufferObj(this.tileListBuf);
+        if (cbObj == (nint)0 || pathObj == (nint)0 || segObj == (nint)0 || tcObj == (nint)0 || tlObj == (nint)0) { return false; }
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        bool ok = false;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
+                if (enc != (nint)0) {
+                    // Pass 1: Tile Binning
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoBin);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, pathObj, 0UL, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, tcObj, 0UL, 2UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, tlObj, 0UL, 3UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, this.sizeBuf + (nint)0, this.sizeBuf + (nint)24);
+
+                    // Pass 2: 16× SSAA Rasterization
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoRaster);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, pathObj, 0UL, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, segObj, 0UL, 2UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, tcObj, 0UL, 3UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, tlObj, 0UL, 4UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.outTex, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, this.sizeBuf + (nint)48, this.sizeBuf + (nint)72);
+                    NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+
+                    if (copyToReadback) {
+                        nint rbObj = this.mtl.GetBufferObj(this.readbackBuf);
+                        nint blit = rbObj != (nint)0 ? NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder) : (nint)0;
+                        if (blit != (nint)0) {
+                            NativeMemory.InvokeVoid(fnSend, blit, selCopyTexToBuf,
+                                this.outTex, 0UL, 0UL, this.sizeBuf + (nint)96, this.sizeBuf + (nint)120,
+                                rbObj, 0UL, (ulong)(this.width * 4), (ulong)outBytes);
+                            NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
+                        }
+                    }
+
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+                    this.lastFence = cb;
+                    this.mtl.NoteSubmitted(cb);
+                    ok = true;
+                }
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    public bool ReadbackRgba8(byte[] dstRgba) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.readbackBuf == 0L || dstRgba == null) { return false; }
+        long bytes = (long)this.width * (long)this.height * 4L;
+        if ((long)dstRgba.Length < bytes) { return false; }
+        nint tmp = NativeMemory.Alloc(bytes);
+        if (tmp == (nint)0) { return false; }
+        try {
+            if (!this.ReadbackRgba8Ptr(tmp)) { return false; }
+            for (int i = 0; i < (int)bytes; i = i + 1) { dstRgba[i] = NativeMemory.At<byte>(tmp, (long)i); }
+            return true;
+        } finally {
+            NativeMemory.Free(tmp);
+        }
+#else
+        return false;
+#endif
+    }
+
+    public bool ReadbackRgba8Ptr(nint dstRgbaPtr) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.readbackBuf == 0L || dstRgbaPtr == (nint)0) { return false; }
+        this.WaitLastFence();
+        return this.mtl.ReadbackBuffer(this.readbackBuf, dstRgbaPtr, (long)this.width * (long)this.height * 4L, 0L);
+#else
+        return false;
+#endif
+    }
+
+    private void WaitLastFence() {
+#if (MACOS || IOS) && ARM64
+        nint f = this.lastFence;
+        if (f == (nint)0) { return; }
+        this.lastFence = (nint)0;
+        NativeMemory.InvokeVoid(fnSend, f, selWaitCompleted);
+        NativeMemory.InvokeVoid(fnSend, f, selRelease);
+#endif
+    }
+
+    public void Dispose() {
+        this.WaitLastFence();
+        if (this.sizeBuf != (nint)0) { NativeMemory.Free(this.sizeBuf); this.sizeBuf = (nint)0; }
+        if (this.mtl != null && this.mtl.IsReady) {
+            if (this.readbackBuf != 0L)  { this.mtl.DestroyBuffer(this.readbackBuf);  this.readbackBuf = 0L; }
+            if (this.tileListBuf != 0L)  { this.mtl.DestroyBuffer(this.tileListBuf);  this.tileListBuf = 0L; }
+            if (this.tileCountBuf != 0L) { this.mtl.DestroyBuffer(this.tileCountBuf); this.tileCountBuf = 0L; }
+            if (this.segBuf != 0L)       { this.mtl.DestroyBuffer(this.segBuf);       this.segBuf = 0L; }
+            if (this.pathBuf != 0L)      { this.mtl.DestroyBuffer(this.pathBuf);      this.pathBuf = 0L; }
+            if (this.cbBuf != 0L)        { this.mtl.DestroyBuffer(this.cbBuf);        this.cbBuf = 0L; }
+        }
+#if (MACOS || IOS) && ARM64
+        if (this.outTex != (nint)0)    { NativeMemory.InvokeVoid(fnSend, this.outTex, selRelease);    this.outTex = (nint)0; }
+        if (this.psoRaster != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoRaster, selRelease); this.psoRaster = (nint)0; }
+        if (this.psoBin != (nint)0)    { NativeMemory.InvokeVoid(fnSend, this.psoBin, selRelease);    this.psoBin = (nint)0; }
+        if (this.library != (nint)0)   { NativeMemory.InvokeVoid(fnSend, this.library, selRelease);   this.library = (nint)0; }
+#endif
+        this.ready = false;
+    }
+}

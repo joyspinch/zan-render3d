@@ -196,7 +196,7 @@ public sealed class VectorPathScene2D {
         }
     }
 
-    internal void PackToNative(nint pathDst, nint segDst) {
+    public void PackToNative(nint pathDst, nint segDst) {
         for (int i = 0; i < this.paths.Count; i = i + 1) {
             PathItem p = this.paths[i];
             nint d = pathDst + (nint)((long)i * (long)PathStrideBytes);

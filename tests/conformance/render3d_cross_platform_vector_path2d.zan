@@ -1,0 +1,148 @@
+// render3d_cross_platform_vector_path2d.zan: 验证 Wave 33 跨平台三后端(D3D12 / Vulkan / Metal)
+// 2D GPU Compute 16× SSAA 矢量路径光栅化器：
+//   1. Vulkan 纯 Zan SPIR-V 1.0 二进制着色器汇编契约(BuildBinPathsSpirv / BuildRasterizeTilesSpirv)
+//   2. Apple Metal 原生 MSL 源码契约(MetalVectorPath2D.BuildVectorMsl)
+//   3. VectorPathScene2D 几何构图、Non-Zero / Even-Odd 填充与原生缓冲打包(PackToNative)
+//   4. D3D12 / Vulkan / Metal 三后端空设备安全拒绝与幂等 Dispose
+//   5. UniversalMasterRenderer3D Software 回落路径安全状态与零泄漏
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Universal;
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Shaders;
+
+public static class Program {
+    private static bool CheckSpirv(uint[] words, int minWords) {
+        if (words == null || words.Length < minWords) { return false; }
+        return words[0] == 0x07230203u && words[1] == 0x00010000u;
+    }
+
+    public static int Main() {
+        // 1. 验证 Vulkan 2-Pass 纯 Zan SPIR-V 1.0 二进制
+        uint[] spvBin = VulkanVectorPathShaders2D.BuildBinPathsSpirv();
+        uint[] spvRast = VulkanVectorPathShaders2D.BuildRasterizeTilesSpirv();
+        if (!CheckSpirv(spvBin, 40) || !CheckSpirv(spvRast, 80)) {
+            Console.WriteLine("FAIL_SPIRV");
+            return 1;
+        }
+
+        // 2. 验证 Metal 原生 MSL 源码契约
+        string msl = MetalVectorPath2D.BuildVectorMsl();
+        if (msl == null || msl.Length < 400
+            || !msl.Contains("CSBinPathsToTiles")
+            || !msl.Contains("CSRasterizeVectorTiles")
+            || !msl.Contains("kSub[16]")) {
+            Console.WriteLine("FAIL_MSL");
+            return 2;
+        }
+
+        // 3. 验证 VectorPathScene2D 构图与 PackToNative 跨后端公开打包
+        VectorPathScene2D scene = new VectorPathScene2D();
+        scene.AddRoundedRect(8.0f, 8.0f, 48.0f, 48.0f, 6.0f, 1.0f, 0.25f, 0.15f, 1.0f);
+
+        scene.BeginPath(0.15f, 0.85f, 0.45f, 0.75f, VectorPathScene2D.FillRuleEvenOdd);
+        scene.AddCircleSubpath(32.0f, 32.0f, 18.0f, 24);
+        scene.EndPath();
+
+        if (scene.PathCount != 2 || scene.SegmentCount < 28) {
+            Console.WriteLine("FAIL_SCENE_COUNTS");
+            return 3;
+        }
+
+        long pBytes = (long)scene.PathCount * (long)VectorPathScene2D.PathStrideBytes;
+        long sBytes = (long)scene.SegmentCount * (long)VectorPathScene2D.SegStrideBytes;
+        nint pBuf = NativeMemory.Alloc(pBytes);
+        nint sBuf = NativeMemory.Alloc(sBytes);
+        if (pBuf == (nint)0 || sBuf == (nint)0) {
+            if (pBuf != (nint)0) { NativeMemory.Free(pBuf); }
+            if (sBuf != (nint)0) { NativeMemory.Free(sBuf); }
+            Console.WriteLine("FAIL_ALLOC");
+            return 4;
+        }
+        try {
+            scene.PackToNative(pBuf, sBuf);
+            float p0r = NativeMemory.Read<float>(pBuf + (nint)0);
+            uint p1rule = NativeMemory.Read<uint>(pBuf + (nint)(VectorPathScene2D.PathStrideBytes + 40));
+            if (p0r < 0.99f || p1rule != 1u) {
+                Console.WriteLine("FAIL_PACK");
+                return 5;
+            }
+        } finally {
+            NativeMemory.Free(pBuf);
+            NativeMemory.Free(sBuf);
+        }
+
+        // 4. 验证三后端空设备安全拒绝与幂等 Dispose
+        D3D12VectorPath2D d3dVp = new D3D12VectorPath2D(null);
+        VulkanVectorPath2D vkVp = new VulkanVectorPath2D(null);
+        MetalVectorPath2D mtlVp = new MetalVectorPath2D(null);
+        try {
+            if (d3dVp.Initialize(64, 64, 16, 256) || vkVp.Initialize(64, 64, 16, 256) || mtlVp.Initialize(64, 64, 16, 256)) {
+                Console.WriteLine("FAIL_NULL_INIT");
+                return 6;
+            }
+            if (d3dVp.IsReady || vkVp.IsReady || mtlVp.IsReady) {
+                Console.WriteLine("FAIL_NULL_READY");
+                return 7;
+            }
+        } finally {
+            d3dVp.Dispose(); d3dVp.Dispose();
+            vkVp.Dispose(); vkVp.Dispose();
+            mtlVp.Dispose(); mtlVp.Dispose();
+        }
+
+        // 5. 若当前环境 Vulkan ICD 可用则执行实机 2-Pass Compute 16× SSAA 矢量光栅化 + 回读校验
+        VulkanDevice3D vkDev = new VulkanDevice3D();
+        try {
+            if (vkDev.Initialize()) {
+                VulkanVectorPath2D liveVk = new VulkanVectorPath2D(vkDev);
+                try {
+                    bool ok = liveVk.Initialize(64, 64, 32, 1024);
+                    if (ok) {
+                        bool rOk = liveVk.Rasterize(scene, 0.05f, 0.05f, 0.10f, 1.0f, true);
+                        byte[] rgba = new byte[64 * 64 * 4];
+                        bool rbOk = rOk && liveVk.ReadbackRgba8(rgba);
+                        if (!rbOk) {
+                            Console.WriteLine("FAIL_VK_LIVE");
+                            return 8;
+                        }
+                        // 中心 (32,32) 处于圆与圆角矩形内部，绿色通道应显著高于背景
+                        int cOff = (32 * 64 + 32) * 4;
+                        if (rgba[cOff + 1] < 100) {
+                            Console.WriteLine("FAIL_VK_PIXEL");
+                            return 9;
+                        }
+                    }
+                } finally {
+                    liveVk.Dispose();
+                }
+            }
+        } finally {
+            vkDev.Dispose();
+        }
+
+        // 6. 验证 UniversalMasterRenderer3D Software 回落路径安全拒绝与零泄漏
+        UniversalMasterRenderer3D master = new UniversalMasterRenderer3D();
+        try {
+            if (!master.InitializeBackend(GpuBackendKind3D.Software, 64, 64, 0, 16, UniversalMasterRenderer3D.DeviceIndexAuto)) {
+                Console.WriteLine("FAIL_MASTER_SW");
+                return 10;
+            }
+            if (master.EnableVectorPath2D(32, 1024) || master.VectorPath2DReady) {
+                Console.WriteLine("FAIL_MASTER_SW_VP");
+                return 11;
+            }
+        } finally {
+            master.Dispose();
+        }
+
+        Console.WriteLine("CROSS_PLATFORM_VECTOR_PATH2D_OK");
+        return 0;
+    }
+}

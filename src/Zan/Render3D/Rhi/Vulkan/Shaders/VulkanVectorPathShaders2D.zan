@@ -1,0 +1,433 @@
+// VulkanVectorPathShaders2D.zan: 纯 Zan SPIR-V 1.0 2-Pass GPU Compute 矢量路径光栅化着色器集（16× SSAA，零外部着色器编译器依赖）。
+//
+// 实现与 D3D12VectorPath2D / MetalVectorPath2D 1:1 齐平：
+//   1. BuildBinPathsSpirv (Compute 8×8×1): 16×16 屏幕瓦片无原子包围盒分箱；
+//   2. BuildRasterizeTilesSpirv (Compute 16×16×1): 4×4 RGSS 16× SSAA 精确解析绕数求值（Non-Zero / Even-Odd）与多层 Alpha 合成。
+
+using System;
+using Zan.Render3D.Rhi.Vulkan;
+
+namespace Zan.Render3D.Rhi.Vulkan.Shaders;
+
+public static class VulkanVectorPathShaders2D {
+    private static uint SelectI32(SpirvBuilder3D b, uint tI32, uint cond, uint tVal, uint fVal) {
+        uint id = b.NewId();
+        b.Emit6(169, tI32, id, cond, tVal, fVal);
+        return id;
+    }
+
+    private static uint SelectU32(SpirvBuilder3D b, uint tU32, uint cond, uint tVal, uint fVal) {
+        uint id = b.NewId();
+        b.Emit6(169, tU32, id, cond, tVal, fVal);
+        return id;
+    }
+
+    private static uint LoadUboVec4(SpirvBuilder3D b, uint tV4, uint pUniV4, uint vUbo, uint cI0, uint cIdx) {
+        uint ptr = b.NewId();
+        b.Emit6(65, pUniV4, ptr, vUbo, cI0, cIdx);
+        uint val = b.NewId();
+        b.Emit4(61, tV4, val, ptr);
+        return val;
+    }
+
+    // Pass 1: CSBinPathsToTiles (8×8×1)
+    // Binding 0: UBO vec4[3] (u0=bgColor, u1=(w,h,tilesX,tilesY), u2=(pathCount,segCount,maxPathsPerTile,0))
+    // Binding 1: SSBO gPaths (vec4[], stride 3*vec4 = 48B per path)
+    // Binding 2: SSBO gTileCounts (uint[])
+    // Binding 3: SSBO gTileLists (uint[])
+    public static uint[] BuildBinPathsSpirv() {
+        SpirvBuilder3D b = new SpirvBuilder3D();
+        uint fnMain = b.NewId();
+        uint tVoid = b.NewId(); uint tFn = b.NewId(); uint tBool = b.NewId();
+        uint tF32 = b.NewId(); uint tI32 = b.NewId(); uint tU32 = b.NewId();
+        uint tV4 = b.NewId(); uint tUV3 = b.NewId();
+        uint pInUV3 = b.NewId(); uint pInU32 = b.NewId(); uint pFnU32 = b.NewId();
+        uint cU3 = b.NewId(); uint tArr3 = b.NewId(); uint tUbo = b.NewId(); uint pUbo = b.NewId(); uint pUniV4 = b.NewId();
+        uint tRtV4 = b.NewId(); uint tSsboV4 = b.NewId(); uint pSsboV4 = b.NewId();
+        uint tRtU32 = b.NewId(); uint tSsboU32 = b.NewId(); uint pSsboU32 = b.NewId(); uint pUniU32 = b.NewId();
+        uint vGid = b.NewId(); uint vUbo = b.NewId(); uint vPaths = b.NewId();
+        uint vTileCounts = b.NewId(); uint vTileLists = b.NewId();
+
+        b.Emit2(17, 1u);
+        b.Emit3(14, 0u, 1u);
+        b.Emit6(15, 5u, fnMain, 0x6E69616Du, 0u, vGid);
+        b.Emit6(16, fnMain, 17u, 8u, 8u, 1u);
+
+        b.Emit4(71, vGid, 11u, 28u);
+        b.Emit4(71, tArr3, 6u, 16u);
+        b.Emit5(72, tUbo, 0u, 35u, 0u); b.Emit3(71, tUbo, 2u);
+        b.Emit4(71, vUbo, 34u, 0u); b.Emit4(71, vUbo, 33u, 0u);
+        b.Emit4(71, tRtV4, 6u, 16u);
+        b.Emit5(72, tSsboV4, 0u, 35u, 0u); b.Emit3(71, tSsboV4, 3u);
+        b.Emit4(71, vPaths, 34u, 0u); b.Emit4(71, vPaths, 33u, 1u); b.Emit3(71, vPaths, 24u);
+        b.Emit4(71, tRtU32, 6u, 4u);
+        b.Emit5(72, tSsboU32, 0u, 35u, 0u); b.Emit3(71, tSsboU32, 3u);
+        b.Emit4(71, vTileCounts, 34u, 0u); b.Emit4(71, vTileCounts, 33u, 2u);
+        b.Emit4(71, vTileLists, 34u, 0u); b.Emit4(71, vTileLists, 33u, 3u);
+
+        b.Emit2(19, tVoid); b.Emit3(33, tFn, tVoid); b.Emit2(20, tBool);
+        b.Emit3(22, tF32, 32u); b.Emit4(21, tI32, 32u, 1u); b.Emit4(21, tU32, 32u, 0u);
+        b.Emit4(23, tV4, tF32, 4u); b.Emit4(23, tUV3, tU32, 3u);
+        b.Emit4(32, pInUV3, 1u, tUV3); b.Emit4(32, pInU32, 1u, tU32); b.Emit4(32, pFnU32, 7u, tU32);
+        b.Emit4(43, tU32, cU3, 3u);
+        b.Emit4(28, tArr3, tV4, cU3);
+        b.Emit3(30, tUbo, tArr3);
+        b.Emit4(32, pUbo, 2u, tUbo); b.Emit4(32, pUniV4, 2u, tV4);
+        b.Emit3(29, tRtV4, tV4); b.Emit3(30, tSsboV4, tRtV4); b.Emit4(32, pSsboV4, 2u, tSsboV4);
+        b.Emit3(29, tRtU32, tU32); b.Emit3(30, tSsboU32, tRtU32); b.Emit4(32, pSsboU32, 2u, tSsboU32);
+        b.Emit4(32, pUniU32, 2u, tU32);
+
+        uint cI0 = b.NewId(); b.Emit4(43, tI32, cI0, 0u);
+        uint cI1 = b.NewId(); b.Emit4(43, tI32, cI1, 1u);
+        uint cI2 = b.NewId(); b.Emit4(43, tI32, cI2, 2u);
+        uint cU0 = b.NewId(); b.Emit4(43, tU32, cU0, 0u);
+        uint cU1 = b.NewId(); b.Emit4(43, tU32, cU1, 1u);
+        uint cU16 = b.NewId(); b.Emit4(43, tU32, cU16, 16u);
+        uint cF16 = b.FloatConst(tF32, 16.0f);
+
+        b.Emit4(59, pInUV3, vGid, 1u);
+        b.Emit4(59, pUbo, vUbo, 2u);
+        b.Emit4(59, pSsboV4, vPaths, 2u);
+        b.Emit4(59, pSsboU32, vTileCounts, 2u);
+        b.Emit4(59, pSsboU32, vTileLists, 2u);
+
+        uint lblEntry = b.NewId(); uint lblWork = b.NewId();
+        uint lblLoopHdr = b.NewId(); uint lblLoopBody = b.NewId();
+        uint lblHit = b.NewId(); uint lblLoopCont = b.NewId();
+        uint lblLoopEnd = b.NewId(); uint lblEnd = b.NewId();
+
+        b.Emit5(54, tVoid, fnMain, 0u, tFn);
+        b.Emit2(248, lblEntry);
+        uint vI = b.NewId(); b.Emit4(59, pFnU32, vI, 7u);
+        uint vCnt = b.NewId(); b.Emit4(59, pFnU32, vCnt, 7u);
+
+        uint pGx = b.NewId(); b.Emit5(65, pInU32, pGx, vGid, cU0); uint tx = b.NewId(); b.Emit4(61, tU32, tx, pGx);
+        uint pGy = b.NewId(); b.Emit5(65, pInU32, pGy, vGid, cU1); uint ty = b.NewId(); b.Emit4(61, tU32, ty, pGy);
+
+        uint u1 = LoadUboVec4(b, tV4, pUniV4, vUbo, cI0, cI1);
+        uint u2 = LoadUboVec4(b, tV4, pUniV4, vUbo, cI0, cI2);
+        uint tilesX = b.NewId(); b.Emit4(109, tU32, tilesX, b.Extract(tF32, u1, 2u));
+        uint tilesY = b.NewId(); b.Emit4(109, tU32, tilesY, b.Extract(tF32, u1, 3u));
+        uint pathCount = b.NewId(); b.Emit4(109, tU32, pathCount, b.Extract(tF32, u2, 0u));
+        uint maxPerTile = b.NewId(); b.Emit4(109, tU32, maxPerTile, b.Extract(tF32, u2, 2u));
+
+        uint inB = b.BinOp(167, tBool, b.BinOp(176, tBool, tx, tilesX), b.BinOp(176, tBool, ty, tilesY));
+        b.Emit3(247, lblEnd, 0u);
+        b.Emit4(250, inB, lblWork, lblEnd);
+
+        b.Emit2(248, lblWork);
+        uint tileIdx = b.BinOp(128, tU32, b.BinOp(132, tU32, ty, tilesX), tx);
+        uint baseOff = b.BinOp(132, tU32, tileIdx, maxPerTile);
+        uint tx0 = b.NewId(); b.Emit4(112, tF32, tx0, b.BinOp(132, tU32, tx, cU16));
+        uint ty0 = b.NewId(); b.Emit4(112, tF32, ty0, b.BinOp(132, tU32, ty, cU16));
+        uint tx1 = b.BinOp(129, tF32, tx0, cF16);
+        uint ty1 = b.BinOp(129, tF32, ty0, cF16);
+
+        b.Emit3(62, vI, cU0);
+        b.Emit3(62, vCnt, cU0);
+        b.Emit2(249, lblLoopHdr);
+
+        b.Emit2(248, lblLoopHdr);
+        uint curI = b.NewId(); b.Emit4(61, tU32, curI, vI);
+        uint more = b.BinOp(176, tBool, curI, pathCount);
+        b.Emit4(246, lblLoopEnd, lblLoopCont, 0u);
+        b.Emit4(250, more, lblLoopBody, lblLoopEnd);
+
+        b.Emit2(248, lblLoopBody);
+        uint bbIdx = b.BinOp(128, tU32, b.BinOp(132, tU32, curI, cU3), cU1);
+        uint bbPtr = b.NewId(); b.Emit6(65, pUniV4, bbPtr, vPaths, cI0, bbIdx);
+        uint bb = b.NewId(); b.Emit4(61, tV4, bb, bbPtr);
+        uint ovX = b.BinOp(167, tBool, b.BinOp(190, tBool, b.Extract(tF32, bb, 2u), tx0), b.BinOp(188, tBool, b.Extract(tF32, bb, 0u), tx1));
+        uint ovY = b.BinOp(167, tBool, b.BinOp(190, tBool, b.Extract(tF32, bb, 3u), ty0), b.BinOp(188, tBool, b.Extract(tF32, bb, 1u), ty1));
+        uint curCnt = b.NewId(); b.Emit4(61, tU32, curCnt, vCnt);
+        uint canAdd = b.BinOp(167, tBool, b.BinOp(167, tBool, ovX, ovY), b.BinOp(176, tBool, curCnt, maxPerTile));
+        b.Emit3(247, lblLoopCont, 0u);
+        b.Emit4(250, canAdd, lblHit, lblLoopCont);
+
+        b.Emit2(248, lblHit);
+        uint slotIdx = b.BinOp(128, tU32, baseOff, curCnt);
+        uint dstList = b.NewId(); b.Emit6(65, pUniU32, dstList, vTileLists, cI0, slotIdx);
+        b.Emit3(62, dstList, curI);
+        b.Emit3(62, vCnt, b.BinOp(128, tU32, curCnt, cU1));
+        b.Emit2(249, lblLoopCont);
+
+        b.Emit2(248, lblLoopCont);
+        b.Emit3(62, vI, b.BinOp(128, tU32, curI, cU1));
+        b.Emit2(249, lblLoopHdr);
+
+        b.Emit2(248, lblLoopEnd);
+        uint finalCnt = b.NewId(); b.Emit4(61, tU32, finalCnt, vCnt);
+        uint dstCnt = b.NewId(); b.Emit6(65, pUniU32, dstCnt, vTileCounts, cI0, tileIdx);
+        b.Emit3(62, dstCnt, finalCnt);
+        b.Emit2(249, lblEnd);
+
+        b.Emit2(248, lblEnd);
+        b.Emit1(253);
+        b.Emit1(56);
+        return b.Finish();
+    }
+
+    // Pass 2: CSRasterizeVectorTiles (16×16×1, 4×4 RGSS 16× SSAA)
+    // Binding 0: UBO vec4[3], Binding 1: SSBO gPaths, Binding 2: SSBO gSegs,
+    // Binding 3: SSBO gTileCounts, Binding 4: SSBO gTileLists, Binding 5: StorageImage gOutTex (Rgba8)
+    public static uint[] BuildRasterizeTilesSpirv() {
+        SpirvBuilder3D b = new SpirvBuilder3D();
+        uint extGlsl = b.NewId(); uint fnMain = b.NewId();
+        uint tVoid = b.NewId(); uint tFn = b.NewId(); uint tBool = b.NewId();
+        uint tF32 = b.NewId(); uint tI32 = b.NewId(); uint tU32 = b.NewId();
+        uint tV3 = b.NewId(); uint tV4 = b.NewId(); uint tIV2 = b.NewId(); uint tUV3 = b.NewId();
+        uint pInUV3 = b.NewId(); uint pInU32 = b.NewId();
+        uint pFnU32 = b.NewId(); uint pFnI32 = b.NewId(); uint pFnV4 = b.NewId();
+        uint cU3 = b.NewId(); uint tArr3 = b.NewId(); uint tUbo = b.NewId(); uint pUbo = b.NewId(); uint pUniV4 = b.NewId();
+        uint tRtV4 = b.NewId(); uint tSsboV4 = b.NewId(); uint pSsboV4 = b.NewId();
+        uint tRtU32 = b.NewId(); uint tSsboU32 = b.NewId(); uint pSsboU32 = b.NewId(); uint pUniU32 = b.NewId();
+        uint tStore8 = b.NewId(); uint pStore8 = b.NewId();
+        uint vGid = b.NewId(); uint vUbo = b.NewId(); uint vPaths = b.NewId(); uint vSegs = b.NewId();
+        uint vTileCounts = b.NewId(); uint vTileLists = b.NewId(); uint vOut = b.NewId();
+
+        b.Emit2(17, 1u);
+        b.Emit6(11, extGlsl, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0u);
+        b.Emit3(14, 0u, 1u);
+        b.Emit6(15, 5u, fnMain, 0x6E69616Du, 0u, vGid);
+        b.Emit6(16, fnMain, 17u, 16u, 16u, 1u);
+
+        b.Emit4(71, vGid, 11u, 28u);
+        b.Emit4(71, tArr3, 6u, 16u);
+        b.Emit5(72, tUbo, 0u, 35u, 0u); b.Emit3(71, tUbo, 2u);
+        b.Emit4(71, vUbo, 34u, 0u); b.Emit4(71, vUbo, 33u, 0u);
+        b.Emit4(71, tRtV4, 6u, 16u);
+        b.Emit5(72, tSsboV4, 0u, 35u, 0u); b.Emit3(71, tSsboV4, 3u);
+        b.Emit4(71, vPaths, 34u, 0u); b.Emit4(71, vPaths, 33u, 1u); b.Emit3(71, vPaths, 24u);
+        b.Emit4(71, vSegs, 34u, 0u); b.Emit4(71, vSegs, 33u, 2u); b.Emit3(71, vSegs, 24u);
+        b.Emit4(71, tRtU32, 6u, 4u);
+        b.Emit5(72, tSsboU32, 0u, 35u, 0u); b.Emit3(71, tSsboU32, 3u);
+        b.Emit4(71, vTileCounts, 34u, 0u); b.Emit4(71, vTileCounts, 33u, 3u); b.Emit3(71, vTileCounts, 24u);
+        b.Emit4(71, vTileLists, 34u, 0u); b.Emit4(71, vTileLists, 33u, 4u); b.Emit3(71, vTileLists, 24u);
+        b.Emit4(71, vOut, 34u, 0u); b.Emit4(71, vOut, 33u, 5u); b.Emit3(71, vOut, 25u);
+
+        b.Emit2(19, tVoid); b.Emit3(33, tFn, tVoid); b.Emit2(20, tBool);
+        b.Emit3(22, tF32, 32u); b.Emit4(21, tI32, 32u, 1u); b.Emit4(21, tU32, 32u, 0u);
+        b.Emit4(23, tV3, tF32, 3u); b.Emit4(23, tV4, tF32, 4u);
+        b.Emit4(23, tIV2, tI32, 2u); b.Emit4(23, tUV3, tU32, 3u);
+        b.Emit4(32, pInUV3, 1u, tUV3); b.Emit4(32, pInU32, 1u, tU32);
+        b.Emit4(32, pFnU32, 7u, tU32); b.Emit4(32, pFnI32, 7u, tI32); b.Emit4(32, pFnV4, 7u, tV4);
+        b.Emit4(43, tU32, cU3, 3u);
+        b.Emit4(28, tArr3, tV4, cU3);
+        b.Emit3(30, tUbo, tArr3);
+        b.Emit4(32, pUbo, 2u, tUbo); b.Emit4(32, pUniV4, 2u, tV4);
+        b.Emit3(29, tRtV4, tV4); b.Emit3(30, tSsboV4, tRtV4); b.Emit4(32, pSsboV4, 2u, tSsboV4);
+        b.Emit3(29, tRtU32, tU32); b.Emit3(30, tSsboU32, tRtU32); b.Emit4(32, pSsboU32, 2u, tSsboU32);
+        b.Emit4(32, pUniU32, 2u, tU32);
+        b.Emit9(25, tStore8, tF32, 1u, 0u, 0u, 0u, 2u, 4u);
+        b.Emit4(32, pStore8, 0u, tStore8);
+
+        uint cI0 = b.NewId(); b.Emit4(43, tI32, cI0, 0u);
+        uint cI1 = b.NewId(); b.Emit4(43, tI32, cI1, 1u);
+        uint cI2 = b.NewId(); b.Emit4(43, tI32, cI2, 2u);
+        uint cINeg1 = b.NewId(); b.Emit4(43, tI32, cINeg1, 0xFFFFFFFFu);
+        uint cU0 = b.NewId(); b.Emit4(43, tU32, cU0, 0u);
+        uint cU1 = b.NewId(); b.Emit4(43, tU32, cU1, 1u);
+        uint cU2 = b.NewId(); b.Emit4(43, tU32, cU2, 2u);
+        uint cU4 = b.NewId(); b.Emit4(43, tU32, cU4, 4u);
+
+        uint cF0 = b.FloatConst(tF32, 0.0f);
+        uint cF1 = b.FloatConst(tF32, 1.0f);
+        uint cFInv16 = b.FloatConst(tF32, 0.0625f);
+        uint cV4Zero = b.NewId(); b.Emit7(44, tV4, cV4Zero, cF0, cF0, cF0, cF0);
+        uint cV4One = b.NewId(); b.Emit7(44, tV4, cV4One, cF1, cF1, cF1, cF1);
+
+        float[] subX = new float[] {
+            0.0625f, 0.3125f, 0.5625f, 0.8125f,
+            0.1875f, 0.4375f, 0.6875f, 0.9375f,
+            0.0625f, 0.3125f, 0.5625f, 0.8125f,
+            0.1875f, 0.4375f, 0.6875f, 0.9375f
+        };
+        float[] subY = new float[] {
+            0.1875f, 0.0625f, 0.1875f, 0.0625f,
+            0.4375f, 0.3125f, 0.4375f, 0.3125f,
+            0.6875f, 0.5625f, 0.6875f, 0.5625f,
+            0.9375f, 0.8125f, 0.9375f, 0.8125f
+        };
+        uint[] cSubX = new uint[16];
+        uint[] cSubY = new uint[16];
+        for (int s = 0; s < 16; s = s + 1) {
+            cSubX[s] = b.FloatConst(tF32, subX[s]);
+            cSubY[s] = b.FloatConst(tF32, subY[s]);
+        }
+
+        b.Emit4(59, pInUV3, vGid, 1u);
+        b.Emit4(59, pUbo, vUbo, 2u);
+        b.Emit4(59, pSsboV4, vPaths, 2u);
+        b.Emit4(59, pSsboV4, vSegs, 2u);
+        b.Emit4(59, pSsboU32, vTileCounts, 2u);
+        b.Emit4(59, pSsboU32, vTileLists, 2u);
+        b.Emit4(59, pStore8, vOut, 0u);
+
+        uint lblEntry = b.NewId(); uint lblWork = b.NewId();
+        uint lblPathHdr = b.NewId(); uint lblPathBody = b.NewId();
+        uint lblPathInBb = b.NewId();
+        uint lblSegHdr = b.NewId(); uint lblSegBody = b.NewId();
+        uint lblSegHit = b.NewId(); uint lblSegCont = b.NewId(); uint lblSegEnd = b.NewId();
+        uint lblBlend = b.NewId(); uint lblPathCont = b.NewId(); uint lblPathEnd = b.NewId();
+        uint lblEnd = b.NewId();
+
+        b.Emit5(54, tVoid, fnMain, 0u, tFn);
+        b.Emit2(248, lblEntry);
+        uint vCol = b.NewId(); b.Emit4(59, pFnV4, vCol, 7u);
+        uint vK = b.NewId(); b.Emit4(59, pFnU32, vK, 7u);
+        uint vSi = b.NewId(); b.Emit4(59, pFnU32, vSi, 7u);
+        uint[] vWind = new uint[16];
+        for (int s = 0; s < 16; s = s + 1) { vWind[s] = b.NewId(); b.Emit4(59, pFnI32, vWind[s], 7u); }
+
+        uint pGx = b.NewId(); b.Emit5(65, pInU32, pGx, vGid, cU0); uint px = b.NewId(); b.Emit4(61, tU32, px, pGx);
+        uint pGy = b.NewId(); b.Emit5(65, pInU32, pGy, vGid, cU1); uint py = b.NewId(); b.Emit4(61, tU32, py, pGy);
+
+        uint u0 = LoadUboVec4(b, tV4, pUniV4, vUbo, cI0, cI0);
+        uint u1 = LoadUboVec4(b, tV4, pUniV4, vUbo, cI0, cI1);
+        uint u2 = LoadUboVec4(b, tV4, pUniV4, vUbo, cI0, cI2);
+        uint wU = b.NewId(); b.Emit4(109, tU32, wU, b.Extract(tF32, u1, 0u));
+        uint hU = b.NewId(); b.Emit4(109, tU32, hU, b.Extract(tF32, u1, 1u));
+        uint tilesX = b.NewId(); b.Emit4(109, tU32, tilesX, b.Extract(tF32, u1, 2u));
+        uint maxPerTile = b.NewId(); b.Emit4(109, tU32, maxPerTile, b.Extract(tF32, u2, 2u));
+
+        uint inB = b.BinOp(167, tBool, b.BinOp(176, tBool, px, wU), b.BinOp(176, tBool, py, hU));
+        b.Emit3(247, lblEnd, 0u);
+        b.Emit4(250, inB, lblWork, lblEnd);
+
+        b.Emit2(248, lblWork);
+        uint tx = b.BinOp(194, tU32, px, cU4);
+        uint ty = b.BinOp(194, tU32, py, cU4);
+        uint tileIdx = b.BinOp(128, tU32, b.BinOp(132, tU32, ty, tilesX), tx);
+        uint baseOff = b.BinOp(132, tU32, tileIdx, maxPerTile);
+        uint cntPtr = b.NewId(); b.Emit6(65, pUniU32, cntPtr, vTileCounts, cI0, tileIdx);
+        uint pCnt = b.NewId(); b.Emit4(61, tU32, pCnt, cntPtr);
+
+        uint fx = b.NewId(); b.Emit4(112, tF32, fx, px);
+        uint fy = b.NewId(); b.Emit4(112, tF32, fy, py);
+        uint fx1 = b.BinOp(129, tF32, fx, cF1);
+        uint fy1 = b.BinOp(129, tF32, fy, cF1);
+
+        b.Emit3(62, vCol, u0);
+        b.Emit3(62, vK, cU0);
+        b.Emit2(249, lblPathHdr);
+
+        // Outer loop: k = 0 .. pCnt - 1
+        b.Emit2(248, lblPathHdr);
+        uint curK = b.NewId(); b.Emit4(61, tU32, curK, vK);
+        uint moreP = b.BinOp(176, tBool, curK, pCnt);
+        b.Emit4(246, lblPathEnd, lblPathCont, 0u);
+        b.Emit4(250, moreP, lblPathBody, lblPathEnd);
+
+        b.Emit2(248, lblPathBody);
+        uint listPtr = b.NewId(); b.Emit6(65, pUniU32, listPtr, vTileLists, cI0, b.BinOp(128, tU32, baseOff, curK));
+        uint pIdx = b.NewId(); b.Emit4(61, tU32, pIdx, listPtr);
+        uint pBase = b.BinOp(132, tU32, pIdx, cU3);
+
+        uint ptrPCol = b.NewId(); b.Emit6(65, pUniV4, ptrPCol, vPaths, cI0, pBase);
+        uint pCol = b.NewId(); b.Emit4(61, tV4, pCol, ptrPCol);
+        uint ptrPBb = b.NewId(); b.Emit6(65, pUniV4, ptrPBb, vPaths, cI0, b.BinOp(128, tU32, pBase, cU1));
+        uint pBb = b.NewId(); b.Emit4(61, tV4, pBb, ptrPBb);
+        uint ptrPMeta = b.NewId(); b.Emit6(65, pUniV4, ptrPMeta, vPaths, cI0, b.BinOp(128, tU32, pBase, cU2));
+        uint pMeta = b.NewId(); b.Emit4(61, tV4, pMeta, ptrPMeta);
+
+        uint hitX = b.BinOp(167, tBool, b.BinOp(190, tBool, fx1, b.Extract(tF32, pBb, 0u)), b.BinOp(188, tBool, fx, b.Extract(tF32, pBb, 2u)));
+        uint hitY = b.BinOp(167, tBool, b.BinOp(190, tBool, fy1, b.Extract(tF32, pBb, 1u)), b.BinOp(188, tBool, fy, b.Extract(tF32, pBb, 3u)));
+        uint inBb = b.BinOp(167, tBool, hitX, hitY);
+        b.Emit3(247, lblPathCont, 0u);
+        b.Emit4(250, inBb, lblPathInBb, lblPathCont);
+
+        b.Emit2(248, lblPathInBb);
+        for (int s = 0; s < 16; s = s + 1) { b.Emit3(62, vWind[s], cI0); }
+        uint segStart = b.NewId(); b.Emit4(124, tU32, segStart, b.Extract(tF32, pMeta, 0u));
+        uint segCount = b.NewId(); b.Emit4(124, tU32, segCount, b.Extract(tF32, pMeta, 1u));
+        uint fillRule = b.NewId(); b.Emit4(124, tU32, fillRule, b.Extract(tF32, pMeta, 2u));
+        uint segEnd = b.BinOp(128, tU32, segStart, segCount);
+        b.Emit3(62, vSi, segStart);
+        b.Emit2(249, lblSegHdr);
+
+        // Inner loop: si = segStart .. segEnd - 1
+        b.Emit2(248, lblSegHdr);
+        uint curSi = b.NewId(); b.Emit4(61, tU32, curSi, vSi);
+        uint moreS = b.BinOp(176, tBool, curSi, segEnd);
+        b.Emit4(246, lblSegEnd, lblSegCont, 0u);
+        b.Emit4(250, moreS, lblSegBody, lblSegEnd);
+
+        b.Emit2(248, lblSegBody);
+        uint segPtr = b.NewId(); b.Emit6(65, pUniV4, segPtr, vSegs, cI0, curSi);
+        uint seg = b.NewId(); b.Emit4(61, tV4, seg, segPtr);
+        uint sx0 = b.Extract(tF32, seg, 0u); uint sy0 = b.Extract(tF32, seg, 1u);
+        uint sx1 = b.Extract(tF32, seg, 2u); uint sy1 = b.Extract(tF32, seg, 3u);
+        uint yMin = b.Ext2(tF32, extGlsl, 37u, sy0, sy1);
+        uint yMax = b.Ext2(tF32, extGlsl, 40u, sy0, sy1);
+        uint xMax = b.Ext2(tF32, extGlsl, 40u, sx0, sx1);
+        uint sHitY = b.BinOp(167, tBool, b.BinOp(186, tBool, yMax, fy), b.BinOp(184, tBool, yMin, fy1));
+        uint sHit = b.BinOp(167, tBool, sHitY, b.BinOp(190, tBool, xMax, fx));
+        b.Emit3(247, lblSegCont, 0u);
+        b.Emit4(250, sHit, lblSegHit, lblSegCont);
+
+        b.Emit2(248, lblSegHit);
+        uint dir = SelectI32(b, tI32, b.BinOp(186, tBool, sy1, sy0), cI1, cINeg1);
+        uint invDy = b.BinOp(136, tF32, cF1, b.BinOp(131, tF32, sy1, sy0));
+        uint dx = b.BinOp(131, tF32, sx1, sx0);
+        uint slope = b.BinOp(133, tF32, invDy, dx);
+        for (int s = 0; s < 16; s = s + 1) {
+            uint sy = b.BinOp(129, tF32, fy, cSubY[s]);
+            uint inY = b.BinOp(167, tBool, b.BinOp(190, tBool, sy, yMin), b.BinOp(184, tBool, sy, yMax));
+            uint xInt = b.BinOp(129, tF32, sx0, b.BinOp(133, tF32, b.BinOp(131, tF32, sy, sy0), slope));
+            uint cross = b.BinOp(167, tBool, inY, b.BinOp(186, tBool, xInt, b.BinOp(129, tF32, fx, cSubX[s])));
+            uint delta = SelectI32(b, tI32, cross, dir, cI0);
+            uint oldW = b.NewId(); b.Emit4(61, tI32, oldW, vWind[s]);
+            b.Emit3(62, vWind[s], b.BinOp(128, tI32, oldW, delta));
+        }
+        b.Emit2(249, lblSegCont);
+
+        b.Emit2(248, lblSegCont);
+        b.Emit3(62, vSi, b.BinOp(128, tU32, curSi, cU1));
+        b.Emit2(249, lblSegHdr);
+
+        b.Emit2(248, lblSegEnd);
+        uint isEo = b.BinOp(170, tBool, fillRule, cU1);
+        uint hits = cU0;
+        for (int s = 0; s < 16; s = s + 1) {
+            uint wVal = b.NewId(); b.Emit4(61, tI32, wVal, vWind[s]);
+            uint eoBit = b.BinOp(171, tBool, b.BinOp(199, tI32, wVal, cI1), cI0);
+            uint nzBit = b.BinOp(171, tBool, wVal, cI0);
+            uint eoAdd = SelectU32(b, tU32, eoBit, cU1, cU0);
+            uint nzAdd = SelectU32(b, tU32, nzBit, cU1, cU0);
+            hits = b.BinOp(128, tU32, hits, SelectU32(b, tU32, isEo, eoAdd, nzAdd));
+        }
+        uint hasHits = b.BinOp(171, tBool, hits, cU0);
+        b.Emit3(247, lblPathCont, 0u);
+        b.Emit4(250, hasHits, lblBlend, lblPathCont);
+
+        b.Emit2(248, lblBlend);
+        uint hitsF = b.NewId(); b.Emit4(112, tF32, hitsF, hits);
+        uint a = b.BinOp(133, tF32, b.Extract(tF32, pCol, 3u), b.BinOp(133, tF32, hitsF, cFInv16));
+        uint a3 = b.Vec3Splat(tV3, a);
+        uint curCol = b.NewId(); b.Emit4(61, tV4, curCol, vCol);
+        uint newRgb = b.Ext3(tV3, extGlsl, 46u, b.SwizzleXyz(tV3, curCol), b.SwizzleXyz(tV3, pCol), a3);
+        uint newA = b.BinOp(129, tF32, a, b.BinOp(133, tF32, b.Extract(tF32, curCol, 3u), b.BinOp(131, tF32, cF1, a)));
+        uint nextCol = b.NewId(); b.Emit5(80, tV4, nextCol, newRgb, newA);
+        b.Emit3(62, vCol, nextCol);
+        b.Emit2(249, lblPathCont);
+
+        b.Emit2(248, lblPathCont);
+        b.Emit3(62, vK, b.BinOp(128, tU32, curK, cU1));
+        b.Emit2(249, lblPathHdr);
+
+        b.Emit2(248, lblPathEnd);
+        uint outCol = b.NewId(); b.Emit4(61, tV4, outCol, vCol);
+        uint clamped = b.Ext3(tV4, extGlsl, 43u, outCol, cV4Zero, cV4One);
+        uint pxI = b.NewId(); b.Emit4(124, tI32, pxI, px);
+        uint pyI = b.NewId(); b.Emit4(124, tI32, pyI, py);
+        uint coord = b.NewId(); b.Emit5(80, tIV2, coord, pxI, pyI);
+        uint dstImg = b.NewId(); b.Emit4(61, tStore8, dstImg, vOut);
+        b.Emit4(99, dstImg, coord, clamped);
+        b.Emit2(249, lblEnd);
+
+        b.Emit2(248, lblEnd);
+        b.Emit1(253);
+        b.Emit1(56);
+        return b.Finish();
+    }
+}
