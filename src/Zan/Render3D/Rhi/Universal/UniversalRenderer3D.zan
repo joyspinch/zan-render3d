@@ -49,6 +49,10 @@ public sealed class UniversalLighting3D {
     public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
     public bool HemiEnabled;
     public float WeatherStrength;
+    public bool ShadowsEnabled;
+    public float ShadowStrength;
+    public float ShadowHalfExtent;
+    public float ShadowCenterX; public float ShadowCenterY; public float ShadowCenterZ;
     public bool FlipYForVulkanViewProj; // true: 输入矩阵为 Vulkan 翻转 Y 投影（D3D12/Metal/SoftRaster 自动对齐）
 
     public UniversalLighting3D() {
@@ -70,6 +74,10 @@ public sealed class UniversalLighting3D {
         this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
         this.HemiEnabled = false;
         this.WeatherStrength = 0.0f;
+        this.ShadowsEnabled = false;
+        this.ShadowStrength = 0.72f;
+        this.ShadowHalfExtent = 28.0f;
+        this.ShadowCenterX = 0.0f; this.ShadowCenterY = 0.0f; this.ShadowCenterZ = 0.0f;
         this.FlipYForVulkanViewProj = true;
     }
 
@@ -1131,6 +1139,12 @@ public sealed class UniversalRenderer3D : IDisposable {
             ml.HemiGroundR = l.HemiGroundR; ml.HemiGroundG = l.HemiGroundG; ml.HemiGroundB = l.HemiGroundB;
             ml.HemiEnabled = l.HemiEnabled;
             ml.WeatherStrength = l.WeatherStrength;
+            ml.ShadowsEnabled = l.ShadowsEnabled;
+            ml.ShadowStrength = l.ShadowStrength;
+            ml.ShadowHalfExtent = l.ShadowHalfExtent;
+            ml.ShadowCenterX = l.ShadowCenterX;
+            ml.ShadowCenterY = l.ShadowCenterY;
+            ml.ShadowCenterZ = l.ShadowCenterZ;
             ml.FlipYForVulkanViewProj = l.FlipYForVulkanViewProj;
 
             it.VertexBuffer = e.GpuVb;

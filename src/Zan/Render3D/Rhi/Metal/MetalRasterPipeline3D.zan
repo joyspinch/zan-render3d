@@ -32,6 +32,10 @@ public sealed class MetalRasterLighting3D {
     public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
     public bool HemiEnabled;
     public float WeatherStrength;
+    public bool ShadowsEnabled;
+    public float ShadowStrength;
+    public float ShadowHalfExtent;
+    public float ShadowCenterX; public float ShadowCenterY; public float ShadowCenterZ;
     public bool FlipYForVulkanViewProj; // true: 直接复用 Vulkan Y 翻转投影矩阵；false: 原生 Metal +Y 向上矩阵
 
     public MetalRasterLighting3D() {
@@ -52,6 +56,10 @@ public sealed class MetalRasterLighting3D {
         this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
         this.HemiEnabled = false;
         this.WeatherStrength = 0.0f;
+        this.ShadowsEnabled = false;
+        this.ShadowStrength = 0.72f;
+        this.ShadowHalfExtent = 28.0f;
+        this.ShadowCenterX = 0.0f; this.ShadowCenterY = 0.0f; this.ShadowCenterZ = 0.0f;
         this.FlipYForVulkanViewProj = true;
     }
 }
@@ -75,7 +83,8 @@ internal sealed class MetalTexEntry {
 public sealed class MetalRasterPipeline3D : IDisposable {
     public const int VertexStrideBytes = 48; // pos(12) + normal(12) + uv(8) + color(16)
     public const long InstanceStrideBytes = 96L; // uModel(64) + uAlbedoRough(16) + uMetalExpNormAo(16)
-    private const long FrameUniformBytes = 144L; // uViewProj(64) + uLightDirFlip(16) + uCamPosWeather(16) + uLightColAmb(16) + uHemiSkyOn(16) + uHemiGround(16)
+    private const long FrameUniformBytes = 224L; // uViewProj(64) + uLightViewProj(64) + uLightDirFlip(16) + uCamPosWeather(16) + uLightColAmb(16) + uHemiSkyOn(16) + uHemiGround(16) + uShadowParams(16)
+    private const int ShadowMapSize = 1024;
     // 保留旧常量以兼容调用方。此值只决定初始容量，RenderFrame 可按需扩容。
     public const int MaxDrawsPerFrame = RasterInstanceBuffer3D.InitialCapacity;
     private const int FastTexCap = 1024;
@@ -87,13 +96,18 @@ public sealed class MetalRasterPipeline3D : IDisposable {
 
     private nint library;
     private nint pso;
+    private nint shadowPso;
     private nint depthStencilState;
     private nint colorTex;
     private nint depthTex;
+    private nint shadowTex;
     private nint passDesc;
     private nint passCa0;
     private nint passDa;
+    private nint shadowPassDesc;
+    private nint shadowPassDa;
     private nint regionScratch;
+    private float[] lightVpScratch;
     // 实例缓冲帧环：GPU 读第 N 帧时 CPU 已在写第 N+1 帧，各用各的槽；槽复用前只等它自己的那一帧。
     private const int CbRing = 3;
     private RasterInstanceBuffer3D[] cbRing;
@@ -273,8 +287,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     public int Height { get { return this.height; } }
     internal nint ColorTextureObj { get { return this.colorTex; } }
 
-    // MSL 2.x 完整 Cook-Torrance GGX PBR + 切线空间法线贴图(dfdx/dfdy Cotangent TBN) + 打包 ORM(AO/Roughness/Metallic) + 半球 IBL + ACES Filmic 着色器。
-    // 帧级相机与光照常量绑定至 [[buffer(2)]]（144B），单实例 [[buffer(1)]] 保持 96B（16B 对齐），复用末尾 8B 打包 NormalScale/AoStrength。
+    // MSL 2.x 完整双通道硬件方向阴影(D32Float + 9-tap PCF) + Cook-Torrance GGX PBR + Cotangent TBN 法线 + 打包 ORM + 半球 IBL + ACES Filmic 着色器。
+    // 帧级相机、阴影矩阵与光照常量绑定至 [[buffer(2)]]（224B），单实例 [[buffer(1)]] 保持 96B（16B 对齐）。
     public static string BuildPbrMslSource() {
         return "#include <metal_stdlib>\n"
              + "using namespace metal;\n"
@@ -286,17 +300,33 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "};\n"
              + "struct FrameUniforms {\n"
              + "  float4x4 uViewProj;\n"
+             + "  float4x4 uLightViewProj;\n"
              + "  float4 uLightDirFlip;\n"
              + "  float4 uCamPosWeather;\n"
              + "  float4 uLightColAmb;\n"
              + "  float4 uHemiSkyOn;\n"
              + "  float4 uHemiGround;\n"
+             + "  float4 uShadowParams;\n"
              + "};\n"
              + "struct InstanceData {\n"
              + "  float4x4 uModel;\n"
              + "  float4 uAlbedoRough;\n"
              + "  float4 uMetalExpNormAo;\n"
              + "};\n"
+             + "struct ShadowVSOut {\n"
+             + "  float4 svPos [[position]];\n"
+             + "};\n"
+             + "vertex ShadowVSOut VSShadow(const device Vertex48* verts [[buffer(0)]],\n"
+             + "                            const device InstanceData* instances [[buffer(1)]],\n"
+             + "                            constant FrameUniforms& frame [[buffer(2)]],\n"
+             + "                            uint vid [[vertex_id]], uint id [[instance_id]]) {\n"
+             + "  const device InstanceData& cb = instances[id];\n"
+             + "  Vertex48 v = verts[vid];\n"
+             + "  float4 wp = cb.uModel * float4(float3(v.pos), 1.0);\n"
+             + "  ShadowVSOut o;\n"
+             + "  o.svPos = frame.uLightViewProj * wp;\n"
+             + "  return o;\n"
+             + "}\n"
              + "struct VSOut {\n"
              + "  float4 svPos [[position]];\n"
              + "  float4 lightDirRough [[flat]];\n"
@@ -306,6 +336,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  float4 normAoWeather [[flat]];\n"
              + "  float4 hemiSky [[flat]];\n"
              + "  float4 hemiGround [[flat]];\n"
+             + "  float4 shadowParams [[flat]];\n"
+             + "  float4 lightSpacePos;\n"
              + "  float3 wPos;\n"
              + "  float3 wNrm;\n"
              + "  float2 uv;\n"
@@ -320,10 +352,12 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  float4 wp = cb.uModel * float4(float3(v.pos), 1.0);\n"
              + "  float4 cp = frame.uViewProj * wp;\n"
              + "  if (frame.uLightDirFlip.w > 0.5) { cp.y = -cp.y; }\n"
+             + "  float3 wn = (cb.uModel * float4(float3(v.nrm), 0.0)).xyz;\n"
+             + "  float3 wnUnit = normalize(wn + float3(0.0, 1e-6, 0.0));\n"
              + "  VSOut o;\n"
              + "  o.svPos = cp;\n"
              + "  o.wPos = wp.xyz;\n"
-             + "  o.wNrm = (cb.uModel * float4(float3(v.nrm), 0.0)).xyz;\n"
+             + "  o.wNrm = wn;\n"
              + "  o.uv = float2(v.uv);\n"
              + "  o.col = float4(v.col);\n"
              + "  o.lightDirRough = float4(frame.uLightDirFlip.xyz, cb.uAlbedoRough.w);\n"
@@ -333,13 +367,17 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  o.normAoWeather = float4(cb.uMetalExpNormAo.z, cb.uMetalExpNormAo.w, frame.uCamPosWeather.w, frame.uHemiSkyOn.w);\n"
              + "  o.hemiSky = frame.uHemiSkyOn;\n"
              + "  o.hemiGround = frame.uHemiGround;\n"
+             + "  o.shadowParams = frame.uShadowParams;\n"
+             + "  o.lightSpacePos = frame.uLightViewProj * float4(wp.xyz + wnUnit * 0.045, 1.0);\n"
              + "  return o;\n"
              + "}\n"
              + "fragment float4 PSMain(VSOut i [[stage_in]],\n"
              + "                       texture2d<float> uAlbedoTex [[texture(0)]],\n"
              + "                       texture2d<float> uNormalTex [[texture(1)]],\n"
-             + "                       texture2d<float> uOrmTex [[texture(2)]]) {\n"
+             + "                       texture2d<float> uOrmTex [[texture(2)]],\n"
+             + "                       depth2d<float> uShadowTex [[texture(3)]]) {\n"
              + "  constexpr sampler uLinearSamp(mag_filter::linear, min_filter::linear, address::repeat);\n"
+             + "  constexpr sampler uShadowSamp(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::less_equal);\n"
              + "  float3 N = normalize(i.wNrm);\n"
              + "  float normScale = i.normAoWeather.x;\n"
              + "  if (normScale > 0.001) {\n"
@@ -380,6 +418,25 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  float ndh = max(dot(N, H), 0.0);\n"
              + "  float ndv = max(dot(N, V), 0.001);\n"
              + "  float vdh = max(dot(V, H), 0.0);\n"
+             + "  float shadowVis = 1.0;\n"
+             + "  if (i.shadowParams.x > 0.5 && ndl > 0.001) {\n"
+             + "    float3 ls = i.lightSpacePos.xyz / max(i.lightSpacePos.w, 1e-6);\n"
+             + "    float2 suv = float2(ls.x * 0.5 + 0.5, 0.5 - ls.y * 0.5);\n"
+             + "    if (suv.x > 0.01 && suv.x < 0.99 && suv.y > 0.01 && suv.y < 0.99 && ls.z > 0.0 && ls.z < 1.0) {\n"
+             + "      float texel = i.shadowParams.z;\n"
+             + "      float bias = max(i.shadowParams.w * (1.0 - ndl) * 2.2, i.shadowParams.w * 0.45);\n"
+             + "      float refD = ls.z - bias;\n"
+             + "      float pcf = 0.0;\n"
+             + "      for (int ox = -1; ox <= 1; ++ox) {\n"
+             + "        for (int oy = -1; oy <= 1; ++oy) {\n"
+             + "          pcf += uShadowTex.sample_compare(uShadowSamp, suv + float2(float(ox), float(oy)) * texel, refD);\n"
+             + "        }\n"
+             + "      }\n"
+             + "      pcf *= (1.0 / 9.0);\n"
+             + "      float edgeFade = smoothstep(0.01, 0.06, min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y)));\n"
+             + "      shadowVis = mix(1.0, mix(1.0 - clamp(i.shadowParams.y, 0.0, 0.95), 1.0, pcf), edgeFade);\n"
+             + "    }\n"
+             + "  }\n"
              + "  float a = rough * rough;\n"
              + "  float a2 = a * a;\n"
              + "  float dT = ndh * ndh * (a2 - 1.0) + 1.0;\n"
@@ -394,7 +451,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  float omv2 = omv * omv;\n"
              + "  float3 F = f0 + (1.0 - f0) * (omv2 * omv2 * omv);\n"
              + "  float3 kD = (1.0 - F) * (1.0 - metal);\n"
-             + "  float3 direct = (kD * baseCol + F * specSc) * i.lightColAmb.rgb * ndl;\n"
+             + "  float3 direct = (kD * baseCol + F * specSc) * i.lightColAmb.rgb * (ndl * shadowVis);\n"
              + "  float3 ambTerm = baseCol * i.lightColAmb.w * ao;\n"
              + "  if (i.normAoWeather.w > 0.5) {\n"
              + "    float up = N.y * 0.5 + 0.5;\n"
@@ -428,7 +485,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
 
         nint dev = this.mtl.RawDevice;
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
-        nint vsFn = (nint)0; nint psFn = (nint)0; nint rpd = (nint)0; nint dsd = (nint)0;
+        nint vsFn = (nint)0; nint psFn = (nint)0; nint svsFn = (nint)0;
+        nint rpd = (nint)0; nint srpd = (nint)0; nint dsd = (nint)0;
         bool stageOk = false;
         try {
             nint nsSrc = MakeNsString(BuildPbrMslSource());
@@ -439,7 +497,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
 
             vsFn = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("VSMain"));
             psFn = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("PSMain"));
-            if (vsFn == (nint)0 || psFn == (nint)0) { return false; }
+            svsFn = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("VSShadow"));
+            if (vsFn == (nint)0 || psFn == (nint)0 || svsFn == (nint)0) { return false; }
 
             rpd = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsRpd, selAlloc), selInit);
             if (rpd == (nint)0) { return false; }
@@ -453,6 +512,15 @@ public sealed class MetalRasterPipeline3D : IDisposable {
             nint psoObj = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, rpd, ref psoErr);
             if (psoObj == (nint)0) { return false; }
             this.pso = psoObj;
+
+            srpd = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsRpd, selAlloc), selInit);
+            if (srpd == (nint)0) { return false; }
+            NativeMemory.InvokeVoid(fnSend, srpd, selSetVertexFunc, svsFn);
+            NativeMemory.InvokeVoid(fnSend, srpd, selSetDepthFmt, 252UL);
+            nint spsoErr = (nint)0;
+            nint spsoObj = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, srpd, ref spsoErr);
+            if (spsoObj == (nint)0) { return false; }
+            this.shadowPso = spsoObj;
 
             dsd = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsDsd, selAlloc), selInit);
             if (dsd == (nint)0) { return false; }
@@ -472,6 +540,11 @@ public sealed class MetalRasterPipeline3D : IDisposable {
             NativeMemory.InvokeVoid(fnSend, dtd, selSetStorageMode, 2UL);
             this.depthTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, dtd);
 
+            nint std = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 252UL, (ulong)ShadowMapSize, (ulong)ShadowMapSize, 0);
+            NativeMemory.InvokeVoid(fnSend, std, selSetUsage, 5UL);
+            NativeMemory.InvokeVoid(fnSend, std, selSetStorageMode, 2UL);
+            this.shadowTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, std);
+
             this.passDesc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selAlloc), selInit);
             if (this.passDesc != (nint)0 && this.colorTex != (nint)0 && this.depthTex != (nint)0) {
                 this.passCa0 = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, this.passDesc, selColorAtts), selObjAtIdx, 0UL);
@@ -485,17 +558,28 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                 NativeMemory.InvokeVoid(fnSend, this.passDa, selSetStoreAction, 0UL);
                 NativeMemory.InvokeVoid(fnSend, this.passDa, selSetClearDepth, 1.0);
             }
+            this.shadowPassDesc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selAlloc), selInit);
+            if (this.shadowPassDesc != (nint)0 && this.shadowTex != (nint)0) {
+                this.shadowPassDa = NativeMemory.Invoke<nint>(fnSend, this.shadowPassDesc, selDepthAtt);
+                NativeMemory.InvokeVoid(fnSend, this.shadowPassDa, selSetTexture, this.shadowTex);
+                NativeMemory.InvokeVoid(fnSend, this.shadowPassDa, selSetLoadAction, 2UL);
+                NativeMemory.InvokeVoid(fnSend, this.shadowPassDa, selSetStoreAction, 1UL);
+                NativeMemory.InvokeVoid(fnSend, this.shadowPassDa, selSetClearDepth, 1.0);
+            }
             stageOk = true;
         } finally {
             if (dsd != (nint)0) { NativeMemory.InvokeVoid(fnSend, dsd, selRelease); }
+            if (srpd != (nint)0) { NativeMemory.InvokeVoid(fnSend, srpd, selRelease); }
             if (rpd != (nint)0) { NativeMemory.InvokeVoid(fnSend, rpd, selRelease); }
+            if (svsFn != (nint)0) { NativeMemory.InvokeVoid(fnSend, svsFn, selRelease); }
             if (psFn != (nint)0) { NativeMemory.InvokeVoid(fnSend, psFn, selRelease); }
             if (vsFn != (nint)0) { NativeMemory.InvokeVoid(fnSend, vsFn, selRelease); }
             if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
             if (!stageOk) { this.Dispose(); }
         }
 
-        this.regionScratch = NativeMemory.Alloc(256);
+        this.regionScratch = NativeMemory.Alloc(512);
+        this.lightVpScratch = new float[16];
         this.cbRing = new RasterInstanceBuffer3D[CbRing];
         this.cbFence = new nint[CbRing];
         this.cbIdx = 0;
@@ -627,32 +711,94 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         NativeMemory.At<float>(p, 23L) = l.AoStrength;
     }
 
-    private static void WriteFrameUniforms(nint p, MetalRasterLighting3D l) {
+    // 构造带纹素对齐防抖的右手正交方向光视图投影矩阵（列主序，Metal [0,1] 深度）。
+    public static void BuildDirectionalShadowViewProjColMajor(MetalRasterLighting3D l, float[] outMat16) {
+        if (outMat16 == null || outMat16.Length < 16) { return; }
+        float lx = l.LightDirX; float ly = l.LightDirY; float lz = l.LightDirZ;
+        float ll = (float)Math.Sqrt((double)(lx * lx + ly * ly + lz * lz));
+        if (ll < 1e-5f) { lx = 0.35f; ly = 0.80f; lz = 0.48f; ll = (float)Math.Sqrt((double)(lx * lx + ly * ly + lz * lz)); }
+        lx = lx / ll; ly = ly / ll; lz = lz / ll;
+
+        float fx = -lx; float fy = -ly; float fz = -lz;
+        float upX = 0.0f; float upY = 1.0f; float upZ = 0.0f;
+        if (fy > 0.96f || fy < -0.96f) { upY = 0.0f; upZ = 1.0f; }
+        float rx = fy * upZ - fz * upY;
+        float ry = fz * upX - fx * upZ;
+        float rz = fx * upY - fy * upX;
+        float rl = (float)Math.Sqrt((double)(rx * rx + ry * ry + rz * rz));
+        if (rl < 1e-5f) { rx = 1.0f; ry = 0.0f; rz = 0.0f; rl = 1.0f; }
+        rx = rx / rl; ry = ry / rl; rz = rz / rl;
+        float ux = ry * fz - rz * fy;
+        float uy = rz * fx - rx * fz;
+        float uz = rx * fy - ry * fx;
+
+        float halfExt = l.ShadowHalfExtent > 1.0f ? l.ShadowHalfExtent : 28.0f;
+        float texelWorld = (halfExt * 2.0f) / (float)ShadowMapSize;
+        float cx = l.ShadowCenterX; float cy = l.ShadowCenterY; float cz = l.ShadowCenterZ;
+        // 纹素网格对齐：消除相机移动时的阴影边缘闪烁。
+        float pr = rx * cx + ry * cy + rz * cz;
+        float pu = ux * cx + uy * cy + uz * cz;
+        float pf = fx * cx + fy * cy + fz * cz;
+        pr = (float)Math.Floor((double)(pr / texelWorld)) * texelWorld;
+        pu = (float)Math.Floor((double)(pu / texelWorld)) * texelWorld;
+        cx = rx * pr + ux * pu + fx * pf;
+        cy = ry * pr + uy * pu + fy * pf;
+        cz = rz * pr + uz * pu + fz * pf;
+
+        float dist = halfExt * 2.5f;
+        float ex = cx + lx * dist; float ey = cy + ly * dist; float ez = cz + lz * dist;
+        float zNear = 0.1f;
+        float zFar = halfExt * 5.2f;
+        float invExt = 1.0f / halfExt;
+        float invDepth = 1.0f / (zFar - zNear);
+
+        float tx = -(rx * ex + ry * ey + rz * ez);
+        float ty = -(ux * ex + uy * ey + uz * ez);
+        float tz = (fx * ex + fy * ey + fz * ez);
+
+        outMat16[0]  = rx * invExt;  outMat16[4]  = ry * invExt;  outMat16[8]  = rz * invExt;  outMat16[12] = tx * invExt;
+        outMat16[1]  = ux * invExt;  outMat16[5]  = uy * invExt;  outMat16[9]  = uz * invExt;  outMat16[13] = ty * invExt;
+        outMat16[2]  = fx * invDepth; outMat16[6] = fy * invDepth; outMat16[10] = fz * invDepth; outMat16[14] = (-tz - zNear) * invDepth;
+        outMat16[3]  = 0.0f;         outMat16[7]  = 0.0f;         outMat16[11] = 0.0f;         outMat16[15] = 1.0f;
+    }
+
+    private void WriteFrameUniforms(nint p, MetalRasterLighting3D l) {
         if (l.ViewProjColMajor != null && l.ViewProjColMajor.Length >= 16) {
             NativeMemory.Copy(p, (nint)l.ViewProjColMajor, 64);
         } else {
             NativeMemory.Fill(p, 0, 64);
         }
-        NativeMemory.At<float>(p, 16L) = l.LightDirX;
-        NativeMemory.At<float>(p, 17L) = l.LightDirY;
-        NativeMemory.At<float>(p, 18L) = l.LightDirZ;
-        NativeMemory.At<float>(p, 19L) = l.FlipYForVulkanViewProj ? 1.0f : 0.0f;
-        NativeMemory.At<float>(p, 20L) = l.CamPosX;
-        NativeMemory.At<float>(p, 21L) = l.CamPosY;
-        NativeMemory.At<float>(p, 22L) = l.CamPosZ;
-        NativeMemory.At<float>(p, 23L) = l.WeatherStrength;
-        NativeMemory.At<float>(p, 24L) = l.LightR;
-        NativeMemory.At<float>(p, 25L) = l.LightG;
-        NativeMemory.At<float>(p, 26L) = l.LightB;
-        NativeMemory.At<float>(p, 27L) = l.Ambient;
-        NativeMemory.At<float>(p, 28L) = l.HemiSkyR;
-        NativeMemory.At<float>(p, 29L) = l.HemiSkyG;
-        NativeMemory.At<float>(p, 30L) = l.HemiSkyB;
-        NativeMemory.At<float>(p, 31L) = l.HemiEnabled ? 1.0f : 0.0f;
-        NativeMemory.At<float>(p, 32L) = l.HemiGroundR;
-        NativeMemory.At<float>(p, 33L) = l.HemiGroundG;
-        NativeMemory.At<float>(p, 34L) = l.HemiGroundB;
-        NativeMemory.At<float>(p, 35L) = 0.0f;
+        if (this.lightVpScratch == null) { this.lightVpScratch = new float[16]; }
+        if (l.ShadowsEnabled) {
+            BuildDirectionalShadowViewProjColMajor(l, this.lightVpScratch);
+            NativeMemory.Copy(p + (nint)64, (nint)this.lightVpScratch, 64);
+        } else {
+            NativeMemory.Fill(p + (nint)64, 0, 64);
+        }
+        NativeMemory.At<float>(p, 32L) = l.LightDirX;
+        NativeMemory.At<float>(p, 33L) = l.LightDirY;
+        NativeMemory.At<float>(p, 34L) = l.LightDirZ;
+        NativeMemory.At<float>(p, 35L) = l.FlipYForVulkanViewProj ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 36L) = l.CamPosX;
+        NativeMemory.At<float>(p, 37L) = l.CamPosY;
+        NativeMemory.At<float>(p, 38L) = l.CamPosZ;
+        NativeMemory.At<float>(p, 39L) = l.WeatherStrength;
+        NativeMemory.At<float>(p, 40L) = l.LightR;
+        NativeMemory.At<float>(p, 41L) = l.LightG;
+        NativeMemory.At<float>(p, 42L) = l.LightB;
+        NativeMemory.At<float>(p, 43L) = l.Ambient;
+        NativeMemory.At<float>(p, 44L) = l.HemiSkyR;
+        NativeMemory.At<float>(p, 45L) = l.HemiSkyG;
+        NativeMemory.At<float>(p, 46L) = l.HemiSkyB;
+        NativeMemory.At<float>(p, 47L) = l.HemiEnabled ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 48L) = l.HemiGroundR;
+        NativeMemory.At<float>(p, 49L) = l.HemiGroundG;
+        NativeMemory.At<float>(p, 50L) = l.HemiGroundB;
+        NativeMemory.At<float>(p, 51L) = 0.0f;
+        NativeMemory.At<float>(p, 52L) = l.ShadowsEnabled ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 53L) = l.ShadowStrength;
+        NativeMemory.At<float>(p, 54L) = 1.0f / (float)ShadowMapSize;
+        NativeMemory.At<float>(p, 55L) = 0.0014f;
     }
 
     [AlwaysInline]
@@ -665,7 +811,10 @@ public sealed class MetalRasterPipeline3D : IDisposable {
             a.LightR != b.LightR || a.LightG != b.LightG || a.LightB != b.LightB || a.Ambient != b.Ambient ||
             a.WeatherStrength != b.WeatherStrength || a.HemiEnabled != b.HemiEnabled ||
             a.HemiSkyR != b.HemiSkyR || a.HemiSkyG != b.HemiSkyG || a.HemiSkyB != b.HemiSkyB ||
-            a.HemiGroundR != b.HemiGroundR || a.HemiGroundG != b.HemiGroundG || a.HemiGroundB != b.HemiGroundB) {
+            a.HemiGroundR != b.HemiGroundR || a.HemiGroundG != b.HemiGroundG || a.HemiGroundB != b.HemiGroundB ||
+            a.ShadowsEnabled != b.ShadowsEnabled || a.ShadowStrength != b.ShadowStrength ||
+            a.ShadowHalfExtent != b.ShadowHalfExtent || a.ShadowCenterX != b.ShadowCenterX ||
+            a.ShadowCenterY != b.ShadowCenterY || a.ShadowCenterZ != b.ShadowCenterZ) {
             return false;
         }
         float[] va = a.ViewProjColMajor;
@@ -707,10 +856,12 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         nint cbPtr = this.mtl.MappedPointerUnsynced(cbHandle);
         if (cbObj == (nint)0 || cbPtr == (nint)0) { return false; }
 
+        MetalRasterLighting3D shadowLit = null;
         for (int i = 0; i < drawCount; i = i + 1) {
             MetalDrawItem3D it = items[i];
             if (it != null && it.Lighting != null) {
                 WriteInstance(cbPtr + (nint)((long)i * InstanceStrideBytes), it.Lighting);
+                if (shadowLit == null && it.Lighting.ShadowsEnabled) { shadowLit = it.Lighting; }
             }
         }
 
@@ -722,11 +873,58 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         try {
         nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
         if (cb != (nint)0) {
+            // Pass 1: 硬件深度方向阴影贴图（仅在开启阴影时执行，零额外开销）
+            if (shadowLit != null && this.shadowPso != (nint)0 && this.shadowPassDesc != (nint)0) {
+                nint senc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.shadowPassDesc);
+                if (senc != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, senc, selSetPso, this.shadowPso);
+                    NativeMemory.InvokeVoid(fnSend, senc, selSetDss, this.depthStencilState);
+                    NativeMemory.InvokeVoid(fnSend, senc, selSetCullMode, 0UL);
+                    this.WriteFrameUniforms(frameScratch, shadowLit);
+                    NativeMemory.InvokeVoid(fnSend, senc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                    nint sLastVb = (nint)0;
+                    bool sCbBound = false;
+                    for (int i = 0; i < drawCount; i = i + 1) {
+                        MetalDrawItem3D it = items[i];
+                        if (it == null || it.Lighting == null || it.VertexCount <= 0 || it.IndexCount <= 0) { continue; }
+                        nint vbObj = this.mtl.GetBufferObj(it.VertexBuffer);
+                        nint ibObj = this.mtl.GetBufferObj(it.IndexBuffer);
+                        if (vbObj == (nint)0 || ibObj == (nint)0) { continue; }
+                        ulong cbOff = (ulong)((long)i * InstanceStrideBytes);
+                        if (vbObj != sLastVb) {
+                            NativeMemory.InvokeVoid(fnSend, senc, selSetVb, vbObj, 0UL, 0UL);
+                            sLastVb = vbObj;
+                        }
+                        if (!sCbBound) {
+                            NativeMemory.InvokeVoid(fnSend, senc, selSetVb, cbObj, cbOff, 1UL);
+                            sCbBound = true;
+                        } else {
+                            NativeMemory.InvokeVoid(fnSend, senc, selSetVbOff, cbOff, 1UL);
+                        }
+                        int end = i + 1;
+                        while (end < drawCount) {
+                            MetalDrawItem3D next = items[end];
+                            if (next == null || next.Lighting == null ||
+                                next.VertexBuffer != it.VertexBuffer || next.VertexCount != it.VertexCount ||
+                                next.IndexBuffer != it.IndexBuffer || next.IndexCount != it.IndexCount) { break; }
+                            end++;
+                        }
+                        NativeMemory.InvokeVoid(fnSend, senc, selDrawIndexed, 3UL, (ulong)it.IndexCount, 1UL, ibObj, 0UL, (ulong)(end - i));
+                        i = end - 1;
+                    }
+                    NativeMemory.InvokeVoid(fnSend, senc, selEndEncoding);
+                }
+            }
+
+            // Pass 2: 主 PBR + 9-tap PCF 软阴影光栅化通道
             nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.passDesc);
             if (enc != (nint)0) {
                 NativeMemory.InvokeVoid(fnSend, enc, selSetPso, this.pso);
                 NativeMemory.InvokeVoid(fnSend, enc, selSetDss, this.depthStencilState);
                 NativeMemory.InvokeVoid(fnSend, enc, selSetCullMode, 0UL);
+                if (this.shadowTex != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, this.shadowTex, 3UL);
+                }
                 nint lastTex = (nint)0;
                 nint lastNormTex = (nint)0;
                 nint lastOrmTex = (nint)0;
@@ -741,7 +939,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                     nint ibObj = this.mtl.GetBufferObj(it.IndexBuffer);
                     if (vbObj == (nint)0 || ibObj == (nint)0) { continue; }
                     if (!frameBound || !SameFrameUniforms(lastFrameLit, it.Lighting)) {
-                        WriteFrameUniforms(frameScratch, it.Lighting);
+                        this.WriteFrameUniforms(frameScratch, it.Lighting);
                         NativeMemory.InvokeVoid(fnSend, enc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
                         lastFrameLit = it.Lighting;
                         frameBound = true;
@@ -858,6 +1056,10 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         if (this.fastTexObjs != null) {
             for (int i = 0; i < FastTexCap; i = i + 1) { this.fastTexObjs[i] = (nint)0; }
         }
+        if (this.shadowPassDesc != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.shadowPassDesc, selRelease); this.shadowPassDesc = (nint)0; }
+        this.shadowPassDa = (nint)0;
+        if (this.shadowTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.shadowTex, selRelease); this.shadowTex = (nint)0; }
+        if (this.shadowPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.shadowPso, selRelease); this.shadowPso = (nint)0; }
         if (this.passDesc != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.passDesc, selRelease); this.passDesc = (nint)0; }
         this.passCa0 = (nint)0;
         this.passDa = (nint)0;
