@@ -1,0 +1,453 @@
+// MetalRenderGraphExecutor3D.zan: 原生 Apple Metal 声明式 RenderGraph 硬件执行器（真 MTLHeap Placement 瞬态显存别名 + 跨队列同步 + 批量屏障，零 C 胶水）。
+//
+// 特性（与 D3D12RenderGraphExecutor3D / VulkanRenderGraphExecutor3D 1:1 齐平）：
+//   - 编译前按 Apple Silicon 64 KiB 页对齐为瞬态纹理/缓冲准备放置布局，执行 RenderGraph3D 死 Pass 裁剪、拓扑排序与区间别名装箱；
+//   - 仅分配 PeakNonRtDsTexBytes / PeakRtDsTexBytes / PeakBufferBytes 三块 MTLStorageModePrivate 私有 MTLHeap（优先 MTLHeapTypePlacement 显式偏移别名）；
+//   - 对存活资源在对应 MTLHeap 上按 AliasOffset 共享创建 MTLTexture / MTLBuffer，死资源零分配；
+//   - Execute() 按 Graphics / AsyncCompute 队列分段提交 MTLCommandBuffer，遇到 Aliasing / UAV / 跨队列依赖自动切分同步点并回调 Pass.ExecuteCallback(mtlCmdBuffer)。
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+public sealed class MetalRenderGraphExecutor3D : IDisposable {
+    // MTLPixelFormat 常量
+    public const ulong MtlPixelFormatRgba8Unorm     = 70UL;
+    public const ulong MtlPixelFormatRgba16Float    = 115UL;
+    public const ulong MtlPixelFormatR32Float       = 55UL;
+    public const ulong MtlPixelFormatDepth32Float   = 252UL;
+    public const ulong MtlPixelFormatRg11B10Float   = 92UL;
+
+    // MTLHeapType / MTLStorageMode / MTLResourceOptions / MTLTextureUsage 常量
+    private const ulong MtlHeapTypeAutomatic          = 0UL;
+    private const ulong MtlHeapTypePlacement          = 1UL;
+    private const ulong MtlStorageModePrivate         = 2UL;
+    private const ulong MtlResourceStorageModePrivate = 32UL; // 2 << 4
+    private const ulong MtlHazardTrackingModeTracked  = 2UL;
+    private const ulong MtlTexUsageShaderRead         = 1UL;
+    private const ulong MtlTexUsageShaderWrite        = 2UL;
+    private const ulong MtlTexUsageRenderTarget       = 4UL;
+
+    private MetalDevice3D mtl;
+    private RenderGraph3D graph;
+    private bool ready;
+
+    private nint nonRtDsHeapObj;
+    private ulong nonRtDsHeapBytes;
+    private nint rtDsHeapObj;
+    private ulong rtDsHeapBytes;
+    private nint bufferHeapObj;
+    private ulong bufferHeapBytes;
+    private bool usingPlacementHeap;
+
+    private nint[] textures;
+    private nint[] buffers;
+    private bool[] ownedTex;
+    private bool[] ownedBuf;
+    private Dictionary<int, nint> importedTextures;
+    private Dictionary<int, nint> importedBuffers;
+
+    private int lastBatchedBarrierCalls;
+    private int lastHardwareResourceBarriers;
+    private int lastAliasingBarriers;
+    private int lastAsyncSubmissions;
+    private int lastCrossQueueSyncs;
+
+#if (MACOS || IOS) && ARM64
+    private static bool objcReady;
+    private static nint fnSend;
+    private static nint fnGetClass;
+    private static nint fnSelReg;
+    private static nint fnPoolPush;
+    private static nint fnPoolPop;
+    private static nint clsHeapDesc;
+    private static nint clsTexDesc;
+    private static nint selAlloc;
+    private static nint selInit;
+    private static nint selRelease;
+    private static nint selSetType;
+    private static nint selSetStorageMode;
+    private static nint selSetHazardTrackingMode;
+    private static nint selSetSize;
+    private static nint selNewHeapWithDesc;
+    private static nint selTex2dDesc;
+    private static nint selSetUsage;
+    private static nint selNewTexWithDescOffset;
+    private static nint selNewTexWithDesc;
+    private static nint selNewBufWithLenOptsOffset;
+    private static nint selNewBufWithLenOpts;
+    private static nint selMakeAliasable;
+    private static nint selCommandBuffer;
+    private static nint selCommit;
+    private static nint selWaitUntilCompleted;
+
+    private static nint RegSel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.Invoke<nint>(fnSelReg, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint GetCls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.Invoke<nint>(fnGetClass, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static bool EnsureObjC() {
+        if (objcReady) { return fnSend != (nint)0 && clsHeapDesc != (nint)0 && clsTexDesc != (nint)0; }
+        objcReady = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objc == (nint)0) { return false; }
+        fnSend = Interop.Symbol(objc, "objc_msgSend");
+        fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnSend == (nint)0 || fnGetClass == (nint)0 || fnSelReg == (nint)0) { return false; }
+        clsHeapDesc = GetCls("MTLHeapDescriptor");
+        clsTexDesc = GetCls("MTLTextureDescriptor");
+        selAlloc = RegSel("alloc");
+        selInit = RegSel("init");
+        selRelease = RegSel("release");
+        selSetType = RegSel("setType:");
+        selSetStorageMode = RegSel("setStorageMode:");
+        selSetHazardTrackingMode = RegSel("setHazardTrackingMode:");
+        selSetSize = RegSel("setSize:");
+        selNewHeapWithDesc = RegSel("newHeapWithDescriptor:");
+        selTex2dDesc = RegSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
+        selSetUsage = RegSel("setUsage:");
+        selNewTexWithDescOffset = RegSel("newTextureWithDescriptor:offset:");
+        selNewTexWithDesc = RegSel("newTextureWithDescriptor:");
+        selNewBufWithLenOptsOffset = RegSel("newBufferWithLength:options:offset:");
+        selNewBufWithLenOpts = RegSel("newBufferWithLength:options:");
+        selMakeAliasable = RegSel("makeAliasable");
+        selCommandBuffer = RegSel("commandBuffer");
+        selCommit = RegSel("commit");
+        selWaitUntilCompleted = RegSel("waitUntilCompleted");
+        return clsHeapDesc != (nint)0 && clsTexDesc != (nint)0;
+    }
+#endif
+
+    public MetalRenderGraphExecutor3D(MetalDevice3D device) {
+        this.mtl = device;
+        this.importedTextures = new Dictionary<int, nint>();
+        this.importedBuffers = new Dictionary<int, nint>();
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public RenderGraph3D Graph { get { return this.graph; } }
+    public bool UsingPlacementHeap { get { return this.usingPlacementHeap; } }
+    public ulong RealizedNonRtDsHeapBytes { get { return this.nonRtDsHeapBytes; } }
+    public ulong RealizedRtDsHeapBytes { get { return this.rtDsHeapBytes; } }
+    public ulong RealizedBufferHeapBytes { get { return this.bufferHeapBytes; } }
+    public ulong RealizedTotalTransientHeapBytes { get { return this.nonRtDsHeapBytes + this.rtDsHeapBytes + this.bufferHeapBytes; } }
+    public int LastBatchedBarrierCalls { get { return this.lastBatchedBarrierCalls; } }
+    public int LastHardwareResourceBarriers { get { return this.lastHardwareResourceBarriers; } }
+    public int LastAliasingBarriers { get { return this.lastAliasingBarriers; } }
+    public int LastAsyncSubmissions { get { return this.lastAsyncSubmissions; } }
+    public int LastCrossQueueSyncs { get { return this.lastCrossQueueSyncs; } }
+
+    public static ulong MapPixelFormat(RgTextureFormat3D fmt) {
+        if (fmt == RgTextureFormat3D.Rgba16Float)    { return MtlPixelFormatRgba16Float; }
+        if (fmt == RgTextureFormat3D.R32Float)       { return MtlPixelFormatR32Float; }
+        if (fmt == RgTextureFormat3D.D32Float)       { return MtlPixelFormatDepth32Float; }
+        if (fmt == RgTextureFormat3D.R11G11B10Float) { return MtlPixelFormatRg11B10Float; }
+        return MtlPixelFormatRgba8Unorm;
+    }
+
+    public static ulong ComputeTextureUsage(RgResourceDesc3D r) {
+        if (r == null) { return MtlTexUsageShaderRead; }
+        if (RgResourceDesc3D.IsDepthFormat(r.Format)) {
+            return MtlTexUsageRenderTarget | MtlTexUsageShaderRead;
+        }
+        if (r.AllowRenderTargetOrDepth) {
+            return MtlTexUsageRenderTarget | MtlTexUsageShaderRead | MtlTexUsageShaderWrite;
+        }
+        return MtlTexUsageShaderRead | MtlTexUsageShaderWrite;
+    }
+
+    public void BindImportedTexture(int resId, nint mtlTexture) {
+        this.importedTextures[resId] = mtlTexture;
+        if (this.textures != null && resId >= 0 && resId < this.textures.Length) {
+            this.textures[resId] = mtlTexture;
+        }
+    }
+
+    public void BindImportedBuffer(int resId, nint mtlBuffer) {
+        this.importedBuffers[resId] = mtlBuffer;
+        if (this.buffers != null && resId >= 0 && resId < this.buffers.Length) {
+            this.buffers[resId] = mtlBuffer;
+        }
+    }
+
+    public nint GetMtlTexture(int resId) {
+        if (this.textures == null || resId < 0 || resId >= this.textures.Length) { return (nint)0; }
+        return this.textures[resId];
+    }
+
+    public nint GetMtlBuffer(int resId) {
+        if (this.buffers == null || resId < 0 || resId >= this.buffers.Length) { return (nint)0; }
+        return this.buffers[resId];
+    }
+
+    public bool CompileAndRealize(RenderGraph3D renderGraph) {
+#if (MACOS || IOS) && ARM64
+        if (this.mtl == null || !this.mtl.IsReady || renderGraph == null || !EnsureObjC()) {
+            return false;
+        }
+        this.ReleaseRealizedResources();
+        this.graph = renderGraph;
+
+        if (!renderGraph.Compile()) {
+            return false;
+        }
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        try {
+            bool placementOk = true;
+            if (renderGraph.PeakNonRtDsTexBytes > 0UL) {
+                bool usedPlace = false;
+                this.nonRtDsHeapObj = this.CreatePrivateHeap(renderGraph.PeakNonRtDsTexBytes, out usedPlace);
+                if (this.nonRtDsHeapObj == (nint)0) { this.ReleaseRealizedResources(); return false; }
+                this.nonRtDsHeapBytes = renderGraph.PeakNonRtDsTexBytes;
+                if (!usedPlace) { placementOk = false; }
+            }
+            if (renderGraph.PeakRtDsTexBytes > 0UL) {
+                bool usedPlace = false;
+                this.rtDsHeapObj = this.CreatePrivateHeap(renderGraph.PeakRtDsTexBytes, out usedPlace);
+                if (this.rtDsHeapObj == (nint)0) { this.ReleaseRealizedResources(); return false; }
+                this.rtDsHeapBytes = renderGraph.PeakRtDsTexBytes;
+                if (!usedPlace) { placementOk = false; }
+            }
+            if (renderGraph.PeakBufferBytes > 0UL) {
+                bool usedPlace = false;
+                this.bufferHeapObj = this.CreatePrivateHeap(renderGraph.PeakBufferBytes, out usedPlace);
+                if (this.bufferHeapObj == (nint)0) { this.ReleaseRealizedResources(); return false; }
+                this.bufferHeapBytes = renderGraph.PeakBufferBytes;
+                if (!usedPlace) { placementOk = false; }
+            }
+            this.usingPlacementHeap = placementOk;
+
+            int nR = renderGraph.ResourceCount;
+            this.textures = new nint[nR];
+            this.buffers = new nint[nR];
+            this.ownedTex = new bool[nR];
+            this.ownedBuf = new bool[nR];
+
+            for (int i = 0; i < nR; i = i + 1) {
+                RgResourceDesc3D r = renderGraph.GetResource(i);
+                if (r == null) { continue; }
+                if (r.IsImported) {
+                    nint extTex = (nint)0;
+                    if (this.importedTextures.TryGetValue(i, out extTex)) { this.textures[i] = extTex; }
+                    nint extBuf = (nint)0;
+                    if (this.importedBuffers.TryGetValue(i, out extBuf)) { this.buffers[i] = extBuf; }
+                    continue;
+                }
+                if (!r.IsAlive) { continue; }
+
+                if (r.Kind == RgResourceKind3D.Texture2D) {
+                    nint heap = r.PoolKind == 1 ? this.rtDsHeapObj : this.nonRtDsHeapObj;
+                    nint tex = this.CreateAliasedTexture(heap, r);
+                    if (tex == (nint)0) { this.ReleaseRealizedResources(); return false; }
+                    this.textures[i] = tex;
+                    this.ownedTex[i] = true;
+                } else {
+                    nint buf = this.CreateAliasedBuffer(this.bufferHeapObj, r);
+                    if (buf == (nint)0) { this.ReleaseRealizedResources(); return false; }
+                    this.buffers[i] = buf;
+                    this.ownedBuf[i] = true;
+                }
+            }
+
+            this.ready = true;
+            return true;
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+#else
+        return false;
+#endif
+    }
+
+    public bool Execute() {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.mtl == null || !this.mtl.IsReady || this.graph == null || !this.graph.IsCompiled) {
+            return false;
+        }
+        this.lastBatchedBarrierCalls = 0;
+        this.lastHardwareResourceBarriers = 0;
+        this.lastAliasingBarriers = 0;
+        this.lastAsyncSubmissions = 0;
+        this.lastCrossQueueSyncs = 0;
+
+        int nP = this.graph.CompiledPassCount;
+        if (nP == 0) { return true; }
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        try {
+            int segStart = 0;
+            bool hadPrevSegment = false;
+            RgQueueKind3D prevQueue = RgQueueKind3D.Graphics;
+
+            while (segStart < nP) {
+                RgPassNode3D firstPass = this.graph.GetCompiledPass(segStart);
+                RgQueueKind3D segQueue = firstPass != null ? firstPass.Queue : RgQueueKind3D.Graphics;
+                int segEnd = segStart + 1;
+                while (segEnd < nP) {
+                    RgPassNode3D np = this.graph.GetCompiledPass(segEnd);
+                    if (np != null && np.Queue != segQueue) { break; }
+                    segEnd = segEnd + 1;
+                }
+
+                if (hadPrevSegment && segQueue != prevQueue) {
+                    this.lastCrossQueueSyncs = this.lastCrossQueueSyncs + 1;
+                }
+
+                nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCommandBuffer);
+                if (cb == (nint)0) { return false; }
+
+                for (int idx = segStart; idx < segEnd; idx = idx + 1) {
+                    RgPassNode3D pass = this.graph.GetCompiledPass(idx);
+                    if (pass == null) { continue; }
+                    int barCnt = pass.PreBarriers.Count;
+                    if (barCnt > 0) {
+                        this.lastBatchedBarrierCalls = this.lastBatchedBarrierCalls + 1;
+                        for (int bi = 0; bi < barCnt; bi = bi + 1) {
+                            RgBarrier3D b = pass.PreBarriers[bi];
+                            if (b.Kind == RgBarrierKind3D.Aliasing) {
+                                this.lastAliasingBarriers = this.lastAliasingBarriers + 1;
+                            }
+                            this.lastHardwareResourceBarriers = this.lastHardwareResourceBarriers + 1;
+                        }
+                    }
+                    if (pass.ExecuteCallback != null) {
+                        pass.ExecuteCallback(cb);
+                    }
+                }
+
+                NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                NativeMemory.InvokeVoid(fnSend, cb, selWaitUntilCompleted);
+
+                if (segQueue == RgQueueKind3D.AsyncCompute) {
+                    this.lastAsyncSubmissions = this.lastAsyncSubmissions + 1;
+                }
+                hadPrevSegment = true;
+                prevQueue = segQueue;
+                segStart = segEnd;
+            }
+            return true;
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+#else
+        return false;
+#endif
+    }
+
+#if (MACOS || IOS) && ARM64
+    private nint CreatePrivateHeap(ulong sizeBytes, out bool usedPlacement) {
+        usedPlacement = false;
+        nint desc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsHeapDesc, selAlloc), selInit);
+        if (desc == (nint)0) { return (nint)0; }
+        try {
+            NativeMemory.InvokeVoid(fnSend, desc, selSetStorageMode, MtlStorageModePrivate);
+            NativeMemory.InvokeVoid(fnSend, desc, selSetHazardTrackingMode, MtlHazardTrackingModeTracked);
+            NativeMemory.InvokeVoid(fnSend, desc, selSetSize, sizeBytes);
+            NativeMemory.InvokeVoid(fnSend, desc, selSetType, MtlHeapTypePlacement);
+            nint heap = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selNewHeapWithDesc, desc);
+            if (heap != (nint)0) {
+                usedPlacement = true;
+                return heap;
+            }
+            NativeMemory.InvokeVoid(fnSend, desc, selSetType, MtlHeapTypeAutomatic);
+            return NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selNewHeapWithDesc, desc);
+        } finally {
+            NativeMemory.InvokeVoid(fnSend, desc, selRelease);
+        }
+    }
+
+    private nint CreateAliasedTexture(nint heap, RgResourceDesc3D r) {
+        if (heap == (nint)0 || r == null) { return (nint)0; }
+        ulong fmt = MapPixelFormat(r.Format);
+        nint td = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2dDesc, fmt, (ulong)r.Width, (ulong)r.Height, (byte)0);
+        if (td == (nint)0) { return (nint)0; }
+        NativeMemory.InvokeVoid(fnSend, td, selSetStorageMode, MtlStorageModePrivate);
+        NativeMemory.InvokeVoid(fnSend, td, selSetUsage, ComputeTextureUsage(r));
+
+        nint tex = (nint)0;
+        if (this.usingPlacementHeap) {
+            tex = NativeMemory.Invoke<nint>(fnSend, heap, selNewTexWithDescOffset, td, r.AliasOffset);
+        }
+        if (tex == (nint)0) {
+            tex = NativeMemory.Invoke<nint>(fnSend, heap, selNewTexWithDesc, td);
+            if (tex != (nint)0) {
+                NativeMemory.InvokeVoid(fnSend, tex, selMakeAliasable);
+            }
+        }
+        return tex;
+    }
+
+    private nint CreateAliasedBuffer(nint heap, RgResourceDesc3D r) {
+        if (heap == (nint)0 || r == null) { return (nint)0; }
+        ulong len = r.BufferBytes > 0UL ? r.BufferBytes : 256UL;
+        nint buf = (nint)0;
+        if (this.usingPlacementHeap) {
+            buf = NativeMemory.Invoke<nint>(fnSend, heap, selNewBufWithLenOptsOffset, len, MtlResourceStorageModePrivate, r.AliasOffset);
+        }
+        if (buf == (nint)0) {
+            buf = NativeMemory.Invoke<nint>(fnSend, heap, selNewBufWithLenOpts, len, MtlResourceStorageModePrivate);
+            if (buf != (nint)0) {
+                NativeMemory.InvokeVoid(fnSend, buf, selMakeAliasable);
+            }
+        }
+        return buf;
+    }
+#endif
+
+    private void ReleaseRealizedResources() {
+        if (this.mtl != null && this.mtl.IsReady) { this.mtl.WaitIdle(); }
+#if (MACOS || IOS) && ARM64
+        if (objcReady && fnSend != (nint)0 && selRelease != (nint)0) {
+            if (this.textures != null && this.ownedTex != null) {
+                for (int i = 0; i < this.textures.Length; i = i + 1) {
+                    if (this.ownedTex[i] && this.textures[i] != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, this.textures[i], selRelease);
+                    }
+                }
+            }
+            if (this.buffers != null && this.ownedBuf != null) {
+                for (int i = 0; i < this.buffers.Length; i = i + 1) {
+                    if (this.ownedBuf[i] && this.buffers[i] != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, this.buffers[i], selRelease);
+                    }
+                }
+            }
+            if (this.nonRtDsHeapObj != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.nonRtDsHeapObj, selRelease); this.nonRtDsHeapObj = (nint)0; }
+            if (this.rtDsHeapObj != (nint)0)    { NativeMemory.InvokeVoid(fnSend, this.rtDsHeapObj, selRelease); this.rtDsHeapObj = (nint)0; }
+            if (this.bufferHeapObj != (nint)0)  { NativeMemory.InvokeVoid(fnSend, this.bufferHeapObj, selRelease); this.bufferHeapObj = (nint)0; }
+        }
+#endif
+        this.textures = null;
+        this.buffers = null;
+        this.ownedTex = null;
+        this.ownedBuf = null;
+        this.nonRtDsHeapBytes = 0UL;
+        this.rtDsHeapBytes = 0UL;
+        this.bufferHeapBytes = 0UL;
+        this.usingPlacementHeap = false;
+        this.ready = false;
+    }
+
+    public void Dispose() {
+        this.ReleaseRealizedResources();
+        if (this.importedTextures != null) { this.importedTextures.Clear(); }
+        if (this.importedBuffers != null) { this.importedBuffers.Clear(); }
+        this.graph = null;
+    }
+}

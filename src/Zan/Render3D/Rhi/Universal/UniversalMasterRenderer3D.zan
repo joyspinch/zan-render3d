@@ -1583,7 +1583,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         return false;
     }
 
-    // 编译并执行声明式 RenderGraph（自动根据当前活动后端分派 D3D12/Vulkan 瞬态显存别名执行器）。
+    // 编译并执行声明式 RenderGraph（自动根据当前活动后端分派 D3D12 / Vulkan / Apple Metal 瞬态显存别名执行器）。
     public bool ExecuteRenderGraph(RenderGraph3D graph, out long aliasedBytes, out long unaliasedBytes) {
         aliasedBytes = 0L; unaliasedBytes = 0L;
         if (!this.ready || graph == null) { return false; }
@@ -1610,6 +1610,16 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             unaliasedBytes = (long)graph.UnaliasedTotalBytes;
             ex.Dispose();
             vac.Dispose();
+            return ok;
+        }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null) {
+            MetalRenderGraphExecutor3D ex = new MetalRenderGraphExecutor3D(this.mtlDev);
+            bool ok = ex.CompileAndRealize(graph) && ex.Execute();
+            aliasedBytes = (long)ex.RealizedTotalTransientHeapBytes;
+            unaliasedBytes = (long)graph.UnaliasedTotalBytes;
+            ex.Dispose();
             return ok;
         }
 #endif

@@ -1,0 +1,117 @@
+using System;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Universal;
+
+namespace Render3DMetalRenderGraphTest;
+
+public class Program {
+    private static RenderGraph3D BuildSampleGraph(out int deadTexId, out int outTexId, out int bufId) {
+        RenderGraph3D g = new RenderGraph3D();
+        int gbufA = g.AddTexture("GBufferA", 256, 256, RgTextureFormat3D.Rgba8Unorm, true);
+        int depth = g.AddTexture("Depth", 256, 256, RgTextureFormat3D.D32Float, true);
+        int ssao  = g.AddTexture("SSAO", 256, 256, RgTextureFormat3D.R32Float, false);
+        int hdr   = g.AddTexture("HDR", 256, 256, RgTextureFormat3D.Rgba16Float, false);
+        int bloom = g.AddTexture("Bloom", 256, 256, RgTextureFormat3D.R11G11B10Float, false);
+        int ldr   = g.AddTexture("LDR", 256, 256, RgTextureFormat3D.Rgba8Unorm, false);
+        deadTexId = g.AddTexture("DeadDebugTex", 256, 256, RgTextureFormat3D.Rgba8Unorm, false);
+        bufId     = g.AddBuffer("TileLights", 65536UL);
+        outTexId  = ldr;
+
+        g.AddPass("GBuffer", RgQueueKind3D.Graphics)
+            .Write(gbufA, RgResourceState3D.RenderTarget)
+            .Write(depth, RgResourceState3D.DepthWrite);
+
+        g.AddPass("TileLightCull", RgQueueKind3D.AsyncCompute)
+            .Read(depth, RgResourceState3D.DepthRead)
+            .Write(bufId, RgResourceState3D.UnorderedAccess);
+
+        g.AddPass("SSAO", RgQueueKind3D.AsyncCompute)
+            .Read(depth, RgResourceState3D.DepthRead)
+            .Write(ssao, RgResourceState3D.UnorderedAccess);
+
+        g.AddPass("Lighting", RgQueueKind3D.Graphics)
+            .Read(gbufA, RgResourceState3D.ShaderRead)
+            .Read(ssao, RgResourceState3D.ShaderRead)
+            .Read(bufId, RgResourceState3D.ShaderRead)
+            .Write(hdr, RgResourceState3D.UnorderedAccess);
+
+        g.AddPass("Bloom", RgQueueKind3D.Graphics)
+            .Read(hdr, RgResourceState3D.ShaderRead)
+            .Write(bloom, RgResourceState3D.UnorderedAccess);
+
+        g.AddPass("Tonemap", RgQueueKind3D.Graphics)
+            .Read(hdr, RgResourceState3D.ShaderRead)
+            .Read(bloom, RgResourceState3D.ShaderRead)
+            .Write(ldr, RgResourceState3D.UnorderedAccess);
+
+        g.AddPass("DeadDebugPass", RgQueueKind3D.Graphics)
+            .Write(deadTexId, RgResourceState3D.UnorderedAccess);
+
+        g.MarkOutput(ldr);
+        return g;
+    }
+
+    public static int Main() {
+        // 1) PixelFormat 与 Usage 映射契约校验
+        if (MetalRenderGraphExecutor3D.MapPixelFormat(RgTextureFormat3D.Rgba8Unorm) != MetalRenderGraphExecutor3D.MtlPixelFormatRgba8Unorm) { return 1; }
+        if (MetalRenderGraphExecutor3D.MapPixelFormat(RgTextureFormat3D.Rgba16Float) != MetalRenderGraphExecutor3D.MtlPixelFormatRgba16Float) { return 2; }
+        if (MetalRenderGraphExecutor3D.MapPixelFormat(RgTextureFormat3D.R32Float) != MetalRenderGraphExecutor3D.MtlPixelFormatR32Float) { return 3; }
+        if (MetalRenderGraphExecutor3D.MapPixelFormat(RgTextureFormat3D.D32Float) != MetalRenderGraphExecutor3D.MtlPixelFormatDepth32Float) { return 4; }
+        if (MetalRenderGraphExecutor3D.MapPixelFormat(RgTextureFormat3D.R11G11B10Float) != MetalRenderGraphExecutor3D.MtlPixelFormatRg11B10Float) { return 5; }
+
+        int deadId = -1;
+        int outId = -1;
+        int bufId = -1;
+        RenderGraph3D g = BuildSampleGraph(out deadId, out outId, out bufId);
+        if (!g.Compile()) { return 6; }
+        if (g.CulledPassCount != 1) { return 7; }
+        if (g.CompiledPassCount != 6) { return 8; }
+        if (g.PeakAliasedTotalBytes >= g.UnaliasedTotalBytes) { return 9; }
+
+        // 2) 空设备与未初始化安全护栏 + 幂等 Dispose
+        MetalRenderGraphExecutor3D nullEx = new MetalRenderGraphExecutor3D(null);
+        if (nullEx.IsReady) { return 10; }
+        if (nullEx.CompileAndRealize(g)) { return 11; }
+        if (nullEx.Execute()) { return 12; }
+        nullEx.BindImportedTexture(0, (nint)1234);
+        nullEx.BindImportedBuffer(1, (nint)5678);
+        if (nullEx.GetMtlTexture(0) != (nint)0) { return 13; }
+        if (nullEx.GetMtlBuffer(1) != (nint)0) { return 14; }
+        nullEx.Dispose();
+        nullEx.Dispose();
+
+        // 3) 真实 Metal 设备路径（存在硬件 GPU 时验证真 MTLHeap 别名创建与多段命令提交）
+        MetalDevice3D dev = new MetalDevice3D();
+        if (dev.Initialize()) {
+            RenderGraph3D g2 = BuildSampleGraph(out deadId, out outId, out bufId);
+            MetalRenderGraphExecutor3D ex = new MetalRenderGraphExecutor3D(dev);
+            if (!ex.CompileAndRealize(g2)) { ex.Dispose(); dev.Dispose(); return 15; }
+            if (!ex.IsReady) { ex.Dispose(); dev.Dispose(); return 16; }
+            if (ex.RealizedTotalTransientHeapBytes != g2.PeakAliasedTotalBytes) { ex.Dispose(); dev.Dispose(); return 17; }
+            if (ex.GetMtlTexture(outId) == (nint)0) { ex.Dispose(); dev.Dispose(); return 18; }
+            if (ex.GetMtlTexture(deadId) != (nint)0) { ex.Dispose(); dev.Dispose(); return 19; }
+            if (ex.GetMtlBuffer(bufId) == (nint)0) { ex.Dispose(); dev.Dispose(); return 20; }
+            if (!ex.Execute()) { ex.Dispose(); dev.Dispose(); return 21; }
+            if (ex.LastAsyncSubmissions < 1 || ex.LastCrossQueueSyncs < 1) { ex.Dispose(); dev.Dispose(); return 22; }
+            ex.Dispose();
+            ex.Dispose();
+            dev.Dispose();
+        } else {
+            dev.Dispose();
+        }
+
+        // 4) UniversalMasterRenderer3D.ExecuteRenderGraph 端到端闭环（Metal 或 Software 自动适配）
+        UniversalMasterRenderer3D r = new UniversalMasterRenderer3D();
+        if (!r.InitializeAuto(64, 64, 256, 16)) { r.Dispose(); return 23; }
+        RenderGraph3D g3 = BuildSampleGraph(out deadId, out outId, out bufId);
+        long aliased = 0L;
+        long unaliased = 0L;
+        if (!r.ExecuteRenderGraph(g3, out aliased, out unaliased)) { r.Dispose(); return 24; }
+        if (aliased <= 0L || unaliased <= 0L || aliased >= unaliased) { r.Dispose(); return 25; }
+        r.Dispose();
+
+        Console.WriteLine("METAL_RENDERGRAPH_OK");
+        return 0;
+    }
+}
