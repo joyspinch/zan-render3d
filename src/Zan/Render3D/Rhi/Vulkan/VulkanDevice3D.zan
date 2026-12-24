@@ -88,6 +88,7 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
     private bool supportsSamplerAnisotropy;
     private bool supportsTextureCompressionBc;
     private bool supportsMultiDrawIndirect;
+    private bool supportsIndependentBlend;
     private float maxSamplerAnisotropy;
     private bool supportsTimestampQueries;
     private float timestampPeriodNs;
@@ -201,6 +202,7 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
     public bool SupportsDeferredMrt { get { return this.supportsDeferredMrt; } }
     public bool SupportsSamplerAnisotropy { get { return this.supportsSamplerAnisotropy; } }
     public bool SupportsTextureCompressionBc { get { return this.supportsTextureCompressionBc; } }
+    public bool SupportsIndependentBlend { get { return this.supportsIndependentBlend; } }
     public float MaxSamplerAnisotropy { get { return this.maxSamplerAnisotropy; } }
     public bool SupportsTimestampQueries { get { return this.supportsTimestampQueries; } }
     public float TimestampPeriodNs { get { return this.timestampPeriodNs; } }
@@ -779,13 +781,16 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
         bool mdiSupported = false;
         bool anisoSupported = false;
         bool bcSupported = false;
+        bool indepBlendSupported = false;
         if (this.fnGetPhysFeatures != (nint)0) {
             NativeMemory.Fill(feats, 0, 256);
             NativeMemory.InvokeVoid(this.fnGetPhysFeatures, bestDev, feats);
+            indepBlendSupported = NativeMemory.Read<uint>(feats + (nint)12) != 0u;
             mdiSupported = NativeMemory.Read<uint>(feats + (nint)36) != 0u;
             anisoSupported = NativeMemory.Read<uint>(feats + (nint)76) != 0u;
             bcSupported = NativeMemory.Read<uint>(feats + (nint)88) != 0u;
         }
+        this.supportsIndependentBlend = indepBlendSupported;
         this.supportsMultiDrawIndirect = mdiSupported;
         this.supportsSamplerAnisotropy = anisoSupported;
         this.supportsTextureCompressionBc = bcSupported;
@@ -953,6 +958,7 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
             }
 
             NativeMemory.Fill(enabledFeats, 0, 256);
+            if (this.supportsIndependentBlend) { NativeMemory.Write<uint>(enabledFeats + (nint)12, 1u); }
             if (this.supportsMultiDrawIndirect) { NativeMemory.Write<uint>(enabledFeats + (nint)36, 1u); }
             if (this.supportsSamplerAnisotropy) { NativeMemory.Write<uint>(enabledFeats + (nint)76, 1u); }
             if (this.supportsTextureCompressionBc) { NativeMemory.Write<uint>(enabledFeats + (nint)88, 1u); }

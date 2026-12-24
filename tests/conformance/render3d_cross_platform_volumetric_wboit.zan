@@ -1,0 +1,100 @@
+// render3d_cross_platform_volumetric_wboit.zan: 验证 D3D12 / Vulkan / Apple Metal 三后端 Froxel 3D 体积光雾 + 2-MRT WBOIT 1:1 契约、SPIR-V 1.0 二进制结构、安全生命周期与可选真机执行。
+
+using System;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Universal;
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Shaders;
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.Metal;
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.D3D12;
+#endif
+
+public static class Program {
+    private static void Check(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    private static void CheckSpirv(uint[] words, int minWords, string label) {
+        Check(words != null && words.Length >= minWords, label + " too short");
+        Check(words[0] == 0x07230203u, label + " magic");
+        Check(words[1] == 0x00010000u, label + " version 1.0");
+        Check(words[3] > 10u, label + " bound");
+    }
+
+    public static void Main() {
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        // 1. Vulkan 纯 Zan SPIR-V 1.0 五阶段着色器二进制完整性校验
+        CheckSpirv(VulkanVolumetricWboitShaders3D.BuildFroxelInjectSpirv(), 120, "FroxelInject");
+        CheckSpirv(VulkanVolumetricWboitShaders3D.BuildFroxelIntegrateSpirv(), 400, "FroxelIntegrate");
+        CheckSpirv(VulkanVolumetricWboitShaders3D.BuildWboitVertSpirv(), 60, "WboitVert");
+        CheckSpirv(VulkanVolumetricWboitShaders3D.BuildWboitFragSpirv(), 60, "WboitFrag");
+        CheckSpirv(VulkanVolumetricWboitShaders3D.BuildCompositeSpirv(), 120, "Composite");
+
+        // 2. Vulkan 配置默认值与常量契约校验
+        VulkanVolumetricWboitConfig3D vCfg = new VulkanVolumetricWboitConfig3D();
+        Check(VulkanVolumetricWboit3D.FroxelW == 64 && VulkanVolumetricWboit3D.FroxelH == 36 && VulkanVolumetricWboit3D.FroxelD == 32, "vk froxel dims");
+        Check(VulkanVolumetricWboit3D.FroxelCount == 73728, "vk froxel count");
+        Check(VulkanVolumetricWboit3D.VertexStrideBytes == 48, "vk vertex stride");
+        Check(vCfg.ViewProjColMajor != null && vCfg.ViewProjColMajor.Length == 16, "vk vp len");
+        Check(vCfg.EnableVolumetricFog && vCfg.EnableWboit && vCfg.FlipYForVulkanViewProj, "vk flags");
+
+        // 3. 空设备安全拒绝与幂等释放
+        VulkanVolumetricWboit3D nullVkVol = new VulkanVolumetricWboit3D(null);
+        Check(!nullVkVol.Initialize(128, 72), "null vk vol init reject");
+        Check(!nullVkVol.IsReady, "null vk vol not ready");
+        nullVkVol.Dispose();
+
+        // 4. 可选 Vulkan 物理设备真机四阶段执行校验
+        VulkanDevice3D vkDev = new VulkanDevice3D();
+        if (vkDev.Initialize()) {
+            VulkanVolumetricWboit3D vkVol = new VulkanVolumetricWboit3D(vkDev);
+            if (vkVol.Initialize(128, 72)) {
+                Check(vkVol.IsReady && vkVol.Width == 128 && vkVol.Height == 72, "vk vol live init");
+                bool ran = vkVol.RenderScene(null, null, null, null, 0, vCfg, true);
+                Check(ran, "vk vol live render");
+                nint rb = NativeMemory.Alloc(128L * 72L * 4L);
+                Check(rb != (nint)0 && vkVol.ReadbackRgba8(rb), "vk vol readback");
+                NativeMemory.Free(rb);
+            }
+            vkVol.Dispose();
+        }
+        vkDev.Dispose();
+#endif
+
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        MetalVolumetricWboitConfig3D mCfg = new MetalVolumetricWboitConfig3D();
+        Check(mCfg.ViewProjColMajor != null && mCfg.ViewProjColMajor.Length == 16, "metal vp len");
+        Check(mCfg.EnableVolumetricFog && mCfg.EnableWboit && mCfg.FlipYForVulkanViewProj, "metal flags");
+        MetalVolumetricWboit3D nullMtlVol = new MetalVolumetricWboit3D(null);
+        Check(!nullMtlVol.Initialize(128, 72), "null metal vol reject");
+        nullMtlVol.Dispose();
+#endif
+
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        D3D12VolumetricWboitConfig3D dCfg = new D3D12VolumetricWboitConfig3D();
+        Check(dCfg.ViewProjColMajor != null && dCfg.ViewProjColMajor.Length == 16, "d3d vp len");
+        Check(dCfg.EnableVolumetricFog && dCfg.EnableWboit && dCfg.FlipYForVulkanViewProj, "d3d flags");
+        D3D12VolumetricWboit3D nullD3dVol = new D3D12VolumetricWboit3D(null);
+        Check(!nullD3dVol.Initialize(128, 72), "null d3d vol reject");
+        nullD3dVol.Dispose();
+#endif
+
+        // 5. UniversalMasterRenderer3D Software 回落安全检查
+        UniversalMasterRenderer3D master = new UniversalMasterRenderer3D();
+        Check(master.InitializeBackend(GpuBackendKind3D.Software, 64, 64, 0, 16, UniversalMasterRenderer3D.DeviceIndexAuto), "master sw init");
+        Check(!master.EnableVolumetricWboit(), "sw vol reject");
+        Check(!master.VolumetricWboitReady, "sw vol not ready");
+        master.Dispose();
+
+        Console.WriteLine("CROSS_PLATFORM_VOLUMETRIC_WBOIT_OK");
+    }
+}

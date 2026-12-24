@@ -1,0 +1,41 @@
+// VulkanVolumetricWboitConfig3D.zan: Vulkan 64×36×32 Froxel 3D 体积光雾 + 2-MRT WBOIT 场景配置（与 D3D12/Metal 1:1 齐平）。
+
+using System;
+
+namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+public sealed class VulkanVolumetricWboitConfig3D {
+    public float[] ViewProjColMajor; // 16 floats
+    public float CamPosX; public float CamPosY; public float CamPosZ;
+    public float SunDirX; public float SunDirY; public float SunDirZ;
+    public float SunR; public float SunG; public float SunB;
+    public float FogDensity;
+    public float HeightFalloff;
+    public float AnisotropyG;
+    public float NearZ; public float FarZ;
+    public float PointLightX; public float PointLightY; public float PointLightZ; public float PointLightRadius;
+    public float PointLightR; public float PointLightG; public float PointLightB;
+    public float ShaftBlockerX; public float ShaftBlockerHalfW;
+    public float BgR; public float BgG; public float BgB;
+    public float Exposure;
+    public bool EnableVolumetricFog;
+    public bool EnableWboit;
+    public bool FlipYForVulkanViewProj;
+
+    public VulkanVolumetricWboitConfig3D() {
+        this.ViewProjColMajor = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        this.CamPosX = 0.0f; this.CamPosY = 1.8f; this.CamPosZ = 6.0f;
+        this.SunDirX = 0.35f; this.SunDirY = 0.45f; this.SunDirZ = -0.82f;
+        this.SunR = 2.6f; this.SunG = 2.1f; this.SunB = 1.5f;
+        this.FogDensity = 0.045f; this.HeightFalloff = 0.18f; this.AnisotropyG = 0.65f;
+        this.NearZ = 0.5f; this.FarZ = 40.0f;
+        this.PointLightX = 0.0f; this.PointLightY = 1.5f; this.PointLightZ = 1.0f; this.PointLightRadius = 8.0f;
+        this.PointLightR = 0.6f; this.PointLightG = 1.4f; this.PointLightB = 2.4f;
+        this.ShaftBlockerX = -6.0f; this.ShaftBlockerHalfW = 4.5f;
+        this.BgR = 0.04f; this.BgG = 0.06f; this.BgB = 0.10f;
+        this.Exposure = 1.0f;
+        this.EnableVolumetricFog = true;
+        this.EnableWboit = true;
+        this.FlipYForVulkanViewProj = true;
+    }
+}

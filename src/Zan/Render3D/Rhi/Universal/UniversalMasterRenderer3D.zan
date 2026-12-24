@@ -166,6 +166,8 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     private VulkanSvgfDenoiser3D vkSvgf;
     private VulkanParticleSystem3D vkParticles;
     private VulkanIblBaker3D vkIbl;
+    private VulkanVolumetricWboit3D vkVolWboit;
+    private VulkanVolumetricWboitConfig3D reuseVkVolCfg;
     private bool enableRtDenoiser = true;
     private D3D12SvgfConfig3D rtDenoiserConfig;
 
@@ -255,8 +257,9 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     public bool WindowAttached { get { return this.windowAttached; } }
     public bool TripleFrameRingReady { get { return (this.d3dRing != null && this.d3dRing.IsReady) || (this.vkRing != null && this.vkRing.IsReady) || (this.mtlRing != null && this.mtlRing.IsReady); } }
     public bool GpuProfilerReady { get { return (this.d3dProfiler != null && this.d3dProfiler.IsReady) || (this.vkProfiler != null && this.vkProfiler.IsReady) || (this.mtlProfiler != null && this.mtlProfiler.IsReady); } }
-    public bool VolumetricWboitReady { get { return (this.d3dVolWboit != null && this.d3dVolWboit.IsReady) || (this.mtlVolWboit != null && this.mtlVolWboit.IsReady); } }
+    public bool VolumetricWboitReady { get { return (this.d3dVolWboit != null && this.d3dVolWboit.IsReady) || (this.vkVolWboit != null && this.vkVolWboit.IsReady) || (this.mtlVolWboit != null && this.mtlVolWboit.IsReady); } }
     public D3D12VolumetricWboit3D D3D12VolumetricWboit { get { return this.d3dVolWboit; } }
+    public VulkanVolumetricWboit3D VulkanVolumetricWboit { get { return this.vkVolWboit; } }
     public MetalVolumetricWboit3D MetalVolumetricWboit { get { return this.mtlVolWboit; } }
     public bool RayTracingReady { get { return this.d3dRayTracing != null && this.d3dRayTracing.IsReady; } }
     public bool RayTracingHardwareDxr11 { get { return this.d3dRayTracing != null && this.d3dRayTracing.UsingHardwareDxr11; } }
@@ -473,6 +476,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     public bool Present(bool vsync) {
         if (!this.ready || !this.windowAttached) { return false; }
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkSwap != null && this.vkSwap.IsReady) {
+            if (this.lastFrameUsedVolumetric && this.vkVolWboit != null) { return this.vkVolWboit.PresentToSwapchain(this.vkSwap); }
             if (this.lastFrameUsedPost && this.vkPost != null) { return this.vkPost.PresentToSwapchain(this.vkSwap); }
             if (this.lastFrameUsedSsrTaa && this.vkSsrTaa != null) { return this.vkSsrTaa.PresentToSwapchain(this.vkSwap); }
             if (this.lastFrameUsedSsao && this.vkSsao != null) { return this.vkSsao.PresentToSwapchain(this.vkSwap); }
@@ -1448,7 +1452,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         return false;
     }
 
-    // 按需启用 Froxel 3D 体积光雾 + 硬件 2-MRT WBOIT 管线（支持 Direct3D 12 与 Apple Metal，自动挂接 GPU 分析器）。
+    // 按需启用 Froxel 3D 体积光雾 + 硬件 2-MRT WBOIT 管线（Direct3D 12 / Vulkan / Apple Metal 三后端 1:1 齐平）。
     public bool EnableVolumetricWboit() {
         if (!this.ready) { return false; }
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
@@ -1458,6 +1462,15 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             if (!vw.Initialize(this.width, this.height)) { vw.Dispose(); return false; }
             vw.Profiler = this.d3dProfiler;
             this.d3dVolWboit = vw;
+            return true;
+        }
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null) {
+            if (this.vkVolWboit != null && this.vkVolWboit.IsReady) { return true; }
+            VulkanVolumetricWboit3D vw = new VulkanVolumetricWboit3D(this.vkDev);
+            if (!vw.Initialize(this.width, this.height)) { vw.Dispose(); return false; }
+            this.vkVolWboit = vw;
             return true;
         }
 #endif
@@ -1473,8 +1486,63 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         return false;
     }
 
+    public bool RenderVolumetricWboitFrame(VulkanVolumetricWboitConfig3D cfg, bool copyToReadback) {
+        if (!this.ready || cfg == null || !this.EnableVolumetricWboit()) { return false; }
+        this.lastFrameUsedPost = false; this.lastFrameUsedSsrTaa = false; this.lastFrameUsedSsao = false;
+        this.lastFrameUsedDeferred = false; this.lastFrameUsedRayTracing = false; this.lastFrameUsedRtSvgf = false;
+        this.lastFrameUsedDdgi = false; this.lastFrameUsedVector2D = false; this.lastFrameUsedVolumetric = false;
+        long[] vbs = null;
+        int[] vcs = null;
+        if (this.gpuVb != 0L) {
+            if (this.volVbs == null) { this.volVbs = new long[1]; }
+            if (this.volVcs == null) { this.volVcs = new int[1]; }
+            this.volVbs[0] = this.gpuVb;
+            this.volVcs[0] = this.vertCount;
+            vbs = this.volVbs;
+            vcs = this.volVcs;
+        }
+        long[] ibs = null;
+        int[] ics = null;
+        if (this.gpuIb != 0L) {
+            if (this.volIbs == null) { this.volIbs = new long[1]; }
+            if (this.volIcs == null) { this.volIcs = new int[1]; }
+            this.volIbs[0] = this.gpuIb;
+            this.volIcs[0] = this.idxCount;
+            ibs = this.volIbs;
+            ics = this.volIcs;
+        }
+        int layers = (this.gpuVb != 0L && this.gpuIb != 0L && this.idxCount > 0) ? 1 : 0;
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkVolWboit != null && this.vkVolWboit.IsReady) {
+            if (!this.vkVolWboit.RenderScene(vbs, vcs, ibs, ics, layers, cfg, copyToReadback)) { return false; }
+            this.lastFrameUsedVolumetric = true;
+            return true;
+        }
+#endif
+        return false;
+    }
+
     public bool RenderVolumetricWboitFrame(MetalVolumetricWboitConfig3D cfg, bool copyToReadback) {
         if (!this.ready || cfg == null || !this.EnableVolumetricWboit()) { return false; }
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkVolWboit != null && this.vkVolWboit.IsReady) {
+            if (this.reuseVkVolCfg == null) { this.reuseVkVolCfg = new VulkanVolumetricWboitConfig3D(); }
+            VulkanVolumetricWboitConfig3D vc = this.reuseVkVolCfg;
+            vc.ViewProjColMajor = cfg.ViewProjColMajor;
+            vc.CamPosX = cfg.CamPosX; vc.CamPosY = cfg.CamPosY; vc.CamPosZ = cfg.CamPosZ;
+            vc.SunDirX = cfg.SunDirX; vc.SunDirY = cfg.SunDirY; vc.SunDirZ = cfg.SunDirZ;
+            vc.SunR = cfg.SunR; vc.SunG = cfg.SunG; vc.SunB = cfg.SunB;
+            vc.FogDensity = cfg.FogDensity; vc.HeightFalloff = cfg.HeightFalloff;
+            vc.AnisotropyG = cfg.AnisotropyG; vc.NearZ = cfg.NearZ; vc.FarZ = cfg.FarZ;
+            vc.PointLightX = cfg.PointLightX; vc.PointLightY = cfg.PointLightY; vc.PointLightZ = cfg.PointLightZ; vc.PointLightRadius = cfg.PointLightRadius;
+            vc.PointLightR = cfg.PointLightR; vc.PointLightG = cfg.PointLightG; vc.PointLightB = cfg.PointLightB;
+            vc.ShaftBlockerX = cfg.ShaftBlockerX; vc.ShaftBlockerHalfW = cfg.ShaftBlockerHalfW;
+            vc.BgR = cfg.BgR; vc.BgG = cfg.BgG; vc.BgB = cfg.BgB; vc.Exposure = cfg.Exposure;
+            vc.EnableVolumetricFog = cfg.EnableVolumetricFog; vc.EnableWboit = cfg.EnableWboit;
+            vc.FlipYForVulkanViewProj = cfg.FlipYForVulkanViewProj;
+            return this.RenderVolumetricWboitFrame(vc, copyToReadback);
+        }
+#endif
         this.lastFrameUsedPost = false; this.lastFrameUsedSsrTaa = false; this.lastFrameUsedSsao = false;
         this.lastFrameUsedDeferred = false; this.lastFrameUsedRayTracing = false; this.lastFrameUsedRtSvgf = false;
         this.lastFrameUsedDdgi = false; this.lastFrameUsedVector2D = false; this.lastFrameUsedVolumetric = false;
@@ -1514,6 +1582,25 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
 
     public bool RenderVolumetricWboitFrame(D3D12VolumetricWboitConfig3D cfg, bool copyToReadback) {
         if (!this.ready || cfg == null || !this.EnableVolumetricWboit()) { return false; }
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkVolWboit != null && this.vkVolWboit.IsReady) {
+            if (this.reuseVkVolCfg == null) { this.reuseVkVolCfg = new VulkanVolumetricWboitConfig3D(); }
+            VulkanVolumetricWboitConfig3D vc = this.reuseVkVolCfg;
+            vc.ViewProjColMajor = cfg.ViewProjColMajor;
+            vc.CamPosX = cfg.CamPosX; vc.CamPosY = cfg.CamPosY; vc.CamPosZ = cfg.CamPosZ;
+            vc.SunDirX = cfg.SunDirX; vc.SunDirY = cfg.SunDirY; vc.SunDirZ = cfg.SunDirZ;
+            vc.SunR = cfg.SunR; vc.SunG = cfg.SunG; vc.SunB = cfg.SunB;
+            vc.FogDensity = cfg.FogDensity; vc.HeightFalloff = cfg.HeightFalloff;
+            vc.AnisotropyG = cfg.AnisotropyG; vc.NearZ = cfg.NearZ; vc.FarZ = cfg.FarZ;
+            vc.PointLightX = cfg.PointLightX; vc.PointLightY = cfg.PointLightY; vc.PointLightZ = cfg.PointLightZ; vc.PointLightRadius = cfg.PointLightRadius;
+            vc.PointLightR = cfg.PointLightR; vc.PointLightG = cfg.PointLightG; vc.PointLightB = cfg.PointLightB;
+            vc.ShaftBlockerX = cfg.ShaftBlockerX; vc.ShaftBlockerHalfW = cfg.ShaftBlockerHalfW;
+            vc.BgR = cfg.BgR; vc.BgG = cfg.BgG; vc.BgB = cfg.BgB; vc.Exposure = cfg.Exposure;
+            vc.EnableVolumetricFog = cfg.EnableVolumetricFog; vc.EnableWboit = cfg.EnableWboit;
+            vc.FlipYForVulkanViewProj = cfg.FlipYForVulkanViewProj;
+            return this.RenderVolumetricWboitFrame(vc, copyToReadback);
+        }
+#endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlVolWboit != null && this.mtlVolWboit.IsReady) {
             if (this.reuseMetalVolCfg == null) { this.reuseMetalVolCfg = new MetalVolumetricWboitConfig3D(); }
@@ -2154,6 +2241,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     public bool ReadbackRgba8(nint dstRgbaPtr) {
         if (!this.ready || dstRgbaPtr == (nint)0) { return false; }
         if (this.activeBackend == GpuBackendKind3D.Vulkan) {
+            if (this.lastFrameUsedVolumetric && this.vkVolWboit != null) { return this.vkVolWboit.ReadbackRgba8(dstRgbaPtr); }
             if (this.lastFrameUsedPost && this.vkPost != null) { return this.vkPost.ReadbackRgba8(dstRgbaPtr); }
             if (this.lastFrameUsedSsrTaa && this.vkSsrTaa != null) { return this.vkSsrTaa.ReadbackRgba8(dstRgbaPtr); }
             if (this.lastFrameUsedSsao && this.vkSsao != null) { return this.vkSsao.ReadbackRgba8(dstRgbaPtr); }
@@ -2339,6 +2427,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.nativeBitmapHdr != (nint)0) { NativeMemory.Free(this.nativeBitmapHdr); this.nativeBitmapHdr = (nint)0; }
         if (this.nativeArgbBuf != (nint)0) { NativeMemory.Free(this.nativeArgbBuf); this.nativeArgbBuf = (nint)0; this.nativeArgbCap = 0L; }
 #if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.vkVolWboit != null) { this.vkVolWboit.Dispose(); this.vkVolWboit = null; }
         if (this.vkIbl != null) { this.vkIbl.Dispose(); this.vkIbl = null; }
         if (this.vkParticles != null) { this.vkParticles.Dispose(); this.vkParticles = null; }
         if (this.vkSvgf != null) { this.vkSvgf.Dispose(); this.vkSvgf = null; }
