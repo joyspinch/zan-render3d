@@ -1,0 +1,192 @@
+// render3d_metal_ssao_ssr_taa.zan: Apple Silicon Metal 4-Pass Compute SSAO + SSR/TAA 与 UniversalMasterRenderer3D 全链路闭环测试。
+// 在具备 Metal GPU 访问权限的 Apple Silicon 宿主机上执行前向 SSAO、延迟 SSAO、延迟 SSR+TAA 乒乓历史帧及 PostProcess 串联实机验证；
+// 在无 GPU 权限的沙盒/无头 CI 环境下执行 MSL 契约、非法参数防御、幂等 Dispose 与 Software 回落零泄漏验证。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Abstractions;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Universal;
+
+static class Program {
+    private static void WriteVertex(nint dst, int idx, float px, float py, float pz, float nx, float ny, float nz, float u, float v) {
+        long f = (long)idx * 12L;
+        NativeMemory.At<float>(dst, f + 0L) = px;
+        NativeMemory.At<float>(dst, f + 1L) = py;
+        NativeMemory.At<float>(dst, f + 2L) = pz;
+        NativeMemory.At<float>(dst, f + 3L) = nx;
+        NativeMemory.At<float>(dst, f + 4L) = ny;
+        NativeMemory.At<float>(dst, f + 5L) = nz;
+        NativeMemory.At<float>(dst, f + 6L) = u;
+        NativeMemory.At<float>(dst, f + 7L) = v;
+        NativeMemory.At<float>(dst, f + 8L) = 1.0f;
+        NativeMemory.At<float>(dst, f + 9L) = 1.0f;
+        NativeMemory.At<float>(dst, f + 10L) = 1.0f;
+        NativeMemory.At<float>(dst, f + 11L) = 1.0f;
+    }
+
+    private static void WriteInstance(nint dst, int idx, float tx, float ty, float tz, float scale, float r, float g, float b) {
+        long f = (long)idx * 20L;
+        for (int k = 0; k < 20; k = k + 1) { NativeMemory.At<float>(dst, f + (long)k) = 0.0f; }
+        NativeMemory.At<float>(dst, f + 0L) = scale;
+        NativeMemory.At<float>(dst, f + 5L) = scale;
+        NativeMemory.At<float>(dst, f + 10L) = scale;
+        NativeMemory.At<float>(dst, f + 12L) = tx;
+        NativeMemory.At<float>(dst, f + 13L) = ty;
+        NativeMemory.At<float>(dst, f + 14L) = tz;
+        NativeMemory.At<float>(dst, f + 15L) = 1.0f;
+        NativeMemory.At<float>(dst, f + 16L) = r;
+        NativeMemory.At<float>(dst, f + 17L) = g;
+        NativeMemory.At<float>(dst, f + 18L) = b;
+        NativeMemory.At<float>(dst, f + 19L) = 1.0f;
+    }
+
+    public static int Main() {
+        string ssaoMsl = MetalSsao3D.BuildSsaoMsl();
+        if (ssaoMsl == null || !ssaoMsl.Contains("CSSsaoHalf") || !ssaoMsl.Contains("CSBilateral")
+            || !ssaoMsl.Contains("CSApplySsao") || !ssaoMsl.Contains("struct SsaoCB")) {
+            Console.WriteLine("FAIL:SSAO_MSL");
+            return 1;
+        }
+        string ssrMsl = MetalSsrTaa3D.BuildSsrTaaMsl();
+        if (ssrMsl == null || !ssrMsl.Contains("CSSsr") || !ssrMsl.Contains("CSTaa")
+            || !ssrMsl.Contains("struct SsrTaaCB") || !ssrMsl.Contains("uPrevVp")) {
+            Console.WriteLine("FAIL:SSRTAA_MSL");
+            return 2;
+        }
+
+        // 空设备防御与幂等 Dispose 契约
+        MetalSsao3D dummySsao = new MetalSsao3D(null);
+        MetalSsrTaa3D dummySsr = new MetalSsrTaa3D(null);
+        if (dummySsao.Initialize(128, 128) || dummySsao.IsReady || dummySsao.ReadbackRgba8((nint)0)) {
+            Console.WriteLine("FAIL:SSAO_GUARD");
+            dummySsao.Dispose(); dummySsr.Dispose();
+            return 3;
+        }
+        if (dummySsr.Initialize(128, 128) || dummySsr.IsReady || dummySsr.ReadbackRgba8((nint)0)) {
+            Console.WriteLine("FAIL:SSRTAA_GUARD");
+            dummySsao.Dispose(); dummySsr.Dispose();
+            return 4;
+        }
+        dummySsr.ResetHistory();
+        dummySsao.Dispose(); dummySsao.Dispose();
+        dummySsr.Dispose(); dummySsr.Dispose();
+
+        const int W = 128;
+        const int H = 128;
+        UniversalMasterRenderer3D r = new UniversalMasterRenderer3D();
+        nint verts = (nint)0;
+        nint indices = (nint)0;
+        nint insts = (nint)0;
+        nint outBuf = (nint)0;
+        try {
+            verts = NativeMemory.Alloc(4L * 48L);
+            indices = NativeMemory.Alloc(6L * 4L);
+            insts = NativeMemory.Alloc(2L * 80L);
+            outBuf = NativeMemory.Alloc((long)W * (long)H * 4L);
+            if (verts == (nint)0 || indices == (nint)0 || insts == (nint)0 || outBuf == (nint)0) {
+                Console.WriteLine("FAIL:ALLOC");
+                return 5;
+            }
+
+            WriteVertex(verts, 0, -1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            WriteVertex(verts, 1,  1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f);
+            WriteVertex(verts, 2,  1.0f,  1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f);
+            WriteVertex(verts, 3, -1.0f,  1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f);
+            NativeMemory.At<uint>(indices, 0L) = 0u; NativeMemory.At<uint>(indices, 1L) = 1u; NativeMemory.At<uint>(indices, 2L) = 2u;
+            NativeMemory.At<uint>(indices, 3L) = 0u; NativeMemory.At<uint>(indices, 4L) = 2u; NativeMemory.At<uint>(indices, 5L) = 3u;
+
+            WriteInstance(insts, 0, 0.0f, 0.0f, 0.0f, 1.2f, 0.85f, 0.82f, 0.78f);
+            WriteInstance(insts, 1, 0.0f, 0.0f, -0.6f, 2.8f, 0.35f, 0.42f, 0.55f);
+
+            UniversalDeferredScene3D dsc = new UniversalDeferredScene3D();
+            dsc.ConfigureCamera(0.0f, 0.0f, 4.0f, 0.0f, 0.0f, 0.0f, 52.0f * 3.14159265f / 180.0f, 1.0f, 0.2f, 30.0f);
+            dsc.Roughness = 0.25f;
+            dsc.Metallic = 0.35f;
+
+            UniversalShadowScene3D fsc = new UniversalShadowScene3D();
+            fsc.ViewProjColMajor = dsc.ViewProjColMajor;
+            fsc.LightViewProjColMajor = UniversalShadowScene3D.BuildDirectionalLightOrthoColMajor(
+                0.2f, 0.4f, 0.85f, 0.0f, 0.0f, 0.0f, 6.0f, 8.0f, 0.5f, 20.0f, true);
+            fsc.CamPosX = 0.0f; fsc.CamPosY = 0.0f; fsc.CamPosZ = 4.0f;
+
+            bool hasMetalGpu = r.InitializeBackend(GpuBackendKind3D.Metal, W, H, 512, 64, UniversalMasterRenderer3D.DeviceIndexAuto);
+            if (hasMetalGpu) {
+                if (!r.DeferredReady || !r.SsaoReady || !r.SsrTaaReady || !r.PostProcessReady) {
+                    Console.WriteLine("FAIL:FLAGS");
+                    return 6;
+                }
+                if (!r.UploadMesh(verts, 4, indices, 6) || !r.UploadInstances(insts, 2)) {
+                    Console.WriteLine("FAIL:UPLOAD");
+                    return 7;
+                }
+
+                // 1. Forward + SSAO + PostProcess
+                UniversalPostConfig3D cfgSsao = new UniversalPostConfig3D();
+                cfgSsao.EnableSsao = true;
+                cfgSsao.EnablePostProcess = true;
+                if (!r.RenderFrame(fsc, cfgSsao, 0.06f, 0.08f, 0.12f, true) || !r.ReadbackRgba8(outBuf)) {
+                    Console.WriteLine("FAIL:FWD_SSAO");
+                    return 8;
+                }
+
+                // 2. Deferred + SSAO (without PostProcess) + Export
+                UniversalPostConfig3D cfgDefSsao = new UniversalPostConfig3D();
+                cfgDefSsao.EnableSsao = true;
+                cfgDefSsao.EnablePostProcess = false;
+                if (!r.RenderDeferredFrame(dsc, cfgDefSsao, true) || !r.ReadbackRgba8(outBuf)) {
+                    Console.WriteLine("FAIL:DEF_SSAO");
+                    return 9;
+                }
+                int bk1 = 0; nint dev1 = (nint)0; nint tex1 = (nint)0; int tw1 = 0; int th1 = 0; uint st1 = 0u; bool fy1 = false;
+                if (!r.TryExportGpuTexture(out bk1, out dev1, out tex1, out tw1, out th1, out st1, out fy1) || bk1 != GpuExternalBackend3D.Metal || tex1 == (nint)0) {
+                    Console.WriteLine("FAIL:EXPORT_SSAO");
+                    return 10;
+                }
+
+                // 3. Deferred + SSR + TAA (2 frames for ping-pong temporal history) + PostProcess
+                UniversalPostConfig3D cfgSsrTaa = new UniversalPostConfig3D();
+                cfgSsrTaa.EnableSsr = true;
+                cfgSsrTaa.EnableTaa = true;
+                cfgSsrTaa.EnablePostProcess = true;
+                if (!r.RenderDeferredFrame(dsc, cfgSsrTaa, false)) {
+                    Console.WriteLine("FAIL:DEF_SSRTAA_F1");
+                    return 11;
+                }
+                if (!r.RenderDeferredFrame(dsc, cfgSsrTaa, true) || !r.ReadbackRgba8(outBuf)) {
+                    Console.WriteLine("FAIL:DEF_SSRTAA_F2");
+                    return 12;
+                }
+                r.ResetTemporalHistory();
+            } else {
+                // 无头/沙盒环境下验证 Software 回落与 ResetTemporalHistory 零崩溃零泄漏
+                if (!r.InitializeBackend(GpuBackendKind3D.Software, W, H, 0, 64, UniversalMasterRenderer3D.DeviceIndexAuto)
+                    || !r.UploadMesh(verts, 4, indices, 6)
+                    || !r.UploadInstances(insts, 2)) {
+                    Console.WriteLine("FAIL:SW_INIT");
+                    return 13;
+                }
+                UniversalPostConfig3D cfgAll = new UniversalPostConfig3D();
+                cfgAll.EnableSsao = true;
+                cfgAll.EnableSsr = true;
+                cfgAll.EnableTaa = true;
+                cfgAll.EnablePostProcess = true;
+                if (!r.RenderDeferredFrame(dsc, cfgAll, true) || !r.ReadbackRgba8(outBuf)) {
+                    Console.WriteLine("FAIL:SW_RENDER");
+                    return 14;
+                }
+                r.ResetTemporalHistory();
+            }
+        } finally {
+            if (outBuf != (nint)0) { NativeMemory.Free(outBuf); }
+            if (insts != (nint)0) { NativeMemory.Free(insts); }
+            if (indices != (nint)0) { NativeMemory.Free(indices); }
+            if (verts != (nint)0) { NativeMemory.Free(verts); }
+            r.Dispose();
+        }
+
+        Console.WriteLine("METAL_SSAO_SSR_TAA_OK");
+        return 0;
+    }
+}

@@ -240,6 +240,10 @@ public sealed class MetalDeferredPipeline3D : IDisposable {
     public int Width { get { return this.width; } }
     public int Height { get { return this.height; } }
     internal nint OutputTextureObj { get { return this.outputTex; } }
+    internal nint Gb0TextureObj { get { return this.gb0Tex; } }
+    internal nint Gb1TextureObj { get { return this.gb1Tex; } }
+    internal nint Gb2TextureObj { get { return this.gb2Tex; } }
+    internal nint DepthTextureObj { get { return this.depthTex; } }
 
     public static void WritePointLight(nint dstBase, int index,
                                        float px, float py, float pz, float radius,
@@ -420,7 +424,7 @@ public sealed class MetalDeferredPipeline3D : IDisposable {
             this.gb0Tex = CreatePrivateTex(dev, 70UL,  this.width, this.height, 5UL); // ShaderRead | RenderTarget
             this.gb1Tex = CreatePrivateTex(dev, 115UL, this.width, this.height, 5UL);
             this.gb2Tex = CreatePrivateTex(dev, 125UL, this.width, this.height, 5UL);
-            this.depthTex = CreatePrivateTex(dev, 252UL, this.width, this.height, 4UL);
+            this.depthTex = CreatePrivateTex(dev, 252UL, this.width, this.height, 5UL); // ShaderRead | RenderTarget
             this.outputTex = CreatePrivateTex(dev, 70UL, this.width, this.height, 3UL); // ShaderRead | ShaderWrite
         } finally {
             if (dsd != (nint)0) { NativeMemory.InvokeVoid(fnSend, dsd, selRelease); }
@@ -544,7 +548,7 @@ public sealed class MetalDeferredPipeline3D : IDisposable {
                 nint da = NativeMemory.Invoke<nint>(fnSend, rp, selDepthAtt);
                 NativeMemory.InvokeVoid(fnSend, da, selSetTexture, this.depthTex);
                 NativeMemory.InvokeVoid(fnSend, da, selSetLoadAction, 2UL);
-                NativeMemory.InvokeVoid(fnSend, da, selSetStoreAction, 0UL);
+                NativeMemory.InvokeVoid(fnSend, da, selSetStoreAction, 1UL);
                 NativeMemory.InvokeVoid(fnSend, da, selSetClearDepth, 1.0);
 
                 nint rEnc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, rp);

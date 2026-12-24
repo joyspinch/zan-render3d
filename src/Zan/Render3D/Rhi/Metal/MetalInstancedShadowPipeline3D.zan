@@ -273,6 +273,7 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
     public int Height { get { return this.height; } }
     public int ShadowMapSize { get { return this.shadowSize; } }
     internal nint ColorTextureObj { get { return this.colorTex; } }
+    internal nint DepthTextureObj { get { return this.mainDepthTex; } }
 
     public void InvalidateShadowCache() {
         this.shadowCacheValid = false;
@@ -475,7 +476,7 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
             this.colorTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, ctd);
 
             nint dtd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 252UL, (ulong)this.width, (ulong)this.height, 0);
-            NativeMemory.InvokeVoid(fnSend, dtd, selSetUsage, 4UL);
+            NativeMemory.InvokeVoid(fnSend, dtd, selSetUsage, 5UL); // ShaderRead | RenderTarget (供 MetalSsao3D 采样)
             NativeMemory.InvokeVoid(fnSend, dtd, selSetStorageMode, 2UL);
             this.mainDepthTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, dtd);
 
@@ -694,7 +695,7 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
             nint mda = NativeMemory.Invoke<nint>(fnSend, ltPass, selDepthAtt);
             NativeMemory.InvokeVoid(fnSend, mda, selSetTexture, this.mainDepthTex);
             NativeMemory.InvokeVoid(fnSend, mda, selSetLoadAction, 2UL);
-            NativeMemory.InvokeVoid(fnSend, mda, selSetStoreAction, 0UL);
+            NativeMemory.InvokeVoid(fnSend, mda, selSetStoreAction, 1UL);
             NativeMemory.InvokeVoid(fnSend, mda, selSetClearDepth, 1.0);
 
             nint ltEnc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, ltPass);
