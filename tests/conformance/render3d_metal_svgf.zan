@@ -1,0 +1,84 @@
+// render3d_metal_svgf.zan: Apple Metal 原生 SVGF 时空方差引导降噪器 + UniversalMasterRenderer3D 三后端齐平一致测试。
+using System;
+using Zan.Render3D.Abstractions;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Universal;
+
+namespace Render3DMetalSvgfTest;
+
+public class Program {
+    public static int Main() {
+        // 1. 验证 MetalSvgfConfig3D 默认参数与边界约束
+        MetalSvgfConfig3D cfg = new MetalSvgfConfig3D();
+        if (cfg.TemporalAlpha < 0.11f || cfg.TemporalAlpha > 0.13f) { return 1; }
+        if (cfg.PhiColor < 3.9f || cfg.PhiColor > 4.1f) { return 2; }
+        if (cfg.PhiNormal < 63.0f || cfg.PhiNormal > 65.0f) { return 3; }
+        if (cfg.PhiDepth < 0.9f || cfg.PhiDepth > 1.1f) { return 4; }
+        if (cfg.AtrousIterations != 3 || cfg.ResetHistory) { return 5; }
+
+        // 2. 验证 3-Pass MSL Compute 着色器完整性（YCoCg 方差裁剪 + B3-Spline À-Trous + Finalize）
+        string msl = MetalSvgfDenoiser3D.BuildSvgfComputeMsl();
+        if (msl == null || msl.Length < 2000) { return 6; }
+        if (!msl.Contains("kernel void CSTemporalAccum")) { return 7; }
+        if (!msl.Contains("kernel void CSAtrousWavelet")) { return 8; }
+        if (!msl.Contains("kernel void CSFinalize")) { return 9; }
+        if (!msl.Contains("RgbToYCoCg") || !msl.Contains("YCoCgToRgb")) { return 10; }
+        if (!msl.Contains("kH5[5]")) { return 11; }
+
+        // 3. 验证空设备安全拒绝初始化且零泄漏
+        using (MetalSvgfDenoiser3D nullDenoiser = new MetalSvgfDenoiser3D(null)) {
+            if (nullDenoiser.IsReady) { return 12; }
+            if (nullDenoiser.Initialize(64, 64)) { return 13; }
+            if (nullDenoiser.AccumulatedFrames != 0) { return 14; }
+        }
+
+        // 4. 验证 UniversalMasterRenderer3D Software 回落路径安全拒绝 SVGF
+        using (UniversalMasterRenderer3D sw = new UniversalMasterRenderer3D()) {
+            if (!sw.InitializeBackend(GpuBackendKind3D.Software, 64, 64, 0, 16, UniversalMasterRenderer3D.DeviceIndexAuto)) { return 15; }
+            if (sw.SvgfDenoiserReady) { return 16; }
+            if (sw.EnableSvgfDenoiser()) { return 17; }
+            byte[] dummyIn = new byte[64 * 64 * 4];
+            byte[] dummyOut = new byte[64 * 64 * 4];
+            if (sw.DenoiseHostRgba8(dummyIn, 0.12f, 4.0f, 3, true, dummyOut)) { return 18; }
+            sw.ResetTemporalHistory();
+        }
+
+        // 5. 若运行环境开放 Metal IOKit，则执行真机 GPU 多帧时域累积 + À-Trous 降噪实测
+        using (MetalDevice3D mdev = new MetalDevice3D()) {
+            if (mdev.Initialize()) {
+                int w = 32;
+                int h = 32;
+                using (MetalSvgfDenoiser3D dn = new MetalSvgfDenoiser3D(mdev)) {
+                    if (!dn.Initialize(w, h)) { return 19; }
+                    if (!dn.IsReady || dn.Width != w || dn.Height != h) { return 20; }
+                    byte[] noisy = new byte[w * h * 4];
+                    byte[] clean = new byte[w * h * 4];
+                    for (int y = 0; y < h; y = y + 1) {
+                        for (int x = 0; x < w; x = x + 1) {
+                            int idx = (y * w + x) * 4;
+                            int noise = (((x * 37 + y * 17) & 1) == 0) ? 28 : -28;
+                            int v = 128 + noise;
+                            noisy[idx + 0] = (byte)v;
+                            noisy[idx + 1] = (byte)v;
+                            noisy[idx + 2] = (byte)v;
+                            noisy[idx + 3] = (byte)255;
+                        }
+                    }
+                    cfg.ResetHistory = true;
+                    if (!dn.DenoiseHostRgba8(noisy, cfg, true)) { return 21; }
+                    if (!dn.ReadbackRgba8(clean)) { return 22; }
+                    if (dn.AccumulatedFrames != 1) { return 23; }
+                    cfg.ResetHistory = false;
+                    if (!dn.DenoiseHostRgba8(noisy, cfg, true)) { return 24; }
+                    if (!dn.ReadbackRgba8(clean)) { return 25; }
+                    if (dn.AccumulatedFrames != 2) { return 26; }
+                    dn.ResetTemporalHistory();
+                    if (dn.AccumulatedFrames != 0) { return 27; }
+                }
+            }
+        }
+
+        Console.WriteLine("METAL_SVGF_OK");
+        return 0;
+    }
+}

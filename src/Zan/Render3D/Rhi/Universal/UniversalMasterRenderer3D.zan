@@ -161,6 +161,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     private VulkanAsyncCopyQueue3D vkAsyncCopy;
     private VulkanMeshletCuller3D vkMeshletCuller;
     private VulkanHiZMdiCuller3D vkHiZ;
+    private VulkanSvgfDenoiser3D vkSvgf;
     private bool enableRtDenoiser = true;
     private D3D12SvgfConfig3D rtDenoiserConfig;
 
@@ -178,6 +179,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     private MetalPostConfig3D reuseMetalPost;
     private MetalMeshletCuller3D mtlMeshletCuller;
     private MetalHiZMdiCuller3D mtlHiZ;
+    private MetalSvgfDenoiser3D mtlSvgf;
     private MetalAsyncCopyQueue3D mtlAsyncCopy;
     private MetalFrameRing3D mtlRing;
     private MetalGpuProfiler3D mtlProfiler;
@@ -258,6 +260,10 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     public D3D12HiZMdiCuller3D D3D12HiZMdiCuller { get { return this.d3dHiZ; } }
     public VulkanHiZMdiCuller3D VulkanHiZMdiCuller { get { return this.vkHiZ; } }
     public MetalHiZMdiCuller3D MetalHiZMdiCuller { get { return this.mtlHiZ; } }
+    public bool SvgfDenoiserReady { get { return (this.d3dSvgf != null && this.d3dSvgf.IsReady) || (this.vkSvgf != null && this.vkSvgf.IsReady) || (this.mtlSvgf != null && this.mtlSvgf.IsReady); } }
+    public D3D12SvgfDenoiser3D D3D12SvgfDenoiser { get { return this.d3dSvgf; } }
+    public VulkanSvgfDenoiser3D VulkanSvgfDenoiser { get { return this.vkSvgf; } }
+    public MetalSvgfDenoiser3D MetalSvgfDenoiser { get { return this.mtlSvgf; } }
     public int HardwareMeshShaderTier { get {
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
         return this.d3dDev != null && this.d3dDev.IsReady ? D3D12MeshletCuller3D.ProbeMeshShaderTier(this.d3dDev) : 0;
@@ -345,6 +351,8 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.d3dSsrTaa != null) { this.d3dSsrTaa.ResetHistory(); }
         if (this.mtlSsrTaa != null) { this.mtlSsrTaa.ResetHistory(); }
         if (this.d3dSvgf != null) { this.d3dSvgf.ResetTemporalHistory(); }
+        if (this.vkSvgf != null) { this.vkSvgf.ResetTemporalHistory(); }
+        if (this.mtlSvgf != null) { this.mtlSvgf.ResetTemporalHistory(); }
     }
 
     public static void WritePointLight(nint dstBase, int index,
@@ -1753,6 +1761,90 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         return false;
     }
 
+    // 按需启用 SVGF 时空方差引导降噪器（D3D12 / Vulkan / Apple Metal 三后端 1:1 齐平）。
+    public bool EnableSvgfDenoiser() {
+        if (!this.ready) { return false; }
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null) {
+            return this.EnsureD3dSvgf();
+        }
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null) {
+            if (this.vkSvgf != null && this.vkSvgf.IsReady) { return true; }
+            VulkanSvgfDenoiser3D d = new VulkanSvgfDenoiser3D(this.vkDev);
+            if (!d.Initialize(this.width, this.height)) { d.Dispose(); return false; }
+            this.vkSvgf = d;
+            return true;
+        }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null) {
+            if (this.mtlSvgf != null && this.mtlSvgf.IsReady) { return true; }
+            MetalSvgfDenoiser3D d = new MetalSvgfDenoiser3D(this.mtlDev);
+            if (!d.Initialize(this.width, this.height)) { d.Dispose(); return false; }
+            this.mtlSvgf = d;
+            return true;
+        }
+#endif
+        return false;
+    }
+
+    public bool DenoiseHostRgba8(byte[] noisyRgba, float temporalAlpha, float phiColor,
+                                 int atrousIterations, bool resetHistory, byte[] outCleanRgba) {
+        if (!this.ready || noisyRgba == null || outCleanRgba == null) { return false; }
+        int needBytes = this.width * this.height * 4;
+        if (noisyRgba.Length < needBytes || outCleanRgba.Length < needBytes) { return false; }
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dSvgf != null && this.d3dSvgf.IsReady) {
+            D3D12SvgfConfig3D cfg = new D3D12SvgfConfig3D();
+            cfg.TemporalAlpha = temporalAlpha;
+            cfg.PhiColor = phiColor;
+            cfg.AtrousIterations = atrousIterations;
+            cfg.ResetHistory = resetHistory;
+            nint inPtr = NativeMemory.Alloc((long)needBytes);
+            nint outPtr = NativeMemory.Alloc((long)needBytes);
+            if (inPtr == (nint)0 || outPtr == (nint)0) {
+                if (inPtr != (nint)0) { NativeMemory.Free(inPtr); }
+                if (outPtr != (nint)0) { NativeMemory.Free(outPtr); }
+                return false;
+            }
+            try {
+                for (int i = 0; i < needBytes; i = i + 1) { NativeMemory.At<byte>(inPtr, (long)i) = noisyRgba[i]; }
+                if (!this.d3dSvgf.DenoiseHostRgba8(inPtr, cfg, outPtr)) { return false; }
+                for (int i = 0; i < needBytes; i = i + 1) { outCleanRgba[i] = NativeMemory.At<byte>(outPtr, (long)i); }
+                return true;
+            } finally {
+                NativeMemory.Free(inPtr);
+                NativeMemory.Free(outPtr);
+            }
+        }
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkSvgf != null && this.vkSvgf.IsReady) {
+            VulkanSvgfConfig3D cfg = new VulkanSvgfConfig3D();
+            cfg.TemporalAlpha = temporalAlpha;
+            cfg.PhiColor = phiColor;
+            cfg.AtrousIterations = atrousIterations;
+            cfg.ResetHistory = resetHistory;
+            return this.vkSvgf.DenoiseHostRgba8(noisyRgba, cfg, true)
+                && this.vkSvgf.ReadbackRgba8(outCleanRgba);
+        }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlSvgf != null && this.mtlSvgf.IsReady) {
+            MetalSvgfConfig3D cfg = new MetalSvgfConfig3D();
+            cfg.TemporalAlpha = temporalAlpha;
+            cfg.PhiColor = phiColor;
+            cfg.AtrousIterations = atrousIterations;
+            cfg.ResetHistory = resetHistory;
+            return this.mtlSvgf.DenoiseHostRgba8(noisyRgba, cfg, true)
+                && this.mtlSvgf.ReadbackRgba8(outCleanRgba);
+        }
+#endif
+        return false;
+    }
+
     // 按需启用 2D GPU Compute 16× SSAA 矢量路径光栅化器（支持直接 Present / ReadbackNativeBitmapPtr 与 GPU 时间戳剖析）。
     public bool EnableVectorPath2D(int capacityPaths, int capacitySegments) {
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
@@ -2091,6 +2183,9 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.nativeBitmapHdr != (nint)0) { NativeMemory.Free(this.nativeBitmapHdr); this.nativeBitmapHdr = (nint)0; }
         if (this.nativeArgbBuf != (nint)0) { NativeMemory.Free(this.nativeArgbBuf); this.nativeArgbBuf = (nint)0; this.nativeArgbCap = 0L; }
 #if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.vkSvgf != null) { this.vkSvgf.Dispose(); this.vkSvgf = null; }
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
         if (this.vkHiZ != null) { this.vkHiZ.Dispose(); this.vkHiZ = null; }
 #endif
 #if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
@@ -2188,6 +2283,9 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.mtlAsyncCopy != null) { this.mtlAsyncCopy.Dispose(); this.mtlAsyncCopy = null; }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.mtlSvgf != null) { this.mtlSvgf.Dispose(); this.mtlSvgf = null; }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.mtlHiZ != null) { this.mtlHiZ.Dispose(); this.mtlHiZ = null; }
