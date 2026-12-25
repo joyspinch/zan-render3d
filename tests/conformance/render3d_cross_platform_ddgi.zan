@@ -1,0 +1,155 @@
+// render3d_cross_platform_ddgi.zan: 验证 Wave 35 跨平台三后端(D3D12 / Vulkan / Metal)
+// 实时多反弹 DDGI 探针体积全局光照管线：
+//   1. Vulkan 4-Pass 纯 Zan SPIR-V 1.0 二进制着色器汇编契约(TraceRays / BlendIrradiance / BlendDistance / RenderPreview)
+//   2. Apple Metal 4-Pass 原生 MSL 源码契约(MetalDdgi3D.BuildDdgiMsl)
+//   3. 跨后端八面体编解码与切比雪夫可见性数学契约(VulkanDdgiContract3D)
+//   4. D3D12 / Vulkan / Metal 三后端空设备安全拒绝与幂等 Dispose
+//   5. 若当前环境 Vulkan ICD 可用则执行实机 2 帧多反弹 DDGI 更新 + 回读校验
+//   6. UniversalMasterRenderer3D Software 回落路径安全拒绝与零泄漏
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Universal;
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Shaders;
+
+public static class Program {
+    private static bool CheckSpirv(uint[] words, int minWords) {
+        if (words == null || words.Length < minWords) { return false; }
+        return words[0] == 0x07230203u && words[1] == 0x00010000u;
+    }
+
+    public static int Main() {
+        // 1. 验证 Vulkan 4-Pass 纯 Zan SPIR-V 1.0 二进制
+        uint[] spvTrace = VulkanDdgiShaders3D.BuildTraceRaysSpirv();
+        uint[] spvIrr   = VulkanDdgiShaders3D.BuildBlendIrradianceSpirv();
+        uint[] spvDist  = VulkanDdgiShaders3D.BuildBlendDistanceSpirv();
+        uint[] spvPrev  = VulkanDdgiShaders3D.BuildRenderPreviewSpirv();
+        if (!CheckSpirv(spvTrace, 120) || !CheckSpirv(spvIrr, 80)
+            || !CheckSpirv(spvDist, 80) || !CheckSpirv(spvPrev, 120)) {
+            Console.WriteLine("FAIL_SPIRV");
+            return 1;
+        }
+
+        // 2. 验证 Metal 原生 4-Pass MSL 源码契约
+        string msl = MetalDdgi3D.BuildDdgiMsl();
+        if (msl == null || msl.Length < 1000
+            || !msl.Contains("CSDdgiTraceRays")
+            || !msl.Contains("CSDdgiBlendIrradiance")
+            || !msl.Contains("CSDdgiBlendDistance")
+            || !msl.Contains("CSDdgiRenderPreview")) {
+            Console.WriteLine("FAIL_MSL");
+            return 2;
+        }
+
+        // 3. 验证八面体编解码往返与切比雪夫单侧可见性权重
+        float ox; float oy;
+        VulkanDdgiContract3D.OctEncode(0.36f, 0.48f, -0.80f, out ox, out oy);
+        float dx; float dy; float dz;
+        VulkanDdgiContract3D.OctDecode(ox, oy, out dx, out dy, out dz);
+        float dot = dx * 0.36f + dy * 0.48f + dz * (-0.80f);
+        if (dot < 0.999f) {
+            Console.WriteLine("FAIL_OCT");
+            return 3;
+        }
+        float vNear = VulkanDdgiContract3D.ChebyshevVisibility(1.0f, 1.5f, 2.5f);
+        float vFar  = VulkanDdgiContract3D.ChebyshevVisibility(3.0f, 1.0f, 1.04f);
+        if (vNear < 0.99f || vFar > 0.2f || vFar < 0.049f) {
+            Console.WriteLine("FAIL_CHEB");
+            return 4;
+        }
+
+        // 4. 验证三后端空设备安全拒绝与幂等 Dispose
+        D3D12Ddgi3D d3dDdgi = new D3D12Ddgi3D(null);
+        VulkanDdgi3D vkDdgi = new VulkanDdgi3D(null);
+        MetalDdgi3D mtlDdgi = new MetalDdgi3D(null);
+        try {
+            if (d3dDdgi.Initialize(4, 3, 4, 32, 64, 64, true)
+                || vkDdgi.Initialize(4, 3, 4, 32, 64, 64, true)
+                || mtlDdgi.Initialize(4, 3, 4, 32, 64, 64, true)) {
+                Console.WriteLine("FAIL_NULL_INIT");
+                return 5;
+            }
+            if (d3dDdgi.IsReady || vkDdgi.IsReady || mtlDdgi.IsReady) {
+                Console.WriteLine("FAIL_NULL_READY");
+                return 6;
+            }
+        } finally {
+            d3dDdgi.Dispose(); d3dDdgi.Dispose();
+            vkDdgi.Dispose();  vkDdgi.Dispose();
+            mtlDdgi.Dispose(); mtlDdgi.Dispose();
+        }
+
+        // 5. 若当前环境 Vulkan ICD 可用则执行实机 2 帧多反弹 DDGI 更新与回读校验
+        int triCount = 2;
+        nint triBuf = NativeMemory.Alloc((long)triCount * (long)D3D12RayTracing3D.TriangleRecordBytes);
+        if (triBuf == (nint)0) {
+            Console.WriteLine("FAIL_ALLOC");
+            return 7;
+        }
+        try {
+            D3D12RayTracing3D.WriteTriangle(triBuf, 0,
+                -2.0f, 0.0f, -1.0f,
+                 2.0f, 0.0f, -1.0f,
+                 0.0f, 3.0f, -1.0f,
+                 0.95f, 0.25f, 0.15f, 0.0f);
+            D3D12RayTracing3D.WriteTriangle(triBuf, 1,
+                -3.0f, 0.0f, -3.0f,
+                 3.0f, 0.0f, -3.0f,
+                 0.0f, 0.0f,  3.0f,
+                 0.80f, 0.80f, 0.80f, 0.0f);
+
+            VulkanDevice3D vkDev = new VulkanDevice3D();
+            try {
+                if (vkDev.Initialize()) {
+                    VulkanDdgi3D liveVk = new VulkanDdgi3D(vkDev);
+                    try {
+                        if (liveVk.Initialize(4, 3, 4, 32, 64, 64, true)) {
+                            D3D12DdgiConfig3D cfg = new D3D12DdgiConfig3D();
+                            cfg.CountX = 4; cfg.CountY = 3; cfg.CountZ = 4;
+                            cfg.RaysPerProbe = 32;
+                            bool bOk = liveVk.BuildScene(triBuf, triCount);
+                            bool f1 = bOk && liveVk.UpdateAndRender(cfg, false, false);
+                            bool f2 = f1 && liveVk.UpdateAndRender(cfg, true, true);
+                            byte[] rgba = new byte[64 * 64 * 4];
+                            bool rbOk = f2 && liveVk.ReadbackPreviewRgba8(rgba);
+                            if (!rbOk || liveVk.FrameIndex != 2) {
+                                Console.WriteLine("FAIL_VK_LIVE");
+                                return 8;
+                            }
+                        }
+                    } finally {
+                        liveVk.Dispose();
+                    }
+                }
+            } finally {
+                vkDev.Dispose();
+            }
+        } finally {
+            NativeMemory.Free(triBuf);
+        }
+
+        // 6. 验证 UniversalMasterRenderer3D Software 回落路径安全拒绝与零泄漏
+        UniversalMasterRenderer3D master = new UniversalMasterRenderer3D();
+        try {
+            if (!master.InitializeBackend(GpuBackendKind3D.Software, 64, 64, 0, 16, UniversalMasterRenderer3D.DeviceIndexAuto)) {
+                Console.WriteLine("FAIL_MASTER_SW");
+                return 9;
+            }
+            if (master.EnableDdgi(4, 3, 4, 32, true) || master.DdgiReady || master.DdgiHardwareSupported) {
+                Console.WriteLine("FAIL_MASTER_SW_DDGI");
+                return 10;
+            }
+        } finally {
+            master.Dispose();
+        }
+
+        Console.WriteLine("CROSS_PLATFORM_DDGI_OK");
+        return 0;
+    }
+}

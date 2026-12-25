@@ -1,0 +1,451 @@
+// VulkanDdgi3D.zan: 纯 Zan 原生 Vulkan 实时多反弹动态漫反射全局光照（DDGI, Majercik et al. JCGT 2019，零 C 胶水）。
+//
+// 与 D3D12Ddgi3D / MetalDdgi3D 1:1 齐平的 4-Pass 全 GPU Compute 闭环（100% 纯 Zan SPIR-V 1.0）：
+//   1. Pass 1 (TraceRays, 64×1×1): 球面斐波那契旋转探针光线求交 + 直接光阴影 + 上一帧图集多反弹反馈；
+//   2. Pass 2 (BlendIrradiance, 8×8×1): 8×8 八面体辐照度图集融合（6×6 有效区 + 1px 回绕边框 + Hysteresis）；
+//   3. Pass 3 (BlendDistance, 16×16×1): 16×16 八面体切比雪夫距离/二阶矩图集融合；
+//   4. Pass 4 (RenderPreview, 8×8×1): 实时 GI 相机预览渲染 + 零拷贝 PresentToSwapchain / ReadbackPreviewRgba8。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.Vulkan.Shaders;
+
+namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+public sealed class VulkanDdgi3D : IDisposable {
+    public const int TriangleRecordBytes = 64;
+    private const int IrrTileSize = 8;
+    private const int DistTileSize = 16;
+    private const long UboBytes = 160L;
+    private const uint VkFormatRgba8Unorm = 37u;
+    private const uint VkFormatRgba16Sfloat = 97u;
+
+    private VulkanDevice3D vk;
+    private int countX;
+    private int countY;
+    private int countZ;
+    private int probeCount;
+    private int raysPerProbe;
+    private int irrAtlasW;
+    private int irrAtlasH;
+    private int distAtlasW;
+    private int distAtlasH;
+    private int previewW;
+    private int previewH;
+    private int frameIndex;
+    private int triangleCount;
+    private int pingIdx;
+    private bool ready;
+    private bool supportsHardwareRt;
+    private bool sceneBound;
+
+    private long uboBuf;
+    private long triBuf;
+    private long rayHitBuf;
+    private long readbackBuf;
+
+    private ulong irrImg0;  private ulong irrMem0;  private ulong irrView0;
+    private ulong irrImg1;  private ulong irrMem1;  private ulong irrView1;
+    private ulong distImg0; private ulong distMem0; private ulong distView0;
+    private ulong distImg1; private ulong distMem1; private ulong distView1;
+    private ulong prevImg;  private ulong prevMem;  private ulong prevView;
+
+    private ulong dslTrace;   private ulong plTrace;   private ulong pipeTrace;
+    private ulong dslBlend;   private ulong plBlend;   private ulong pipeIrr;   private ulong pipeDist;
+    private ulong dslPreview; private ulong plPreview; private ulong pipePreview;
+    private ulong descPool;
+
+    // Ping-pong descriptor sets (0: prev=0->cur=1, 1: prev=1->cur=0)
+    private ulong dsTrace0;   private ulong dsTrace1;
+    private ulong dsIrr0;     private ulong dsIrr1;
+    private ulong dsDist0;    private ulong dsDist1;
+    private ulong dsPreview0; private ulong dsPreview1;
+
+    public VulkanDdgi3D(VulkanDevice3D device) {
+        this.vk = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public bool SupportsHardwareRayTracing { get { return this.supportsHardwareRt; } }
+    public int ProbeCount { get { return this.probeCount; } }
+    public int RaysPerProbe { get { return this.raysPerProbe; } }
+    public int IrradianceAtlasWidth { get { return this.irrAtlasW; } }
+    public int IrradianceAtlasHeight { get { return this.irrAtlasH; } }
+    public int DistanceAtlasWidth { get { return this.distAtlasW; } }
+    public int DistanceAtlasHeight { get { return this.distAtlasH; } }
+    public int PreviewWidth { get { return this.previewW; } }
+    public int PreviewHeight { get { return this.previewH; } }
+    public int FrameIndex { get { return this.frameIndex; } }
+    public ulong PreviewOutputImage { get { return this.prevImg; } }
+    public ulong PreviewOutputImageView { get { return this.prevView; } }
+
+    public bool Initialize(int probeCountX, int probeCountY, int probeCountZ, int raysPerProbeCount,
+                           int previewWidth, int previewHeight, bool allowHardwareRt) {
+        if (this.ready) { return true; }
+        if (this.vk == null || !this.vk.IsReady || !this.vk.HasComputeImageProcs || !this.vk.SupportsStorageRgba8
+            || probeCountX <= 0 || probeCountY <= 0 || probeCountZ <= 0) {
+            return false;
+        }
+
+        this.countX = probeCountX;
+        this.countY = probeCountY;
+        this.countZ = probeCountZ;
+        this.probeCount = probeCountX * probeCountY * probeCountZ;
+        this.raysPerProbe = raysPerProbeCount >= 16 ? raysPerProbeCount : 64;
+        this.irrAtlasW = probeCountX * probeCountZ * IrrTileSize;
+        this.irrAtlasH = probeCountY * IrrTileSize;
+        this.distAtlasW = probeCountX * probeCountZ * DistTileSize;
+        this.distAtlasH = probeCountY * DistTileSize;
+        this.previewW = previewWidth > 0 ? previewWidth : 320;
+        this.previewH = previewHeight > 0 ? previewHeight : 180;
+
+        this.supportsHardwareRt = false;
+        if (allowHardwareRt) {
+            VulkanRayQuery3D probe = new VulkanRayQuery3D(this.vk);
+            if (probe.Probe()) {
+                this.supportsHardwareRt = probe.SupportsHardwareRayTracing;
+            }
+        }
+
+        long hitBytes = (long)this.probeCount * (long)this.raysPerProbe * 32L;
+        this.uboBuf = this.vk.CreateBuffer(UboBytes, GpuBufferUsage3D.Upload | GpuBufferUsage3D.Uniform);
+        this.rayHitBuf = this.vk.CreateBuffer(hitBytes, GpuBufferUsage3D.DeviceLocal | GpuBufferUsage3D.Storage);
+        if (this.uboBuf == 0L || this.rayHitBuf == 0L) { this.Dispose(); return false; }
+
+        if (!this.vk.CreateImage2D(this.irrAtlasW,  this.irrAtlasH,  VkFormatRgba16Sfloat, 0x0Du, 1u, out this.irrImg0,  out this.irrMem0,  out this.irrView0)
+            || !this.vk.CreateImage2D(this.irrAtlasW,  this.irrAtlasH,  VkFormatRgba16Sfloat, 0x0Du, 1u, out this.irrImg1,  out this.irrMem1,  out this.irrView1)
+            || !this.vk.CreateImage2D(this.distAtlasW, this.distAtlasH, VkFormatRgba16Sfloat, 0x0Du, 1u, out this.distImg0, out this.distMem0, out this.distView0)
+            || !this.vk.CreateImage2D(this.distAtlasW, this.distAtlasH, VkFormatRgba16Sfloat, 0x0Du, 1u, out this.distImg1, out this.distMem1, out this.distView1)
+            || !this.vk.CreateImage2D(this.previewW,   this.previewH,   VkFormatRgba8Unorm,   0x0Du, 1u, out this.prevImg,  out this.prevMem,  out this.prevView)) {
+            this.Dispose(); return false;
+        }
+
+        this.dslTrace   = this.vk.CreateSequentialDescSetLayout(new uint[] { 6u, 7u, 7u, 3u }, 0x20u);
+        this.dslBlend   = this.vk.CreateSequentialDescSetLayout(new uint[] { 6u, 7u, 3u, 3u }, 0x20u);
+        this.dslPreview = this.vk.CreateSequentialDescSetLayout(new uint[] { 6u, 7u, 3u, 3u, 3u }, 0x20u);
+        if (this.dslTrace == 0UL || this.dslBlend == 0UL || this.dslPreview == 0UL) { this.Dispose(); return false; }
+
+        this.plTrace   = this.vk.CreatePipelineLayout(this.dslTrace, 0u, 0u);
+        this.plBlend   = this.vk.CreatePipelineLayout(this.dslBlend, 0u, 0u);
+        this.plPreview = this.vk.CreatePipelineLayout(this.dslPreview, 0u, 0u);
+        if (this.plTrace == 0UL || this.plBlend == 0UL || this.plPreview == 0UL) { this.Dispose(); return false; }
+
+        this.descPool = this.vk.CreateDescPool(
+            8u, 0u,
+            new uint[] { 6u, 7u, 3u },
+            new uint[] { 8u, 10u, 16u });
+        if (this.descPool == 0UL) { this.Dispose(); return false; }
+
+        this.dsTrace0   = this.vk.AllocDescSet(this.descPool, this.dslTrace);
+        this.dsTrace1   = this.vk.AllocDescSet(this.descPool, this.dslTrace);
+        this.dsIrr0     = this.vk.AllocDescSet(this.descPool, this.dslBlend);
+        this.dsIrr1     = this.vk.AllocDescSet(this.descPool, this.dslBlend);
+        this.dsDist0    = this.vk.AllocDescSet(this.descPool, this.dslBlend);
+        this.dsDist1    = this.vk.AllocDescSet(this.descPool, this.dslBlend);
+        this.dsPreview0 = this.vk.AllocDescSet(this.descPool, this.dslPreview);
+        this.dsPreview1 = this.vk.AllocDescSet(this.descPool, this.dslPreview);
+        if (this.dsTrace0 == 0UL || this.dsTrace1 == 0UL || this.dsIrr0 == 0UL || this.dsIrr1 == 0UL
+            || this.dsDist0 == 0UL || this.dsDist1 == 0UL || this.dsPreview0 == 0UL || this.dsPreview1 == 0UL) {
+            this.Dispose(); return false;
+        }
+
+        ulong vkUbo = this.vk.GetVkBufferHandle(this.uboBuf);
+        ulong vkHit = this.vk.GetVkBufferHandle(this.rayHitBuf);
+        ulong hBytesU = (ulong)hitBytes;
+
+        // Bind static descriptors for Blend passes (0: prev=0->cur=1, 1: prev=1->cur=0)
+        this.vk.UpdateSingleBufferDesc(this.dsIrr0, 0u, 6u, vkUbo, (ulong)UboBytes);
+        this.vk.UpdateSingleBufferDesc(this.dsIrr0, 1u, 7u, vkHit, hBytesU);
+        this.vk.UpdateSingleImageDesc(this.dsIrr0,  2u, 3u, 0UL, this.irrView0, 1u);
+        this.vk.UpdateSingleImageDesc(this.dsIrr0,  3u, 3u, 0UL, this.irrView1, 1u);
+
+        this.vk.UpdateSingleBufferDesc(this.dsIrr1, 0u, 6u, vkUbo, (ulong)UboBytes);
+        this.vk.UpdateSingleBufferDesc(this.dsIrr1, 1u, 7u, vkHit, hBytesU);
+        this.vk.UpdateSingleImageDesc(this.dsIrr1,  2u, 3u, 0UL, this.irrView1, 1u);
+        this.vk.UpdateSingleImageDesc(this.dsIrr1,  3u, 3u, 0UL, this.irrView0, 1u);
+
+        this.vk.UpdateSingleBufferDesc(this.dsDist0, 0u, 6u, vkUbo, (ulong)UboBytes);
+        this.vk.UpdateSingleBufferDesc(this.dsDist0, 1u, 7u, vkHit, hBytesU);
+        this.vk.UpdateSingleImageDesc(this.dsDist0,  2u, 3u, 0UL, this.distView0, 1u);
+        this.vk.UpdateSingleImageDesc(this.dsDist0,  3u, 3u, 0UL, this.distView1, 1u);
+
+        this.vk.UpdateSingleBufferDesc(this.dsDist1, 0u, 6u, vkUbo, (ulong)UboBytes);
+        this.vk.UpdateSingleBufferDesc(this.dsDist1, 1u, 7u, vkHit, hBytesU);
+        this.vk.UpdateSingleImageDesc(this.dsDist1,  2u, 3u, 0UL, this.distView1, 1u);
+        this.vk.UpdateSingleImageDesc(this.dsDist1,  3u, 3u, 0UL, this.distView0, 1u);
+
+        ulong smTrace = this.vk.CreateShaderModule(VulkanDdgiShaders3D.BuildTraceRaysSpirv());
+        ulong smIrr   = this.vk.CreateShaderModule(VulkanDdgiShaders3D.BuildBlendIrradianceSpirv());
+        ulong smDist  = this.vk.CreateShaderModule(VulkanDdgiShaders3D.BuildBlendDistanceSpirv());
+        ulong smPrev  = this.vk.CreateShaderModule(VulkanDdgiShaders3D.BuildRenderPreviewSpirv());
+        if (smTrace == 0UL || smIrr == 0UL || smDist == 0UL || smPrev == 0UL) {
+            this.vk.DestroyShaderModule(ref smPrev);
+            this.vk.DestroyShaderModule(ref smDist);
+            this.vk.DestroyShaderModule(ref smIrr);
+            this.vk.DestroyShaderModule(ref smTrace);
+            this.Dispose(); return false;
+        }
+        this.pipeTrace   = this.vk.CreateComputePipeline(smTrace, this.plTrace);
+        this.pipeIrr     = this.vk.CreateComputePipeline(smIrr,   this.plBlend);
+        this.pipeDist    = this.vk.CreateComputePipeline(smDist,  this.plBlend);
+        this.pipePreview = this.vk.CreateComputePipeline(smPrev,  this.plPreview);
+        this.vk.DestroyShaderModule(ref smPrev);
+        this.vk.DestroyShaderModule(ref smDist);
+        this.vk.DestroyShaderModule(ref smIrr);
+        this.vk.DestroyShaderModule(ref smTrace);
+        if (this.pipeTrace == 0UL || this.pipeIrr == 0UL || this.pipeDist == 0UL || this.pipePreview == 0UL) {
+            this.Dispose(); return false;
+        }
+
+        this.pingIdx = 0;
+        this.frameIndex = 0;
+        this.sceneBound = false;
+        this.ready = true;
+        return true;
+    }
+
+    public void ResetHistory() {
+        this.frameIndex = 0;
+    }
+
+    public bool BuildScene(nint triangles64B, int triCount) {
+        if (!this.ready || triangles64B == (nint)0 || triCount <= 0) { return false; }
+        this.vk.WaitIdle();
+        if (this.triBuf != 0L) { this.vk.DestroyBuffer(this.triBuf); this.triBuf = 0L; }
+        long bytes = (long)triCount * (long)TriangleRecordBytes;
+        this.triBuf = this.vk.CreateBuffer(bytes, GpuBufferUsage3D.Upload | GpuBufferUsage3D.Storage);
+        if (this.triBuf == 0L || !this.vk.UploadBuffer(this.triBuf, triangles64B, bytes, 0L)) {
+            if (this.triBuf != 0L) { this.vk.DestroyBuffer(this.triBuf); this.triBuf = 0L; }
+            this.triangleCount = 0;
+            this.sceneBound = false;
+            return false;
+        }
+        this.triangleCount = triCount;
+
+        ulong vkUbo = this.vk.GetVkBufferHandle(this.uboBuf);
+        ulong vkTri = this.vk.GetVkBufferHandle(this.triBuf);
+        ulong vkHit = this.vk.GetVkBufferHandle(this.rayHitBuf);
+        ulong tBytesU = (ulong)bytes;
+        ulong hBytesU = (ulong)((long)this.probeCount * (long)this.raysPerProbe * 32L);
+
+        this.vk.UpdateSingleBufferDesc(this.dsTrace0, 0u, 6u, vkUbo, (ulong)UboBytes);
+        this.vk.UpdateSingleBufferDesc(this.dsTrace0, 1u, 7u, vkTri, tBytesU);
+        this.vk.UpdateSingleBufferDesc(this.dsTrace0, 2u, 7u, vkHit, hBytesU);
+        this.vk.UpdateSingleImageDesc(this.dsTrace0,  3u, 3u, 0UL, this.irrView0, 1u);
+
+        this.vk.UpdateSingleBufferDesc(this.dsTrace1, 0u, 6u, vkUbo, (ulong)UboBytes);
+        this.vk.UpdateSingleBufferDesc(this.dsTrace1, 1u, 7u, vkTri, tBytesU);
+        this.vk.UpdateSingleBufferDesc(this.dsTrace1, 2u, 7u, vkHit, hBytesU);
+        this.vk.UpdateSingleImageDesc(this.dsTrace1,  3u, 3u, 0UL, this.irrView1, 1u);
+
+        // Preview reads cur atlas (0: cur=1, 1: cur=0)
+        this.vk.UpdateSingleBufferDesc(this.dsPreview0, 0u, 6u, vkUbo, (ulong)UboBytes);
+        this.vk.UpdateSingleBufferDesc(this.dsPreview0, 1u, 7u, vkTri, tBytesU);
+        this.vk.UpdateSingleImageDesc(this.dsPreview0,  2u, 3u, 0UL, this.irrView1,  1u);
+        this.vk.UpdateSingleImageDesc(this.dsPreview0,  3u, 3u, 0UL, this.distView1, 1u);
+        this.vk.UpdateSingleImageDesc(this.dsPreview0,  4u, 3u, 0UL, this.prevView,  1u);
+
+        this.vk.UpdateSingleBufferDesc(this.dsPreview1, 0u, 6u, vkUbo, (ulong)UboBytes);
+        this.vk.UpdateSingleBufferDesc(this.dsPreview1, 1u, 7u, vkTri, tBytesU);
+        this.vk.UpdateSingleImageDesc(this.dsPreview1,  2u, 3u, 0UL, this.irrView0,  1u);
+        this.vk.UpdateSingleImageDesc(this.dsPreview1,  3u, 3u, 0UL, this.distView0, 1u);
+        this.vk.UpdateSingleImageDesc(this.dsPreview1,  4u, 3u, 0UL, this.prevView,  1u);
+
+        this.sceneBound = true;
+        return true;
+    }
+
+    public bool UpdateAndRender(D3D12DdgiConfig3D cfg, bool renderPreview, bool copyPreviewToReadback) {
+        if (!this.ready || !this.sceneBound || this.triangleCount <= 0) { return false; }
+        D3D12DdgiConfig3D c = cfg != null ? cfg : new D3D12DdgiConfig3D();
+
+        nint ubo = NativeMemory.Alloc(UboBytes);
+        if (ubo == (nint)0) { return false; }
+        NativeMemory.Fill(ubo, 0, UboBytes);
+        NativeMemory.At<float>(ubo, 0L)  = c.OriginX;    NativeMemory.At<float>(ubo, 1L)  = c.OriginY;
+        NativeMemory.At<float>(ubo, 2L)  = c.OriginZ;    NativeMemory.At<float>(ubo, 3L)  = c.NormalBias;
+        NativeMemory.At<float>(ubo, 4L)  = c.SpacingX;   NativeMemory.At<float>(ubo, 5L)  = c.SpacingY;
+        NativeMemory.At<float>(ubo, 6L)  = c.SpacingZ;   NativeMemory.At<float>(ubo, 7L)  = c.MaxRayDistance;
+        float hy = this.frameIndex == 0 ? 0.0f : (c.Hysteresis < 0.0f ? 0.0f : (c.Hysteresis > 0.98f ? 0.98f : c.Hysteresis));
+        NativeMemory.At<float>(ubo, 8L)  = c.LightDirX;  NativeMemory.At<float>(ubo, 9L)  = c.LightDirY;
+        NativeMemory.At<float>(ubo, 10L) = c.LightDirZ;  NativeMemory.At<float>(ubo, 11L) = hy;
+        NativeMemory.At<float>(ubo, 12L) = c.LightR;     NativeMemory.At<float>(ubo, 13L) = c.LightG;
+        NativeMemory.At<float>(ubo, 14L) = c.LightB;     NativeMemory.At<float>(ubo, 15L) = c.IndirectIntensity;
+        NativeMemory.At<float>(ubo, 16L) = c.SkyR;       NativeMemory.At<float>(ubo, 17L) = c.SkyG;
+        NativeMemory.At<float>(ubo, 18L) = c.SkyB;       NativeMemory.At<float>(ubo, 19L) = c.Exposure;
+        NativeMemory.At<float>(ubo, 20L) = c.CamPosX;    NativeMemory.At<float>(ubo, 21L) = c.CamPosY;
+        NativeMemory.At<float>(ubo, 22L) = c.CamPosZ;    NativeMemory.At<float>(ubo, 23L) = c.FovYRad;
+        NativeMemory.At<float>(ubo, 24L) = c.CamTargetX; NativeMemory.At<float>(ubo, 25L) = c.CamTargetY;
+        NativeMemory.At<float>(ubo, 26L) = c.CamTargetZ; NativeMemory.At<float>(ubo, 27L) = c.IndirectOnly ? 1.0f : 0.0f;
+
+        float angle = (float)this.frameIndex * 2.39996323f;
+        NativeMemory.At<float>(ubo, 28L) = (float)Math.Cos((double)angle);
+        NativeMemory.At<float>(ubo, 29L) = (float)Math.Sin((double)angle);
+        NativeMemory.At<float>(ubo, 30L) = (float)Math.Cos((double)(angle * 0.618f));
+        NativeMemory.At<float>(ubo, 31L) = (float)Math.Sin((double)(angle * 0.618f));
+
+        NativeMemory.At<float>(ubo, 32L) = (float)this.countX;
+        NativeMemory.At<float>(ubo, 33L) = (float)this.countY;
+        NativeMemory.At<float>(ubo, 34L) = (float)this.countZ;
+        NativeMemory.At<float>(ubo, 35L) = (float)this.raysPerProbe;
+        NativeMemory.At<float>(ubo, 36L) = (float)this.triangleCount;
+        NativeMemory.At<float>(ubo, 37L) = (float)this.previewW;
+        NativeMemory.At<float>(ubo, 38L) = (float)this.previewH;
+        NativeMemory.At<float>(ubo, 39L) = (float)this.frameIndex;
+        bool upOk = this.vk.UploadBuffer(this.uboBuf, ubo, UboBytes, 0L);
+        NativeMemory.Free(ubo);
+        if (!upOk) { return false; }
+
+        ulong rbVk = 0UL;
+        if (copyPreviewToReadback && renderPreview) {
+            rbVk = this.vk.EnsureReadbackVkBuffer(ref this.readbackBuf, this.previewW, this.previewH);
+            if (rbVk == 0UL) { return false; }
+        }
+
+        int p = this.pingIdx;
+        ulong dsT = p == 0 ? this.dsTrace0   : this.dsTrace1;
+        ulong dsI = p == 0 ? this.dsIrr0     : this.dsIrr1;
+        ulong dsD = p == 0 ? this.dsDist0    : this.dsDist1;
+        ulong dsP = p == 0 ? this.dsPreview0 : this.dsPreview1;
+
+        nint dsPtrs = NativeMemory.Alloc(32);
+        nint mb24 = NativeMemory.Alloc(24);
+        nint bar = NativeMemory.Alloc(72);
+        nint copyReg = NativeMemory.Alloc(56);
+        bool ok = false;
+        try {
+            if (dsPtrs == (nint)0 || mb24 == (nint)0 || bar == (nint)0 || copyReg == (nint)0) { return false; }
+            NativeMemory.Write<ulong>(dsPtrs + (nint)0,  dsT);
+            NativeMemory.Write<ulong>(dsPtrs + (nint)8,  dsI);
+            NativeMemory.Write<ulong>(dsPtrs + (nint)16, dsD);
+            NativeMemory.Write<ulong>(dsPtrs + (nint)24, dsP);
+            NativeMemory.Fill(copyReg, 0, 56);
+            NativeMemory.Write<uint>(copyReg + (nint)16, 1u);
+            NativeMemory.Write<uint>(copyReg + (nint)28, 1u);
+            NativeMemory.Write<uint>(copyReg + (nint)44, (uint)this.previewW);
+            NativeMemory.Write<uint>(copyReg + (nint)48, (uint)this.previewH);
+            NativeMemory.Write<uint>(copyReg + (nint)52, 1u);
+
+            uint gxTrace = (uint)((this.probeCount * this.raysPerProbe + 63) / 64);
+            uint gxProbe = (uint)(this.countX * this.countZ);
+            uint gyProbe = (uint)this.countY;
+            uint gxPrev  = (uint)((this.previewW + 7) / 8);
+            uint gyPrev  = (uint)((this.previewH + 7) / 8);
+            bool firstFrame = this.frameIndex == 0;
+
+            ok = this.vk.SubmitCommandInternal(() => {
+                nint cmd = this.vk.RawCommandBuffer;
+                if (firstFrame) {
+                    this.vk.EmitImageBarrier(cmd, bar, this.irrImg0,  0u, 1u, 0u, 0x40u, 0x0001u, 0x0800u);
+                    this.vk.EmitImageBarrier(cmd, bar, this.irrImg1,  0u, 1u, 0u, 0x40u, 0x0001u, 0x0800u);
+                    this.vk.EmitImageBarrier(cmd, bar, this.distImg0, 0u, 1u, 0u, 0x40u, 0x0001u, 0x0800u);
+                    this.vk.EmitImageBarrier(cmd, bar, this.distImg1, 0u, 1u, 0u, 0x40u, 0x0001u, 0x0800u);
+                }
+
+                // Pass 1: Trace Probe Rays
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.pipeTrace);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.plTrace, 0u, 1u, dsPtrs + (nint)0, 0u, (nint)0);
+                NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, gxTrace, 1u, 1u);
+                this.vk.EmitMemoryBarrier(cmd, mb24, 0x40u, 0x20u, 0x0800u, 0x0800u);
+
+                // Pass 2: Blend Octahedral Irradiance
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.pipeIrr);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.plBlend, 0u, 1u, dsPtrs + (nint)8, 0u, (nint)0);
+                NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, gxProbe, gyProbe, 1u);
+
+                // Pass 3: Blend Octahedral Distance
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.pipeDist);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.plBlend, 0u, 1u, dsPtrs + (nint)16, 0u, (nint)0);
+                NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, gxProbe, gyProbe, 1u);
+
+                if (renderPreview) {
+                    this.vk.EmitMemoryBarrier(cmd, mb24, 0x40u, 0x20u, 0x0800u, 0x0800u);
+                    this.vk.EmitImageBarrier(cmd, bar, this.prevImg, 0u, 1u, 0u, 0x40u, 0x0001u, 0x0800u);
+
+                    // Pass 4: Render Live GI Preview
+                    NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.pipePreview);
+                    NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.plPreview, 0u, 1u, dsPtrs + (nint)24, 0u, (nint)0);
+                    NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, gxPrev, gyPrev, 1u);
+
+                    this.vk.EmitImageBarrier(cmd, bar, this.prevImg, 1u, 6u, 0x40u, 0x0800u, 0x0800u, 0x1000u);
+                    if (copyPreviewToReadback && rbVk != 0UL) {
+                        NativeMemory.InvokeVoid(this.vk.FnCmdCopyImageToBuffer, cmd, this.prevImg, 6u, rbVk, 1u, copyReg);
+                    }
+                }
+            });
+        } finally {
+            if (copyReg != (nint)0) { NativeMemory.Free(copyReg); }
+            if (bar != (nint)0) { NativeMemory.Free(bar); }
+            if (mb24 != (nint)0) { NativeMemory.Free(mb24); }
+            if (dsPtrs != (nint)0) { NativeMemory.Free(dsPtrs); }
+        }
+        if (ok) {
+            this.pingIdx = 1 - this.pingIdx;
+            this.frameIndex = this.frameIndex + 1;
+        }
+        return ok;
+    }
+
+    public bool PresentToSwapchain(VulkanSwapchain3D swapchain) {
+        if (!this.ready || swapchain == null || !swapchain.IsReady || this.prevImg == 0UL) { return false; }
+        return swapchain.PresentFromImage(this.prevImg, this.previewW, this.previewH);
+    }
+
+    public bool ReadbackPreviewRgba8Ptr(nint dstRgbaPtr) {
+        if (!this.ready || this.readbackBuf == 0L || dstRgbaPtr == (nint)0) { return false; }
+        return this.vk.ReadbackBuffer(this.readbackBuf, dstRgbaPtr, (long)this.previewW * (long)this.previewH * 4L, 0L);
+    }
+
+    public bool ReadbackPreviewRgba8(byte[] dstRgba) {
+        if (!this.ready || this.readbackBuf == 0L || dstRgba == null) { return false; }
+        long bytes = (long)this.previewW * (long)this.previewH * 4L;
+        if ((long)dstRgba.Length < bytes) { return false; }
+        nint tmp = NativeMemory.Alloc(bytes);
+        if (tmp == (nint)0) { return false; }
+        try {
+            if (!this.ReadbackPreviewRgba8Ptr(tmp)) { return false; }
+            for (int i = 0; i < (int)bytes; i = i + 1) { dstRgba[i] = NativeMemory.At<byte>(tmp, (long)i); }
+            return true;
+        } finally {
+            NativeMemory.Free(tmp);
+        }
+    }
+
+    public void Dispose() {
+        if (this.vk != null && this.vk.IsReady) {
+            this.vk.WaitIdle();
+            this.vk.DestroyPipeline(ref this.pipePreview);
+            this.vk.DestroyPipeline(ref this.pipeDist);
+            this.vk.DestroyPipeline(ref this.pipeIrr);
+            this.vk.DestroyPipeline(ref this.pipeTrace);
+            this.vk.DestroyPipelineLayout(ref this.plPreview);
+            this.vk.DestroyPipelineLayout(ref this.plBlend);
+            this.vk.DestroyPipelineLayout(ref this.plTrace);
+            this.vk.DestroyDescPool(ref this.descPool);
+            this.vk.DestroyDescSetLayout(ref this.dslPreview);
+            this.vk.DestroyDescSetLayout(ref this.dslBlend);
+            this.vk.DestroyDescSetLayout(ref this.dslTrace);
+            this.vk.DestroyImageTriple(ref this.prevImg,  ref this.prevMem,  ref this.prevView);
+            this.vk.DestroyImageTriple(ref this.distImg1, ref this.distMem1, ref this.distView1);
+            this.vk.DestroyImageTriple(ref this.distImg0, ref this.distMem0, ref this.distView0);
+            this.vk.DestroyImageTriple(ref this.irrImg1,  ref this.irrMem1,  ref this.irrView1);
+            this.vk.DestroyImageTriple(ref this.irrImg0,  ref this.irrMem0,  ref this.irrView0);
+            if (this.readbackBuf != 0L) { this.vk.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
+            if (this.rayHitBuf != 0L)   { this.vk.DestroyBuffer(this.rayHitBuf);   this.rayHitBuf = 0L; }
+            if (this.triBuf != 0L)      { this.vk.DestroyBuffer(this.triBuf);      this.triBuf = 0L; }
+            if (this.uboBuf != 0L)      { this.vk.DestroyBuffer(this.uboBuf);      this.uboBuf = 0L; }
+        }
+        this.dsTrace0 = 0UL; this.dsTrace1 = 0UL;
+        this.dsIrr0 = 0UL;   this.dsIrr1 = 0UL;
+        this.dsDist0 = 0UL;  this.dsDist1 = 0UL;
+        this.dsPreview0 = 0UL; this.dsPreview1 = 0UL;
+        this.sceneBound = false;
+        this.triangleCount = 0;
+        this.frameIndex = 0;
+        this.supportsHardwareRt = false;
+        this.ready = false;
+    }
+}

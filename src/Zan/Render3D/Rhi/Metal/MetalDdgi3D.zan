@@ -1,0 +1,759 @@
+// MetalDdgi3D.zan: 纯 Zan Apple Metal 2.x/3.x 原生实时多反弹动态漫反射全局光照（DDGI, Majercik et al. JCGT 2019，零 C 胶水）。
+//
+// 与 D3D12Ddgi3D / VulkanDdgi3D 1:1 齐平的完整 4-Pass 全 GPU Compute 闭环：
+//   1. Pass 1 (CSDdgiTraceRays, 64×1×1): 球面斐波那契黄金角旋转探针光线求交 + 直接光阴影 + 上一帧 DDGI 图集多反弹反馈；
+//   2. Pass 2 (CSDdgiBlendIrradiance, 8×8×1): 6×6 有效区 + 1px 八面体回绕边框辐照度图集融合（支持 Hysteresis 时域平滑）；
+//   3. Pass 3 (CSDdgiBlendDistance, 16×16×1): 14×14 有效区 + 1px 八面体回绕边框切比雪夫距离/二阶矩图集融合；
+//   4. Pass 4 (CSDdgiRenderPreview, 8×8×1): 8 邻近探针三线性 + 法线权重 + 切比雪夫防漏光可见性实时 GI 渲染。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+public sealed class MetalDdgi3D : IDisposable {
+    public const int TriangleRecordBytes = 64;
+    private const int IrrTileSize = 8;
+    private const int DistTileSize = 16;
+    private const ulong MtlPixelFormatRgba8Unorm = 70UL;
+    private const ulong MtlPixelFormatRgba16Float = 115UL;
+
+    private MetalDevice3D mtl;
+    private int countX;
+    private int countY;
+    private int countZ;
+    private int probeCount;
+    private int raysPerProbe;
+    private int irrAtlasW;
+    private int irrAtlasH;
+    private int distAtlasW;
+    private int distAtlasH;
+    private int previewW;
+    private int previewH;
+    private int frameIndex;
+    private int triangleCount;
+    private int pingIdx;
+    private bool ready;
+    private bool supportsHardwareRt;
+
+    private nint library;
+    private nint psoTrace;
+    private nint psoIrr;
+    private nint psoDist;
+    private nint psoPreview;
+
+    private nint irrTex0;
+    private nint irrTex1;
+    private nint distTex0;
+    private nint distTex1;
+    private nint previewTex;
+
+    private long cbBuf;
+    private long triBuf;
+    private long rayHitBuf;
+    private long readbackBuf;
+
+    // 240B MTLSize/MTLOrigin:
+    // +0 traceGrid, +24 tg64x1, +48 probeGrid, +72 tg8x8, +96 tg16x16,
+    // +120 prevGrid, +144 origin(0,0,0), +168 prevSz
+    private nint sizeBuf;
+    private nint lastFence;
+
+#if (MACOS || IOS) && ARM64
+    private static bool selsLoaded;
+    private static nint fnSend;
+    private static nint fnGetClass;
+    private static nint fnSelReg;
+    private static nint fnPoolPush;
+    private static nint fnPoolPop;
+    private static nint clsNsString;
+    private static nint clsTexDesc;
+
+    private static nint selRelease;
+    private static nint selRetain;
+    private static nint selRespondsTo;
+    private static nint selSupportsRt;
+    private static nint selStringUtf8;
+    private static nint selNewLibSrc;
+    private static nint selNewFuncName;
+    private static nint selNewComputePso;
+    private static nint selTex2DDesc;
+    private static nint selSetUsage;
+    private static nint selSetStorageMode;
+    private static nint selNewTex;
+    private static nint selCmdBuffer;
+    private static nint selComputeEncoder;
+    private static nint selBlitEncoder;
+    private static nint selSetComputePso;
+    private static nint selSetBuffer;
+    private static nint selSetTexture;
+    private static nint selDispatchThreadgroups;
+    private static nint selCopyTexToBuf;
+    private static nint selEndEncoding;
+    private static nint selCommit;
+    private static nint selWaitCompleted;
+
+    private static nint RegSel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.Invoke<nint>(fnSelReg, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint GetCls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.Invoke<nint>(fnGetClass, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint MakeNsString(string text) {
+        nint p = Marshal.StringToHGlobalUtf8(text);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.Invoke<nint>(fnSend, clsNsString, selStringUtf8, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static bool LoadSelectors() {
+        if (selsLoaded) { return fnSend != (nint)0 && clsTexDesc != (nint)0; }
+        selsLoaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objc == (nint)0) { return false; }
+        fnSend = Interop.Symbol(objc, "objc_msgSend");
+        fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnSend == (nint)0 || fnGetClass == (nint)0 || fnSelReg == (nint)0) { return false; }
+        clsNsString = GetCls("NSString");
+        clsTexDesc = GetCls("MTLTextureDescriptor");
+        if (clsNsString == (nint)0 || clsTexDesc == (nint)0) { return false; }
+
+        selRelease = RegSel("release");
+        selRetain = RegSel("retain");
+        selRespondsTo = RegSel("respondsToSelector:");
+        selSupportsRt = RegSel("supportsRaytracing");
+        selStringUtf8 = RegSel("stringWithUTF8String:");
+        selNewLibSrc = RegSel("newLibraryWithSource:options:error:");
+        selNewFuncName = RegSel("newFunctionWithName:");
+        selNewComputePso = RegSel("newComputePipelineStateWithFunction:error:");
+        selTex2DDesc = RegSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
+        selSetUsage = RegSel("setUsage:");
+        selSetStorageMode = RegSel("setStorageMode:");
+        selNewTex = RegSel("newTextureWithDescriptor:");
+        selCmdBuffer = RegSel("commandBuffer");
+        selComputeEncoder = RegSel("computeCommandEncoder");
+        selBlitEncoder = RegSel("blitCommandEncoder");
+        selSetComputePso = RegSel("setComputePipelineState:");
+        selSetBuffer = RegSel("setBuffer:offset:atIndex:");
+        selSetTexture = RegSel("setTexture:atIndex:");
+        selDispatchThreadgroups = RegSel("dispatchThreadgroups:threadsPerThreadgroup:");
+        selCopyTexToBuf = RegSel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:");
+        selEndEncoding = RegSel("endEncoding");
+        selCommit = RegSel("commit");
+        selWaitCompleted = RegSel("waitUntilCompleted");
+        return true;
+    }
+
+    private nint CreateComputePso(nint dev, nint lib, string fnName) {
+        nint fn = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString(fnName));
+        if (fn == (nint)0) { return (nint)0; }
+        try {
+            nint err = (nint)0;
+            return NativeMemory.Invoke<nint>(fnSend, dev, selNewComputePso, fn, ref err);
+        } finally {
+            NativeMemory.InvokeVoid(fnSend, fn, selRelease);
+        }
+    }
+
+    private static nint CreatePrivateTex(nint dev, ulong fmt, int w, int h) {
+        nint td = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, fmt, (ulong)w, (ulong)h, 0);
+        if (td == (nint)0) { return (nint)0; }
+        NativeMemory.InvokeVoid(fnSend, td, selSetUsage, 3UL);       // ShaderRead | ShaderWrite
+        NativeMemory.InvokeVoid(fnSend, td, selSetStorageMode, 2UL); // MTLStorageModePrivate
+        return NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, td);
+    }
+#endif
+
+    public MetalDdgi3D(MetalDevice3D device) {
+        this.mtl = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public bool SupportsHardwareRayTracing { get { return this.supportsHardwareRt; } }
+    public int ProbeCount { get { return this.probeCount; } }
+    public int RaysPerProbe { get { return this.raysPerProbe; } }
+    public int IrradianceAtlasWidth { get { return this.irrAtlasW; } }
+    public int IrradianceAtlasHeight { get { return this.irrAtlasH; } }
+    public int DistanceAtlasWidth { get { return this.distAtlasW; } }
+    public int DistanceAtlasHeight { get { return this.distAtlasH; } }
+    public int PreviewWidth { get { return this.previewW; } }
+    public int PreviewHeight { get { return this.previewH; } }
+    public int FrameIndex { get { return this.frameIndex; } }
+    public nint PreviewOutputTextureObj { get { return this.previewTex; } }
+
+    public static string BuildDdgiMsl() {
+        return "#include <metal_stdlib>\n"
+             + "using namespace metal;\n"
+             + "struct DdgiCb {\n"
+             + "  float4 uOriginBias;\n"
+             + "  float4 uSpacingMaxD;\n"
+             + "  float4 uLightHyst;\n"
+             + "  float4 uLightColInd;\n"
+             + "  float4 uSkyExp;\n"
+             + "  float4 uCamFov;\n"
+             + "  float4 uTargetMode;\n"
+             + "  float4 uRot;\n"
+             + "  uint4  uGridRays;\n"
+             + "  uint4  uScenePreview;\n"
+             + "};\n"
+             + "struct TriRec { float4 v0; float4 v1; float4 v2; float4 albedo; };\n"
+             + "struct RayHit { float4 radDist; float4 normFlags; };\n"
+             + "static float2 signNotZero(float2 v) { return float2(v.x >= 0.0f ? 1.0f : -1.0f, v.y >= 0.0f ? 1.0f : -1.0f); }\n"
+             + "static float2 octEncode(float3 v) {\n"
+             + "  float l1 = fabs(v.x) + fabs(v.y) + fabs(v.z);\n"
+             + "  float2 p = v.xy / max(l1, 1e-6f);\n"
+             + "  return (v.z <= 0.0f) ? ((1.0f - fabs(p.yx)) * signNotZero(p)) : p;\n"
+             + "}\n"
+             + "static float3 octDecode(float2 e) {\n"
+             + "  float3 v = float3(e.x, e.y, 1.0f - fabs(e.x) - fabs(e.y));\n"
+             + "  if (v.z < 0.0f) { v.xy = (1.0f - fabs(v.yx)) * signNotZero(v.xy); }\n"
+             + "  return normalize(v);\n"
+             + "}\n"
+             + "static float3 probeWorldPos(constant DdgiCb& cb, uint3 gc) {\n"
+             + "  return cb.uOriginBias.xyz + float3(gc) * cb.uSpacingMaxD.xyz;\n"
+             + "}\n"
+             + "static float3 sphericalFibonacci(constant DdgiCb& cb, uint i, uint n) {\n"
+             + "  float phi = 6.2831853f * fract(float(i) * 0.61803399f);\n"
+             + "  float cosT = 1.0f - (2.0f * float(i) + 1.0f) / float(n);\n"
+             + "  float sinT = sqrt(clamp(1.0f - cosT * cosT, 0.0f, 1.0f));\n"
+             + "  float3 d = float3(cos(phi) * sinT, cosT, sin(phi) * sinT);\n"
+             + "  float3 r1 = float3(d.x * cb.uRot.x - d.z * cb.uRot.y, d.y, d.x * cb.uRot.y + d.z * cb.uRot.x);\n"
+             + "  return normalize(float3(r1.x, r1.y * cb.uRot.z - r1.z * cb.uRot.w, r1.y * cb.uRot.w + r1.z * cb.uRot.z));\n"
+             + "}\n"
+             + "static float2 probeAtlasUv(constant DdgiCb& cb, uint3 gc, float3 dir, uint tileSize, uint innerSize) {\n"
+             + "  float2 oct = octEncode(normalize(dir)) * 0.5f + 0.5f;\n"
+             + "  float atlasW = float(cb.uGridRays.x * cb.uGridRays.z * tileSize);\n"
+             + "  float atlasH = float(cb.uGridRays.y * tileSize);\n"
+             + "  float px = float((gc.z * cb.uGridRays.x + gc.x) * tileSize) + 1.0f + oct.x * float(innerSize);\n"
+             + "  float py = float(gc.y * tileSize) + 1.0f + oct.y * float(innerSize);\n"
+             + "  return float2(px / atlasW, py / atlasH);\n"
+             + "}\n"
+             + "static float3 sampleDdgiVolume(constant DdgiCb& cb, texture2d<float, access::sample> gIrrIn, texture2d<float, access::sample> gDistIn, float3 worldPos, float3 normal) {\n"
+             + "  constexpr sampler linSamp(filter::linear, address::clamp_to_edge);\n"
+             + "  float3 biased = worldPos + normal * cb.uOriginBias.w;\n"
+             + "  float3 rel = (biased - cb.uOriginBias.xyz) / max(cb.uSpacingMaxD.xyz, float3(1e-4f));\n"
+             + "  int3 maxC = int3(max(int(cb.uGridRays.x) - 2, 0), max(int(cb.uGridRays.y) - 2, 0), max(int(cb.uGridRays.z) - 2, 0));\n"
+             + "  int3 baseC = clamp(int3(floor(rel)), int3(0), maxC);\n"
+             + "  float3 alpha = clamp(rel - float3(baseC), 0.0f, 1.0f);\n"
+             + "  float3 sumIrr = float3(0.0f); float sumW = 0.0f;\n"
+             + "  for (int i = 0; i < 8; i++) {\n"
+             + "    int3 off = int3(i & 1, (i >> 1) & 1, (i >> 2) & 1);\n"
+             + "    uint3 gc = uint3(min(baseC + off, int3(cb.uGridRays.xyz) - int3(1)));\n"
+             + "    float3 pPos = probeWorldPos(cb, gc);\n"
+             + "    float3 toProbe = pPos - biased;\n"
+             + "    float dist = length(toProbe);\n"
+             + "    float3 dirToProbe = toProbe / max(dist, 1e-4f);\n"
+             + "    float3 triW = mix(1.0f - alpha, alpha, float3(off));\n"
+             + "    float w = triW.x * triW.y * triW.z;\n"
+             + "    float nW = clamp(dot(dirToProbe, normal) * 0.5f + 0.5f, 0.0f, 1.0f);\n"
+             + "    w *= (nW * nW + 0.05f);\n"
+             + "    float2 dUv = probeAtlasUv(cb, gc, -dirToProbe, 16u, 14u);\n"
+             + "    float2 mom = gDistIn.sample(linSamp, dUv, level(0.0f)).xy;\n"
+             + "    float cheb = 1.0f;\n"
+             + "    if (dist > mom.x) {\n"
+             + "      float var = fabs(mom.y - mom.x * mom.x);\n"
+             + "      float dlt = dist - mom.x;\n"
+             + "      cheb = var / (var + dlt * dlt + 1e-4f);\n"
+             + "      cheb = max(cheb * cheb * cheb, 0.05f);\n"
+             + "    }\n"
+             + "    w *= cheb;\n"
+             + "    float2 iUv = probeAtlasUv(cb, gc, normal, 8u, 6u);\n"
+             + "    float3 irr = gIrrIn.sample(linSamp, iUv, level(0.0f)).rgb;\n"
+             + "    sumIrr += irr * w; sumW += w;\n"
+             + "  }\n"
+             + "  return (sumIrr / max(sumW, 1e-4f)) * cb.uLightColInd.w;\n"
+             + "}\n"
+             + "static bool traceScene(device const TriRec* gTris, uint tc, float3 o, float3 d, float maxT, thread float& outT, thread float3& outN, thread float3& outAlb, thread bool& outBack) {\n"
+             + "  outT = maxT; outN = float3(0.0f, 1.0f, 0.0f); outAlb = float3(0.0f); outBack = false;\n"
+             + "  bool hit = false;\n"
+             + "  for (uint i = 0u; i < tc; i++) {\n"
+             + "    TriRec tr = gTris[i];\n"
+             + "    float3 e1 = tr.v1.xyz - tr.v0.xyz; float3 e2 = tr.v2.xyz - tr.v0.xyz;\n"
+             + "    float3 p = cross(d, e2); float det = dot(e1, p);\n"
+             + "    if (fabs(det) < 1e-6f) continue;\n"
+             + "    float invDet = 1.0f / det; float3 tv = o - tr.v0.xyz;\n"
+             + "    float u = dot(tv, p) * invDet; if (u < 0.0f || u > 1.0f) continue;\n"
+             + "    float3 q = cross(tv, e1); float v = dot(d, q) * invDet;\n"
+             + "    if (v < 0.0f || u + v > 1.0f) continue;\n"
+             + "    float t = dot(e2, q) * invDet;\n"
+             + "    if (t > 0.002f && t < outT) {\n"
+             + "      outT = t; float3 gn = normalize(cross(e1, e2));\n"
+             + "      outBack = dot(gn, d) > 0.0f;\n"
+             + "      outN = outBack ? -gn : gn; outAlb = tr.albedo.rgb; hit = true;\n"
+             + "    }\n"
+             + "  }\n"
+             + "  return hit;\n"
+             + "}\n"
+             + "static bool traceShadow(device const TriRec* gTris, uint tc, float3 o, float3 d, float maxT) {\n"
+             + "  float t; float3 n; float3 a; bool b;\n"
+             + "  return traceScene(gTris, tc, o, d, maxT, t, n, a, b);\n"
+             + "}\n"
+             + "static int2 wrapOctBorder(int2 lc, int inner) {\n"
+             + "  int2 c = lc - int2(1, 1);\n"
+             + "  if (c.x < 0) { c.x = 0; c.y = inner - 1 - clamp(c.y, 0, inner - 1); }\n"
+             + "  else if (c.x >= inner) { c.x = inner - 1; c.y = inner - 1 - clamp(c.y, 0, inner - 1); }\n"
+             + "  if (c.y < 0) { c.y = 0; c.x = inner - 1 - clamp(c.x, 0, inner - 1); }\n"
+             + "  else if (c.y >= inner) { c.y = inner - 1; c.x = inner - 1 - clamp(c.x, 0, inner - 1); }\n"
+             + "  return c;\n"
+             + "}\n"
+             + "kernel void CSDdgiTraceRays(constant DdgiCb& cb [[buffer(0)]],\n"
+             + "                            device const TriRec* gTris [[buffer(1)]],\n"
+             + "                            device RayHit* gHits [[buffer(2)]],\n"
+             + "                            texture2d<float, access::sample> gIrrIn [[texture(0)]],\n"
+             + "                            texture2d<float, access::sample> gDistIn [[texture(1)]],\n"
+             + "                            uint tid [[thread_position_in_grid]]) {\n"
+             + "  uint totalProbes = cb.uGridRays.x * cb.uGridRays.y * cb.uGridRays.z;\n"
+             + "  if (tid >= totalProbes * cb.uGridRays.w) { return; }\n"
+             + "  uint probeIdx = tid / cb.uGridRays.w; uint rayIdx = tid % cb.uGridRays.w;\n"
+             + "  uint px = probeIdx % cb.uGridRays.x;\n"
+             + "  uint pz = (probeIdx / cb.uGridRays.x) % cb.uGridRays.z;\n"
+             + "  uint py = probeIdx / (cb.uGridRays.x * cb.uGridRays.z);\n"
+             + "  float3 o = probeWorldPos(cb, uint3(px, py, pz));\n"
+             + "  float3 d = sphericalFibonacci(cb, rayIdx, cb.uGridRays.w);\n"
+             + "  float t; float3 n; float3 alb; bool back;\n"
+             + "  RayHit rh; rh.normFlags = float4(0.0f, 1.0f, 0.0f, 0.0f);\n"
+             + "  if (!traceScene(gTris, cb.uScenePreview.x, o, d, cb.uSpacingMaxD.w, t, n, alb, back)) {\n"
+             + "    rh.radDist = float4(cb.uSkyExp.rgb, cb.uSpacingMaxD.w);\n"
+             + "  } else if (back) {\n"
+             + "    rh.radDist = float4(0.0f, 0.0f, 0.0f, -0.2f * t);\n"
+             + "    rh.normFlags = float4(n, 1.0f);\n"
+             + "  } else {\n"
+             + "    float3 hp = o + d * t;\n"
+             + "    float3 lDir = normalize(cb.uLightHyst.xyz);\n"
+             + "    float ndl = clamp(dot(n, lDir), 0.0f, 1.0f);\n"
+             + "    float vis = (ndl > 0.001f && !traceShadow(gTris, cb.uScenePreview.x, hp + n * 0.01f, lDir, cb.uSpacingMaxD.w)) ? 1.0f : 0.0f;\n"
+             + "    float3 direct = alb * cb.uLightColInd.rgb * (ndl * vis);\n"
+             + "    float3 multiBounce = (cb.uScenePreview.w > 0u) ? (alb * sampleDdgiVolume(cb, gIrrIn, gDistIn, hp, n) * 0.65f) : float3(0.0f);\n"
+             + "    float3 emissive = max(alb - float3(1.0f), float3(0.0f)) * 2.5f;\n"
+             + "    rh.radDist = float4(direct + multiBounce + emissive, t);\n"
+             + "    rh.normFlags = float4(n, 0.0f);\n"
+             + "  }\n"
+             + "  gHits[tid] = rh;\n"
+             + "}\n"
+             + "kernel void CSDdgiBlendIrradiance(constant DdgiCb& cb [[buffer(0)]],\n"
+             + "                                  device const RayHit* gHits [[buffer(1)]],\n"
+             + "                                  texture2d<float, access::read> gIrrIn [[texture(0)]],\n"
+             + "                                  texture2d<float, access::write> gIrrOut [[texture(1)]],\n"
+             + "                                  uint2 gid [[threadgroup_position_in_grid]],\n"
+             + "                                  uint2 gtid [[thread_position_in_threadgroup]]) {\n"
+             + "  uint px = gid.x % cb.uGridRays.x; uint pz = gid.x / cb.uGridRays.x; uint py = gid.y;\n"
+             + "  uint probeIdx = (py * cb.uGridRays.z + pz) * cb.uGridRays.x + px;\n"
+             + "  int2 ic = wrapOctBorder(int2(gtid), 6);\n"
+             + "  float3 dir = octDecode(((float2(ic) + 0.5f) / 6.0f) * 2.0f - 1.0f);\n"
+             + "  float3 acc = float3(0.0f); float wSum = 0.0f;\n"
+             + "  uint baseR = probeIdx * cb.uGridRays.w;\n"
+             + "  for (uint r = 0u; r < cb.uGridRays.w; r++) {\n"
+             + "    RayHit rh = gHits[baseR + r];\n"
+             + "    if (rh.radDist.w < 0.0f) continue;\n"
+             + "    float3 rd = sphericalFibonacci(cb, r, cb.uGridRays.w);\n"
+             + "    float w = max(dot(dir, rd), 0.0f);\n"
+             + "    if (w > 1e-4f) { acc += rh.radDist.rgb * w; wSum += w; }\n"
+             + "  }\n"
+             + "  float3 newIrr = acc / max(wSum, 1e-4f);\n"
+             + "  uint2 outPx = uint2(gid.x * 8u + gtid.x, gid.y * 8u + gtid.y);\n"
+             + "  float3 prevIrr = gIrrIn.read(outPx).rgb;\n"
+             + "  float3 finalIrr = (cb.uLightHyst.w <= 0.0001f) ? newIrr : mix(newIrr, prevIrr, cb.uLightHyst.w);\n"
+             + "  gIrrOut.write(float4(finalIrr, 1.0f), outPx);\n"
+             + "}\n"
+             + "kernel void CSDdgiBlendDistance(constant DdgiCb& cb [[buffer(0)]],\n"
+             + "                                device const RayHit* gHits [[buffer(1)]],\n"
+             + "                                texture2d<float, access::read> gDistIn [[texture(0)]],\n"
+             + "                                texture2d<float, access::write> gDistOut [[texture(1)]],\n"
+             + "                                uint2 gid [[threadgroup_position_in_grid]],\n"
+             + "                                uint2 gtid [[thread_position_in_threadgroup]]) {\n"
+             + "  uint px = gid.x % cb.uGridRays.x; uint pz = gid.x / cb.uGridRays.x; uint py = gid.y;\n"
+             + "  uint probeIdx = (py * cb.uGridRays.z + pz) * cb.uGridRays.x + px;\n"
+             + "  int2 ic = wrapOctBorder(int2(gtid), 14);\n"
+             + "  float3 dir = octDecode(((float2(ic) + 0.5f) / 14.0f) * 2.0f - 1.0f);\n"
+             + "  float sumD = 0.0f; float sumD2 = 0.0f; float wSum = 0.0f;\n"
+             + "  uint baseR = probeIdx * cb.uGridRays.w;\n"
+             + "  for (uint r = 0u; r < cb.uGridRays.w; r++) {\n"
+             + "    RayHit rh = gHits[baseR + r];\n"
+             + "    float3 rd = sphericalFibonacci(cb, r, cb.uGridRays.w);\n"
+             + "    float w = pow(max(dot(dir, rd), 0.0f), 32.0f);\n"
+             + "    if (w > 1e-5f) {\n"
+             + "      float d = min(fabs(rh.radDist.w), cb.uSpacingMaxD.w);\n"
+             + "      sumD += d * w; sumD2 += d * d * w; wSum += w;\n"
+             + "    }\n"
+             + "  }\n"
+             + "  float2 newMom = float2(sumD, sumD2) / max(wSum, 1e-5f);\n"
+             + "  uint2 outPx = uint2(gid.x * 16u + gtid.x, gid.y * 16u + gtid.y);\n"
+             + "  float2 prevMom = gDistIn.read(outPx).xy;\n"
+             + "  float2 finalMom = (cb.uLightHyst.w <= 0.0001f) ? newMom : mix(newMom, prevMom, cb.uLightHyst.w);\n"
+             + "  gDistOut.write(float4(finalMom.x, finalMom.y, 0.0f, 1.0f), outPx);\n"
+             + "}\n"
+             + "kernel void CSDdgiRenderPreview(constant DdgiCb& cb [[buffer(0)]],\n"
+             + "                                device const TriRec* gTris [[buffer(1)]],\n"
+             + "                                texture2d<float, access::sample> gIrrIn [[texture(0)]],\n"
+             + "                                texture2d<float, access::sample> gDistIn [[texture(1)]],\n"
+             + "                                texture2d<float, access::write> gOut [[texture(2)]],\n"
+             + "                                uint2 tid [[thread_position_in_grid]]) {\n"
+             + "  if (tid.x >= cb.uScenePreview.y || tid.y >= cb.uScenePreview.z) { return; }\n"
+             + "  float2 uv = (float2(tid) + 0.5f) / float2(float(cb.uScenePreview.y), float(cb.uScenePreview.z));\n"
+             + "  float aspect = float(cb.uScenePreview.y) / max(float(cb.uScenePreview.z), 1.0f);\n"
+             + "  float3 fwd = normalize(cb.uTargetMode.xyz - cb.uCamFov.xyz);\n"
+             + "  float3 right = normalize(cross(fwd, float3(0.0f, 1.0f, 0.0f)));\n"
+             + "  float3 up = cross(right, fwd);\n"
+             + "  float th = tan(cb.uCamFov.w * 0.5f);\n"
+             + "  float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);\n"
+             + "  float3 rd = normalize(fwd + right * (ndc.x * aspect * th) + up * (ndc.y * th));\n"
+             + "  float t; float3 n; float3 alb; bool back;\n"
+             + "  float3 col = cb.uSkyExp.rgb;\n"
+             + "  if (traceScene(gTris, cb.uScenePreview.x, cb.uCamFov.xyz, rd, cb.uSpacingMaxD.w * 2.0f, t, n, alb, back)) {\n"
+             + "    float3 hp = cb.uCamFov.xyz + rd * t;\n"
+             + "    float3 lDir = normalize(cb.uLightHyst.xyz);\n"
+             + "    float ndl = clamp(dot(n, lDir), 0.0f, 1.0f);\n"
+             + "    float vis = (ndl > 0.001f && !traceShadow(gTris, cb.uScenePreview.x, hp + n * 0.01f, lDir, cb.uSpacingMaxD.w)) ? 1.0f : 0.0f;\n"
+             + "    float3 direct = alb * cb.uLightColInd.rgb * (ndl * vis);\n"
+             + "    float3 indirect = alb * sampleDdgiVolume(cb, gIrrIn, gDistIn, hp, n);\n"
+             + "    float3 emissive = max(alb - float3(1.0f), float3(0.0f)) * 2.5f;\n"
+             + "    col = (cb.uTargetMode.w > 0.5f) ? indirect : (direct + indirect + emissive);\n"
+             + "  }\n"
+             + "  float3 mapped = col * cb.uSkyExp.w;\n"
+             + "  mapped = mapped / (mapped + 1.0f);\n"
+             + "  gOut.write(float4(pow(clamp(mapped, 0.0f, 1.0f), float3(1.0f / 2.2f)), 1.0f), tid);\n"
+             + "}\n";
+    }
+
+    public bool Initialize(int probeCountX, int probeCountY, int probeCountZ, int raysPerProbeCount,
+                           int previewWidth, int previewHeight, bool allowHardwareRt) {
+#if (MACOS || IOS) && ARM64
+        if (this.mtl == null || !this.mtl.IsReady || probeCountX <= 0 || probeCountY <= 0 || probeCountZ <= 0) { return false; }
+        if (!LoadSelectors()) { return false; }
+        this.Dispose();
+
+        this.countX = probeCountX;
+        this.countY = probeCountY;
+        this.countZ = probeCountZ;
+        this.probeCount = probeCountX * probeCountY * probeCountZ;
+        this.raysPerProbe = raysPerProbeCount >= 16 ? raysPerProbeCount : 64;
+        this.irrAtlasW = probeCountX * probeCountZ * IrrTileSize;
+        this.irrAtlasH = probeCountY * IrrTileSize;
+        this.distAtlasW = probeCountX * probeCountZ * DistTileSize;
+        this.distAtlasH = probeCountY * DistTileSize;
+        this.previewW = previewWidth > 0 ? previewWidth : 320;
+        this.previewH = previewHeight > 0 ? previewHeight : 180;
+
+        nint dev = this.mtl.RawDevice;
+        this.supportsHardwareRt = false;
+        if (allowHardwareRt && selRespondsTo != (nint)0 && selSupportsRt != (nint)0) {
+            int resp = NativeMemory.Invoke<int>(fnSend, dev, selRespondsTo, selSupportsRt);
+            if (resp != 0) {
+                this.supportsHardwareRt = NativeMemory.Invoke<int>(fnSend, dev, selSupportsRt) != 0;
+            }
+        }
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        try {
+            nint err = (nint)0;
+            this.library = NativeMemory.Invoke<nint>(fnSend, dev, selNewLibSrc, MakeNsString(BuildDdgiMsl()), (nint)0, ref err);
+            if (this.library == (nint)0) { return false; }
+            this.psoTrace   = this.CreateComputePso(dev, this.library, "CSDdgiTraceRays");
+            this.psoIrr     = this.CreateComputePso(dev, this.library, "CSDdgiBlendIrradiance");
+            this.psoDist    = this.CreateComputePso(dev, this.library, "CSDdgiBlendDistance");
+            this.psoPreview = this.CreateComputePso(dev, this.library, "CSDdgiRenderPreview");
+
+            this.irrTex0    = CreatePrivateTex(dev, MtlPixelFormatRgba16Float, this.irrAtlasW,  this.irrAtlasH);
+            this.irrTex1    = CreatePrivateTex(dev, MtlPixelFormatRgba16Float, this.irrAtlasW,  this.irrAtlasH);
+            this.distTex0   = CreatePrivateTex(dev, MtlPixelFormatRgba16Float, this.distAtlasW, this.distAtlasH);
+            this.distTex1   = CreatePrivateTex(dev, MtlPixelFormatRgba16Float, this.distAtlasW, this.distAtlasH);
+            this.previewTex = CreatePrivateTex(dev, MtlPixelFormatRgba8Unorm,  this.previewW,   this.previewH);
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+
+        this.cbBuf = this.mtl.CreateBuffer(256L, GpuBufferUsage3D.Upload);
+        this.rayHitBuf = this.mtl.CreateBuffer((long)this.probeCount * (long)this.raysPerProbe * 32L, GpuBufferUsage3D.DeviceLocal | GpuBufferUsage3D.Storage);
+        this.sizeBuf = NativeMemory.Alloc(192L);
+        if (this.psoTrace == (nint)0 || this.psoIrr == (nint)0 || this.psoDist == (nint)0 || this.psoPreview == (nint)0
+            || this.irrTex0 == (nint)0 || this.irrTex1 == (nint)0 || this.distTex0 == (nint)0 || this.distTex1 == (nint)0
+            || this.previewTex == (nint)0 || this.cbBuf == 0L || this.rayHitBuf == 0L || this.sizeBuf == (nint)0) {
+            this.Dispose();
+            return false;
+        }
+
+        ulong totalRays = (ulong)(this.probeCount * this.raysPerProbe);
+        // +0 traceGrid, +24 tg64x1
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)0,   (totalRays + 63UL) / 64UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)8,   1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)16,  1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)24,  64UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)32,  1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)40,  1UL);
+        // +48 probeGrid, +72 tg8x8, +96 tg16x16
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)48,  (ulong)(this.countX * this.countZ));
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)56,  (ulong)this.countY);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)64,  1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)72,  8UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)80,  8UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)88,  1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)96,  16UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)104, 16UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)112, 1UL);
+        // +120 prevGrid, +144 origin(0,0,0), +168 prevSz
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)120, (ulong)((this.previewW + 7) / 8));
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)128, (ulong)((this.previewH + 7) / 8));
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)136, 1UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)144, 0UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)152, 0UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)160, 0UL);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)168, (ulong)this.previewW);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)176, (ulong)this.previewH);
+        NativeMemory.Write<ulong>(this.sizeBuf + (nint)184, 1UL);
+
+        this.pingIdx = 0;
+        this.frameIndex = 0;
+        this.ready = true;
+        return true;
+#else
+        if (this.mtl == null || !this.mtl.IsReady || probeCountX <= 0 || probeCountY <= 0 || probeCountZ <= 0) { return false; }
+        this.ready = false;
+        return false;
+#endif
+    }
+
+    public void ResetHistory() {
+        this.frameIndex = 0;
+    }
+
+    public bool BuildScene(nint triangles64B, int triCount) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || triangles64B == (nint)0 || triCount <= 0) { return false; }
+        this.WaitLastFence();
+        if (this.triBuf != 0L) { this.mtl.DestroyBuffer(this.triBuf); this.triBuf = 0L; }
+        long bytes = (long)triCount * (long)TriangleRecordBytes;
+        this.triBuf = this.mtl.CreateBuffer(bytes, GpuBufferUsage3D.Upload);
+        if (this.triBuf == 0L || !this.mtl.UploadBuffer(this.triBuf, triangles64B, bytes, 0L)) {
+            if (this.triBuf != 0L) { this.mtl.DestroyBuffer(this.triBuf); this.triBuf = 0L; }
+            this.triangleCount = 0;
+            return false;
+        }
+        this.triangleCount = triCount;
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public bool UpdateAndRender(D3D12DdgiConfig3D cfg, bool renderPreview, bool copyPreviewToReadback) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.triBuf == 0L || this.triangleCount <= 0) { return false; }
+        this.WaitLastFence();
+        D3D12DdgiConfig3D c = cfg != null ? cfg : new D3D12DdgiConfig3D();
+
+        long outBytes = (long)this.previewW * (long)this.previewH * 4L;
+        if (copyPreviewToReadback && renderPreview && this.readbackBuf == 0L) {
+            this.readbackBuf = this.mtl.CreateBuffer(outBytes, GpuBufferUsage3D.Readback);
+            if (this.readbackBuf == 0L) { return false; }
+        }
+
+        nint cbPtr = this.mtl.MappedPointerUnsynced(this.cbBuf);
+        if (cbPtr == (nint)0) { return false; }
+        NativeMemory.Fill(cbPtr, 0, 160);
+        NativeMemory.At<float>(cbPtr, 0L)  = c.OriginX;    NativeMemory.At<float>(cbPtr, 1L)  = c.OriginY;
+        NativeMemory.At<float>(cbPtr, 2L)  = c.OriginZ;    NativeMemory.At<float>(cbPtr, 3L)  = c.NormalBias;
+        NativeMemory.At<float>(cbPtr, 4L)  = c.SpacingX;   NativeMemory.At<float>(cbPtr, 5L)  = c.SpacingY;
+        NativeMemory.At<float>(cbPtr, 6L)  = c.SpacingZ;   NativeMemory.At<float>(cbPtr, 7L)  = c.MaxRayDistance;
+        float hy = this.frameIndex == 0 ? 0.0f : (c.Hysteresis < 0.0f ? 0.0f : (c.Hysteresis > 0.98f ? 0.98f : c.Hysteresis));
+        NativeMemory.At<float>(cbPtr, 8L)  = c.LightDirX;  NativeMemory.At<float>(cbPtr, 9L)  = c.LightDirY;
+        NativeMemory.At<float>(cbPtr, 10L) = c.LightDirZ;  NativeMemory.At<float>(cbPtr, 11L) = hy;
+        NativeMemory.At<float>(cbPtr, 12L) = c.LightR;     NativeMemory.At<float>(cbPtr, 13L) = c.LightG;
+        NativeMemory.At<float>(cbPtr, 14L) = c.LightB;     NativeMemory.At<float>(cbPtr, 15L) = c.IndirectIntensity;
+        NativeMemory.At<float>(cbPtr, 16L) = c.SkyR;       NativeMemory.At<float>(cbPtr, 17L) = c.SkyG;
+        NativeMemory.At<float>(cbPtr, 18L) = c.SkyB;       NativeMemory.At<float>(cbPtr, 19L) = c.Exposure;
+        NativeMemory.At<float>(cbPtr, 20L) = c.CamPosX;    NativeMemory.At<float>(cbPtr, 21L) = c.CamPosY;
+        NativeMemory.At<float>(cbPtr, 22L) = c.CamPosZ;    NativeMemory.At<float>(cbPtr, 23L) = c.FovYRad;
+        NativeMemory.At<float>(cbPtr, 24L) = c.CamTargetX; NativeMemory.At<float>(cbPtr, 25L) = c.CamTargetY;
+        NativeMemory.At<float>(cbPtr, 26L) = c.CamTargetZ; NativeMemory.At<float>(cbPtr, 27L) = c.IndirectOnly ? 1.0f : 0.0f;
+
+        float angle = (float)this.frameIndex * 2.39996323f;
+        NativeMemory.At<float>(cbPtr, 28L) = (float)Math.Cos((double)angle);
+        NativeMemory.At<float>(cbPtr, 29L) = (float)Math.Sin((double)angle);
+        NativeMemory.At<float>(cbPtr, 30L) = (float)Math.Cos((double)(angle * 0.618f));
+        NativeMemory.At<float>(cbPtr, 31L) = (float)Math.Sin((double)(angle * 0.618f));
+
+        NativeMemory.Write<uint>(cbPtr + (nint)128, (uint)this.countX);
+        NativeMemory.Write<uint>(cbPtr + (nint)132, (uint)this.countY);
+        NativeMemory.Write<uint>(cbPtr + (nint)136, (uint)this.countZ);
+        NativeMemory.Write<uint>(cbPtr + (nint)140, (uint)this.raysPerProbe);
+        NativeMemory.Write<uint>(cbPtr + (nint)144, (uint)this.triangleCount);
+        NativeMemory.Write<uint>(cbPtr + (nint)148, (uint)this.previewW);
+        NativeMemory.Write<uint>(cbPtr + (nint)152, (uint)this.previewH);
+        NativeMemory.Write<uint>(cbPtr + (nint)156, (uint)this.frameIndex);
+
+        nint cbObj = this.mtl.GetBufferObj(this.cbBuf);
+        nint triObj = this.mtl.GetBufferObj(this.triBuf);
+        nint hitObj = this.mtl.GetBufferObj(this.rayHitBuf);
+        if (cbObj == (nint)0 || triObj == (nint)0 || hitObj == (nint)0) { return false; }
+
+        int prevIdx = this.pingIdx;
+        int curIdx = 1 - prevIdx;
+        nint prevIrr  = prevIdx == 0 ? this.irrTex0  : this.irrTex1;
+        nint curIrr   = curIdx  == 0 ? this.irrTex0  : this.irrTex1;
+        nint prevDist = prevIdx == 0 ? this.distTex0 : this.distTex1;
+        nint curDist  = curIdx  == 0 ? this.distTex0 : this.distTex1;
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        bool ok = false;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                // Pass 1: Trace Probe Rays
+                nint enc1 = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
+                if (enc1 != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, enc1, selSetComputePso, this.psoTrace);
+                    NativeMemory.InvokeVoid(fnSend, enc1, selSetBuffer, cbObj, 0UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc1, selSetBuffer, triObj, 0UL, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, enc1, selSetBuffer, hitObj, 0UL, 2UL);
+                    NativeMemory.InvokeVoid(fnSend, enc1, selSetTexture, prevIrr, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc1, selSetTexture, prevDist, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, enc1, selDispatchThreadgroups, this.sizeBuf + (nint)0, this.sizeBuf + (nint)24);
+                    NativeMemory.InvokeVoid(fnSend, enc1, selEndEncoding);
+
+                    // Pass 2: Blend Octahedral Irradiance
+                    nint enc2 = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
+                    if (enc2 != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, enc2, selSetComputePso, this.psoIrr);
+                        NativeMemory.InvokeVoid(fnSend, enc2, selSetBuffer, cbObj, 0UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, enc2, selSetBuffer, hitObj, 0UL, 1UL);
+                        NativeMemory.InvokeVoid(fnSend, enc2, selSetTexture, prevIrr, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, enc2, selSetTexture, curIrr, 1UL);
+                        NativeMemory.InvokeVoid(fnSend, enc2, selDispatchThreadgroups, this.sizeBuf + (nint)48, this.sizeBuf + (nint)72);
+                        NativeMemory.InvokeVoid(fnSend, enc2, selEndEncoding);
+                    }
+
+                    // Pass 3: Blend Octahedral Chebyshev Distance
+                    nint enc3 = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
+                    if (enc3 != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, enc3, selSetComputePso, this.psoDist);
+                        NativeMemory.InvokeVoid(fnSend, enc3, selSetBuffer, cbObj, 0UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, enc3, selSetBuffer, hitObj, 0UL, 1UL);
+                        NativeMemory.InvokeVoid(fnSend, enc3, selSetTexture, prevDist, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, enc3, selSetTexture, curDist, 1UL);
+                        NativeMemory.InvokeVoid(fnSend, enc3, selDispatchThreadgroups, this.sizeBuf + (nint)48, this.sizeBuf + (nint)96);
+                        NativeMemory.InvokeVoid(fnSend, enc3, selEndEncoding);
+                    }
+
+                    // Pass 4: Render Live GI Preview
+                    if (renderPreview) {
+                        nint enc4 = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
+                        if (enc4 != (nint)0) {
+                            NativeMemory.InvokeVoid(fnSend, enc4, selSetComputePso, this.psoPreview);
+                            NativeMemory.InvokeVoid(fnSend, enc4, selSetBuffer, cbObj, 0UL, 0UL);
+                            NativeMemory.InvokeVoid(fnSend, enc4, selSetBuffer, triObj, 0UL, 1UL);
+                            NativeMemory.InvokeVoid(fnSend, enc4, selSetTexture, curIrr, 0UL);
+                            NativeMemory.InvokeVoid(fnSend, enc4, selSetTexture, curDist, 1UL);
+                            NativeMemory.InvokeVoid(fnSend, enc4, selSetTexture, this.previewTex, 2UL);
+                            NativeMemory.InvokeVoid(fnSend, enc4, selDispatchThreadgroups, this.sizeBuf + (nint)120, this.sizeBuf + (nint)72);
+                            NativeMemory.InvokeVoid(fnSend, enc4, selEndEncoding);
+                        }
+
+                        if (copyPreviewToReadback && this.readbackBuf != 0L) {
+                            nint rbObj = this.mtl.GetBufferObj(this.readbackBuf);
+                            nint blit = rbObj != (nint)0 ? NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder) : (nint)0;
+                            if (blit != (nint)0) {
+                                NativeMemory.InvokeVoid(fnSend, blit, selCopyTexToBuf,
+                                    this.previewTex, 0UL, 0UL, this.sizeBuf + (nint)144, this.sizeBuf + (nint)168,
+                                    rbObj, 0UL, (ulong)(this.previewW * 4), (ulong)outBytes);
+                                NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
+                            }
+                        }
+                    }
+
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+                    this.lastFence = cb;
+                    this.mtl.NoteSubmitted(cb);
+                    this.pingIdx = curIdx;
+                    this.frameIndex = this.frameIndex + 1;
+                    ok = true;
+                }
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    public bool ReadbackPreviewRgba8Ptr(nint dstRgbaPtr) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.readbackBuf == 0L || dstRgbaPtr == (nint)0) { return false; }
+        this.WaitLastFence();
+        return this.mtl.ReadbackBuffer(this.readbackBuf, dstRgbaPtr, (long)this.previewW * (long)this.previewH * 4L, 0L);
+#else
+        return false;
+#endif
+    }
+
+    public bool ReadbackPreviewRgba8(byte[] dstRgba) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.readbackBuf == 0L || dstRgba == null) { return false; }
+        long bytes = (long)this.previewW * (long)this.previewH * 4L;
+        if ((long)dstRgba.Length < bytes) { return false; }
+        nint tmp = NativeMemory.Alloc(bytes);
+        if (tmp == (nint)0) { return false; }
+        try {
+            if (!this.ReadbackPreviewRgba8Ptr(tmp)) { return false; }
+            for (int i = 0; i < (int)bytes; i = i + 1) { dstRgba[i] = NativeMemory.At<byte>(tmp, (long)i); }
+            return true;
+        } finally {
+            NativeMemory.Free(tmp);
+        }
+#else
+        return false;
+#endif
+    }
+
+    private void WaitLastFence() {
+#if (MACOS || IOS) && ARM64
+        nint f = this.lastFence;
+        if (f == (nint)0) { return; }
+        this.lastFence = (nint)0;
+        NativeMemory.InvokeVoid(fnSend, f, selWaitCompleted);
+        NativeMemory.InvokeVoid(fnSend, f, selRelease);
+#endif
+    }
+
+    public void Dispose() {
+        this.WaitLastFence();
+        if (this.sizeBuf != (nint)0) { NativeMemory.Free(this.sizeBuf); this.sizeBuf = (nint)0; }
+        if (this.mtl != null && this.mtl.IsReady) {
+            if (this.readbackBuf != 0L) { this.mtl.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
+            if (this.rayHitBuf != 0L)   { this.mtl.DestroyBuffer(this.rayHitBuf);   this.rayHitBuf = 0L; }
+            if (this.triBuf != 0L)      { this.mtl.DestroyBuffer(this.triBuf);      this.triBuf = 0L; }
+            if (this.cbBuf != 0L)       { this.mtl.DestroyBuffer(this.cbBuf);       this.cbBuf = 0L; }
+        }
+#if (MACOS || IOS) && ARM64
+        if (this.previewTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.previewTex, selRelease); this.previewTex = (nint)0; }
+        if (this.distTex1 != (nint)0)   { NativeMemory.InvokeVoid(fnSend, this.distTex1, selRelease);   this.distTex1 = (nint)0; }
+        if (this.distTex0 != (nint)0)   { NativeMemory.InvokeVoid(fnSend, this.distTex0, selRelease);   this.distTex0 = (nint)0; }
+        if (this.irrTex1 != (nint)0)    { NativeMemory.InvokeVoid(fnSend, this.irrTex1, selRelease);    this.irrTex1 = (nint)0; }
+        if (this.irrTex0 != (nint)0)    { NativeMemory.InvokeVoid(fnSend, this.irrTex0, selRelease);    this.irrTex0 = (nint)0; }
+        if (this.psoPreview != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoPreview, selRelease); this.psoPreview = (nint)0; }
+        if (this.psoDist != (nint)0)    { NativeMemory.InvokeVoid(fnSend, this.psoDist, selRelease);    this.psoDist = (nint)0; }
+        if (this.psoIrr != (nint)0)     { NativeMemory.InvokeVoid(fnSend, this.psoIrr, selRelease);     this.psoIrr = (nint)0; }
+        if (this.psoTrace != (nint)0)   { NativeMemory.InvokeVoid(fnSend, this.psoTrace, selRelease);   this.psoTrace = (nint)0; }
+        if (this.library != (nint)0)    { NativeMemory.InvokeVoid(fnSend, this.library, selRelease);    this.library = (nint)0; }
+#endif
+        this.triangleCount = 0;
+        this.frameIndex = 0;
+        this.supportsHardwareRt = false;
+        this.ready = false;
+    }
+}

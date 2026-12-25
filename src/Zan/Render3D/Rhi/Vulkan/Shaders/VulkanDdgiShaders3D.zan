@@ -1,0 +1,1016 @@
+// VulkanDdgiShaders3D.zan: 纯 Zan SPIR-V 1.0 二进制汇编器，生成 4-Pass DDGI 探针体积全局光照 Compute 着色器（零外部编译器依赖）。
+//
+// 4 个 Compute 着色器与 D3D12Ddgi3D / MetalDdgi3D 1:1 语义齐平：
+//   1. BuildTraceRaysSpirv()       (64×1×1): 球面斐波那契黄金角旋转探针光线求交 + 直接光阴影 + 上一帧图集多反弹反馈；
+//   2. BuildBlendIrradianceSpirv() (8×8×1):  6×6 有效区 + 1px 八面体回绕边框辐照度融合（Hysteresis 时域平滑）；
+//   3. BuildBlendDistanceSpirv()   (16×16×1): 14×14 有效区 + 1px 八面体回绕边框切比雪夫距离/二阶矩融合；
+//   4. BuildRenderPreviewSpirv()   (8×8×1):  主光线求交 + 直接光阴影 + DDGI 探针体积间接光采样 + Reinhard + Gamma 2.2。
+//
+// 统一 160B UBO (10 × vec4):
+//   0: (origin.xyz, normalBias)      1: (spacing.xyz, maxRayDist)
+//   2: (lightDir.xyz, hysteresis)    3: (lightCol.rgb, indirectIntensity)
+//   4: (skyCol.rgb, exposure)        5: (camPos.xyz, fovY)
+//   6: (camTarget.xyz, indirectOnly) 7: (cosA, sinA, cosB, sinB)
+//   8: (countX, countY, countZ, raysPerProbe)
+//   9: (triCount, previewW, previewH, frameIdx)
+
+using System;
+
+namespace Zan.Render3D.Rhi.Vulkan.Shaders;
+
+public static class VulkanDdgiShaders3D {
+    private static uint Cross3(SpirvBuilder3D b, uint glsl, uint tV3, uint a, uint c) {
+        uint r = b.NewId(); b.Emit7(12, tV3, r, glsl, 68u, a, c); return r;
+    }
+    private static uint Dot3(SpirvBuilder3D b, uint tF, uint a, uint c) {
+        uint r = b.NewId(); b.Emit5(148, tF, r, a, c); return r;
+    }
+    private static uint Norm3(SpirvBuilder3D b, uint glsl, uint tV3, uint a) {
+        uint r = b.NewId(); b.Emit6(12, tV3, r, glsl, 69u, a); return r;
+    }
+    private static uint Sub3(SpirvBuilder3D b, uint tV3, uint a, uint c) {
+        uint r = b.NewId(); b.Emit5(131, tV3, r, a, c); return r;
+    }
+    private static uint Add3(SpirvBuilder3D b, uint tV3, uint a, uint c) {
+        uint r = b.NewId(); b.Emit5(129, tV3, r, a, c); return r;
+    }
+    private static uint Mul3(SpirvBuilder3D b, uint tV3, uint a, uint c) {
+        uint r = b.NewId(); b.Emit5(133, tV3, r, a, c); return r;
+    }
+    private static uint Scale3(SpirvBuilder3D b, uint tV3, uint v, uint s) {
+        uint r = b.NewId(); b.Emit5(142, tV3, r, v, s); return r;
+    }
+    private static uint Ext1(SpirvBuilder3D b, uint glsl, uint t, uint op, uint a) {
+        uint r = b.NewId(); b.Emit6(12, t, r, glsl, op, a); return r;
+    }
+    private static uint Ext2(SpirvBuilder3D b, uint glsl, uint t, uint op, uint a, uint c) {
+        uint r = b.NewId(); b.Emit7(12, t, r, glsl, op, a, c); return r;
+    }
+    private static uint Ext3(SpirvBuilder3D b, uint glsl, uint t, uint op, uint a, uint c, uint d) {
+        uint r = b.NewId(); b.Emit8(12, t, r, glsl, op, a, c, d); return r;
+    }
+    private static uint UboVec4(SpirvBuilder3D b, uint tPtrUboV4, uint tV4, uint uboVar, uint cIdx) {
+        uint ptr = b.NewId(); b.Emit5(65, tPtrUboV4, ptr, uboVar, cIdx);
+        uint val = b.NewId(); b.Emit4(61, tV4, val, ptr);
+        return val;
+    }
+    private static uint Comp(SpirvBuilder3D b, uint tF, uint v, uint lane) {
+        uint r = b.NewId(); b.Emit5(81, tF, r, v, lane); return r;
+    }
+    private static uint Swiz3(SpirvBuilder3D b, uint tV3, uint v4) {
+        uint r = b.NewId(); b.Emit8(79, tV3, r, v4, v4, 0u, 1u, 2u); return r;
+    }
+    private static uint Vec3(SpirvBuilder3D b, uint tV3, uint x, uint y, uint z) {
+        uint r = b.NewId(); b.Emit6(80, tV3, r, x, y, z); return r;
+    }
+    private static uint Vec4(SpirvBuilder3D b, uint tV4, uint x, uint y, uint z, uint w) {
+        uint r = b.NewId(); b.Emit7(80, tV4, r, x, y, z, w); return r;
+    }
+    private static uint FAdd(SpirvBuilder3D b, uint tF, uint a, uint c) { uint r = b.NewId(); b.Emit5(129, tF, r, a, c); return r; }
+    private static uint FSub(SpirvBuilder3D b, uint tF, uint a, uint c) { uint r = b.NewId(); b.Emit5(131, tF, r, a, c); return r; }
+    private static uint FMul(SpirvBuilder3D b, uint tF, uint a, uint c) { uint r = b.NewId(); b.Emit5(133, tF, r, a, c); return r; }
+    private static uint Load(SpirvBuilder3D b, uint t, uint ptr) { uint r = b.NewId(); b.Emit4(61, t, r, ptr); return r; }
+    private static uint MulI(SpirvBuilder3D b, uint t, uint a, uint c) { uint r = b.NewId(); b.Emit5(132, t, r, a, c); return r; }
+    private static uint AddI(SpirvBuilder3D b, uint t, uint a, uint c) { uint r = b.NewId(); b.Emit5(128, t, r, a, c); return r; }
+    private static uint SubI(SpirvBuilder3D b, uint t, uint a, uint c) { uint r = b.NewId(); b.Emit5(130, t, r, a, c); return r; }
+    private static uint MulU(SpirvBuilder3D b, uint t, uint a, uint c) { uint r = b.NewId(); b.Emit5(132, t, r, a, c); return r; }
+    private static uint AddU(SpirvBuilder3D b, uint t, uint a, uint c) { uint r = b.NewId(); b.Emit5(128, t, r, a, c); return r; }
+    private static uint Select(SpirvBuilder3D b, uint t, uint cond, uint a, uint c) { uint r = b.NewId(); b.Emit6(169, t, r, cond, a, c); return r; }
+    private static uint OrB(SpirvBuilder3D b, uint t, uint a, uint c) { uint r = b.NewId(); b.Emit5(166, t, r, a, c); return r; }
+    private static uint AndB(SpirvBuilder3D b, uint t, uint a, uint c) { uint r = b.NewId(); b.Emit5(167, t, r, a, c); return r; }
+    private static uint UGe(SpirvBuilder3D b, uint t, uint a, uint c) { uint r = b.NewId(); b.Emit5(172, t, r, a, c); return r; }
+    private static uint FGe(SpirvBuilder3D b, uint t, uint a, uint c) { uint r = b.NewId(); b.Emit5(186, t, r, a, c); return r; }
+    private static uint FLe(SpirvBuilder3D b, uint t, uint a, uint c) { uint r = b.NewId(); b.Emit5(188, t, r, a, c); return r; }
+    private static uint FGt(SpirvBuilder3D b, uint t, uint a, uint c) { uint r = b.NewId(); b.Emit5(182, t, r, a, c); return r; }
+    private static uint FLt(SpirvBuilder3D b, uint t, uint a, uint c) { uint r = b.NewId(); b.Emit5(184, t, r, a, c); return r; }
+    private static uint Bitcast(SpirvBuilder3D b, uint t, uint a) { uint r = b.NewId(); b.Emit4(124, t, r, a); return r; }
+    private static uint FToS(SpirvBuilder3D b, uint t, uint a) { uint r = b.NewId(); b.Emit4(110, t, r, a); return r; }
+    private static uint ImageRead(SpirvBuilder3D b, uint t, uint img, uint coord) { uint r = b.NewId(); b.Emit5(98, t, r, img, coord); return r; }
+
+    private static uint FDiv(SpirvBuilder3D b, uint tF, uint a, uint c) { uint r = b.NewId(); b.Emit5(136, tF, r, a, c); return r; }
+
+    // 球面斐波那契方向 + 黄金角旋转（全浮点标量构建）
+    private static uint EmitSphericalFibonacci(
+        SpirvBuilder3D b, uint glsl, uint tF, uint tV3,
+        uint rFloat, uint nFloat, uint rot4,
+        uint c0, uint c1, uint c2, uint cPhi, uint cGold
+    ) {
+        uint rg = FMul(b, tF, rFloat, cGold);
+        uint fr = Ext1(b, glsl, tF, 10u, rg); // Fract
+        uint phi = FMul(b, tF, cPhi, fr);
+        uint num = FAdd(b, tF, FMul(b, tF, c2, rFloat), c1);
+        uint cosT = FSub(b, tF, c1, FDiv(b, tF, num, nFloat));
+        uint s2 = Ext3(b, glsl, tF, 43u, FSub(b, tF, c1, FMul(b, tF, cosT, cosT)), c0, c1);
+        uint sinT = Ext1(b, glsl, tF, 31u, s2);
+        uint dx = FMul(b, tF, Ext1(b, glsl, tF, 14u, phi), sinT);
+        uint dz = FMul(b, tF, Ext1(b, glsl, tF, 13u, phi), sinT);
+        uint rCosA = Comp(b, tF, rot4, 0u); uint rSinA = Comp(b, tF, rot4, 1u);
+        uint rCosB = Comp(b, tF, rot4, 2u); uint rSinB = Comp(b, tF, rot4, 3u);
+        uint r1x = FSub(b, tF, FMul(b, tF, dx, rCosA), FMul(b, tF, dz, rSinA));
+        uint r1z = FAdd(b, tF, FMul(b, tF, dx, rSinA), FMul(b, tF, dz, rCosA));
+        uint r2y = FSub(b, tF, FMul(b, tF, cosT, rCosB), FMul(b, tF, r1z, rSinB));
+        uint r2z = FAdd(b, tF, FMul(b, tF, cosT, rSinB), FMul(b, tF, r1z, rCosB));
+        return Norm3(b, glsl, tV3, Vec3(b, tV3, r1x, r2y, r2z));
+    }
+
+    // 八面体解码 [-1,1]^2 -> 单位方向向量
+    private static uint EmitOctDecode(
+        SpirvBuilder3D b, uint glsl, uint tF, uint tV3, uint tBool,
+        uint ex, uint ey, uint c0, uint c1, uint cNeg1
+    ) {
+        uint ax = Ext1(b, glsl, tF, 4u, ex);
+        uint ay = Ext1(b, glsl, tF, 4u, ey);
+        uint z = FSub(b, tF, FSub(b, tF, c1, ax), ay);
+        uint geX = b.NewId(); b.Emit5(186, tBool, geX, ex, c0);
+        uint sgnX = b.NewId(); b.Emit6(169, tF, sgnX, geX, c1, cNeg1);
+        uint geY = b.NewId(); b.Emit5(186, tBool, geY, ey, c0);
+        uint sgnY = b.NewId(); b.Emit6(169, tF, sgnY, geY, c1, cNeg1);
+        uint fx = FMul(b, tF, FSub(b, tF, c1, ay), sgnX);
+        uint fy = FMul(b, tF, FSub(b, tF, c1, ax), sgnY);
+        uint zNeg = b.NewId(); b.Emit5(184, tBool, zNeg, z, c0);
+        uint ox = b.NewId(); b.Emit6(169, tF, ox, zNeg, fx, ex);
+        uint oy = b.NewId(); b.Emit6(169, tF, oy, zNeg, fy, ey);
+        return Norm3(b, glsl, tV3, Vec3(b, tV3, ox, oy, z));
+    }
+
+    // =========================================================================
+    // Pass 1: TraceRays (64×1×1)
+    //   binding 0: UBO (10 × vec4)
+    //   binding 1: SSBO gTris (vec4[])
+    //   binding 2: SSBO gHits (vec4[], 2 vec4 per RayHit)
+    //   binding 3: StorageImage gIrrIn (rgba16f)
+    // =========================================================================
+    public static uint[] BuildTraceRaysSpirv() {
+        SpirvBuilder3D b = new SpirvBuilder3D();
+        uint glsl = b.NewId();
+        uint tVoid = b.NewId(); uint tFn = b.NewId(); uint tBool = b.NewId();
+        uint tF = b.NewId(); uint tU = b.NewId(); uint tI = b.NewId();
+        uint tV3 = b.NewId(); uint tV4 = b.NewId(); uint tUV3 = b.NewId(); uint tIV2 = b.NewId();
+        uint tUboArr = b.NewId(); uint tUboStruct = b.NewId(); uint tPtrUbo = b.NewId(); uint tPtrUboV4 = b.NewId();
+        uint tRtArr = b.NewId(); uint tSsbo = b.NewId(); uint tPtrSsbo = b.NewId(); uint tPtrSsboV4 = b.NewId();
+        uint tImg = b.NewId(); uint tPtrImg = b.NewId();
+        uint tPtrInUV3 = b.NewId(); uint tPtrInU = b.NewId();
+        uint tPtrFnF = b.NewId(); uint tPtrFnU = b.NewId(); uint tPtrFnV3 = b.NewId(); uint tPtrFnB = b.NewId();
+        uint vUbo = b.NewId(); uint vTris = b.NewId(); uint vHits = b.NewId(); uint vIrrIn = b.NewId(); uint vGid = b.NewId();
+        uint fnMain = b.NewId();
+
+        b.Emit2(17, 1u); // Capability Shader
+        b.Emit6(11, glsl, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0u);
+        b.Emit3(14, 0u, 1u);
+        b.Emit6(15, 5u, fnMain, 0x6E69616Du, 0u, vGid);
+        b.Emit6(16, fnMain, 17u, 64u, 1u, 1u);
+
+        b.Emit4(71, vGid, 11u, 28u);
+        b.Emit4(71, tUboArr, 6u, 16u);
+        b.Emit3(71, tUboStruct, 2u);
+        b.Emit5(72, tUboStruct, 0u, 35u, 0u);
+        b.Emit4(71, tRtArr, 6u, 16u);
+        b.Emit3(71, tSsbo, 3u);
+        b.Emit5(72, tSsbo, 0u, 35u, 0u);
+        b.Emit4(71, vUbo, 34u, 0u);   b.Emit4(71, vUbo, 33u, 0u);
+        b.Emit4(71, vTris, 34u, 0u);  b.Emit4(71, vTris, 33u, 1u);
+        b.Emit4(71, vHits, 34u, 0u);  b.Emit4(71, vHits, 33u, 2u);
+        b.Emit4(71, vIrrIn, 34u, 0u); b.Emit4(71, vIrrIn, 33u, 3u);
+
+        b.Emit2(19, tVoid); b.Emit3(33, tFn, tVoid); b.Emit2(20, tBool);
+        b.Emit4(22, tF, 32u, 0u); b.Emit4(21, tU, 32u, 0u); b.Emit4(21, tI, 32u, 1u);
+        b.Emit4(23, tV3, tF, 3u); b.Emit4(23, tV4, tF, 4u);
+        b.Emit4(23, tUV3, tU, 3u); b.Emit4(23, tIV2, tI, 2u);
+
+        uint cU0 = b.NewId(); uint cU1 = b.NewId(); uint cU2 = b.NewId(); uint cU3 = b.NewId(); uint cU4 = b.NewId();
+        uint cU5 = b.NewId(); uint cU7 = b.NewId(); uint cU8 = b.NewId(); uint cU9 = b.NewId(); uint cU10 = b.NewId();
+        b.Emit4(43, tU, cU0, 0u); b.Emit4(43, tU, cU1, 1u); b.Emit4(43, tU, cU2, 2u);
+        b.Emit4(43, tU, cU3, 3u); b.Emit4(43, tU, cU4, 4u); b.Emit4(43, tU, cU5, 5u);
+        b.Emit4(43, tU, cU7, 7u); b.Emit4(43, tU, cU8, 8u); b.Emit4(43, tU, cU9, 9u);
+        b.Emit4(43, tU, cU10, 10u);
+
+        b.Emit4(28, tUboArr, tV4, cU10);
+        b.Emit3(30, tUboStruct, tUboArr);
+        b.Emit4(32, tPtrUbo, 2u, tUboStruct);
+        b.Emit4(32, tPtrUboV4, 2u, tV4);
+        b.Emit3(29, tRtArr, tV4);
+        b.Emit3(30, tSsbo, tRtArr);
+        b.Emit4(32, tPtrSsbo, 2u, tSsbo);
+        b.Emit4(32, tPtrSsboV4, 2u, tV4);
+        b.Emit9(25, tImg, tF, 1u, 0u, 0u, 0u, 2u, 2u); // 2D, Sampled=2, Rgba16f=2
+        b.Emit4(32, tPtrImg, 0u, tImg);
+        b.Emit4(32, tPtrInUV3, 1u, tUV3);
+        b.Emit4(32, tPtrInU, 1u, tU);
+        b.Emit4(32, tPtrFnF, 7u, tF);
+        b.Emit4(32, tPtrFnU, 7u, tU);
+        b.Emit4(32, tPtrFnV3, 7u, tV3);
+        b.Emit4(32, tPtrFnB, 7u, tBool);
+
+        uint cFalse = b.NewId(); uint cTrue = b.NewId();
+        b.Emit3(42, tBool, cFalse); b.Emit3(41, tBool, cTrue);
+        uint cI0 = b.NewId(); uint cI4 = b.NewId(); uint cI8 = b.NewId();
+        b.Emit4(43, tI, cI0, 0u); b.Emit4(43, tI, cI4, 4u); b.Emit4(43, tI, cI8, 8u);
+        uint cF0 = b.NewId(); uint cF1 = b.NewId(); uint cF2 = b.NewId(); uint cFEps = b.NewId();
+        uint cFTMin = b.NewId(); uint cFNeg02 = b.NewId(); uint cFPhi = b.NewId(); uint cFGold = b.NewId();
+        uint cF065 = b.NewId(); uint cF001 = b.NewId(); uint cF25 = b.NewId();
+        b.Emit4(43, tF, cF0,     0x00000000u);
+        b.Emit4(43, tF, cF1,     0x3F800000u);
+        b.Emit4(43, tF, cF2,     0x40000000u);
+        b.Emit4(43, tF, cFEps,   0x358637BDu); // 1e-6
+        b.Emit4(43, tF, cFTMin,  0x3B03126Fu); // 0.002
+        b.Emit4(43, tF, cFNeg02, 0xBE4CCCCDu); // -0.2
+        b.Emit4(43, tF, cFPhi,   0x40C90FDBu); // 2*pi
+        b.Emit4(43, tF, cFGold,  0x3F1E377Au); // 0.61803399
+        b.Emit4(43, tF, cF065,   0x3F266666u); // 0.65
+        b.Emit4(43, tF, cF001,   0x3C23D70Au); // 0.01
+        b.Emit4(43, tF, cF25,    0x40200000u); // 2.5
+        uint cV3Zero = b.NewId(); b.Emit6(44, tV3, cV3Zero, cF0, cF0, cF0);
+        uint cV3Up   = b.NewId(); b.Emit6(44, tV3, cV3Up,   cF0, cF1, cF0);
+        uint cV3One  = b.NewId(); b.Emit6(44, tV3, cV3One,  cF1, cF1, cF1);
+
+        b.Emit4(59, tPtrUbo, vUbo, 2u);
+        b.Emit4(59, tPtrSsbo, vTris, 2u);
+        b.Emit4(59, tPtrSsbo, vHits, 2u);
+        b.Emit4(59, tPtrImg, vIrrIn, 0u);
+        b.Emit4(59, tPtrInUV3, vGid, 1u);
+
+        b.Emit5(54, tVoid, fnMain, 0u, tFn);
+        uint lblEntry = b.NewId(); b.Emit2(248, lblEntry);
+
+        uint vLoopI = b.NewId();  b.Emit4(59, tPtrFnU, vLoopI, 7u);
+        uint vBestT = b.NewId();  b.Emit4(59, tPtrFnF, vBestT, 7u);
+        uint vBestN = b.NewId();  b.Emit4(59, tPtrFnV3, vBestN, 7u);
+        uint vBestA = b.NewId();  b.Emit4(59, tPtrFnV3, vBestA, 7u);
+        uint vHit   = b.NewId();  b.Emit4(59, tPtrFnB, vHit, 7u);
+        uint vBack  = b.NewId();  b.Emit4(59, tPtrFnB, vBack, 7u);
+        uint vShad  = b.NewId();  b.Emit4(59, tPtrFnB, vShad, 7u);
+        uint vOutR  = b.NewId();  b.Emit4(59, tPtrFnV3, vOutR, 7u);
+        uint vOutD  = b.NewId();  b.Emit4(59, tPtrFnF, vOutD, 7u);
+        uint vOutNF = b.NewId();  b.Emit4(59, tPtrFnF, vOutNF, 7u);
+
+        uint pGidX = b.NewId(); b.Emit5(65, tPtrInU, pGidX, vGid, cU0);
+        uint tid = b.NewId(); b.Emit4(61, tU, tid, pGidX);
+
+        uint u0 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU0);
+        uint u1 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU1);
+        uint u2 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU2);
+        uint u3 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU3);
+        uint u4 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU4);
+        uint u7 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU7);
+        uint u8 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU8);
+        uint u9 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU9);
+
+        uint cxU = b.NewId(); b.Emit4(109, tU, cxU, Comp(b, tF, u8, 0u));
+        uint cyU = b.NewId(); b.Emit4(109, tU, cyU, Comp(b, tF, u8, 1u));
+        uint czU = b.NewId(); b.Emit4(109, tU, czU, Comp(b, tF, u8, 2u));
+        uint rppF = Comp(b, tF, u8, 3u);
+        uint rppU = b.NewId(); b.Emit4(109, tU, rppU, rppF);
+        uint tcU  = b.NewId(); b.Emit4(109, tU, tcU, Comp(b, tF, u9, 0u));
+        uint fIdx = b.NewId(); b.Emit4(109, tU, fIdx, Comp(b, tF, u9, 3u));
+
+        uint cxz = b.NewId(); b.Emit5(132, tU, cxz, cxU, czU);
+        uint totP = b.NewId(); b.Emit5(132, tU, totP, cxz, cyU);
+        uint totR = b.NewId(); b.Emit5(132, tU, totR, totP, rppU);
+        uint oob = b.NewId(); b.Emit5(172, tBool, oob, tid, totR); // UGreaterThanEqual
+        uint lblRet = b.NewId(); uint lblBody = b.NewId();
+        b.Emit3(247, lblRet, 0u);
+        b.Emit4(250, oob, lblRet, lblBody);
+
+        b.Emit2(248, lblBody);
+        uint pIdx = b.NewId(); b.Emit5(134, tU, pIdx, tid, rppU);
+        uint rIdx = b.NewId(); b.Emit5(137, tU, rIdx, tid, rppU);
+        uint pxU  = b.NewId(); b.Emit5(137, tU, pxU, pIdx, cxU);
+        uint pDivX = b.NewId(); b.Emit5(134, tU, pDivX, pIdx, cxU);
+        uint pzU  = b.NewId(); b.Emit5(137, tU, pzU, pDivX, czU);
+        uint pyU  = b.NewId(); b.Emit5(134, tU, pyU, pIdx, cxz);
+
+        uint pxF = b.NewId(); b.Emit4(112, tF, pxF, pxU);
+        uint pyF = b.NewId(); b.Emit4(112, tF, pyF, pyU);
+        uint pzF = b.NewId(); b.Emit4(112, tF, pzF, pzU);
+        uint rF  = b.NewId(); b.Emit4(112, tF, rF, rIdx);
+
+        uint origin = Swiz3(b, tV3, u0);
+        uint spacing = Swiz3(b, tV3, u1);
+        uint maxD = Comp(b, tF, u1, 3u);
+        uint rayO = Add3(b, tV3, origin, Mul3(b, tV3, Vec3(b, tV3, pxF, pyF, pzF), spacing));
+        uint rayD = EmitSphericalFibonacci(b, glsl, tF, tV3, rF, rppF, u7, cF0, cF1, cF2, cFPhi, cFGold);
+
+        b.Emit3(62, vLoopI, cU0);
+        b.Emit3(62, vBestT, maxD);
+        b.Emit3(62, vBestN, cV3Up);
+        b.Emit3(62, vBestA, cV3Zero);
+        b.Emit3(62, vHit, cFalse);
+        b.Emit3(62, vBack, cFalse);
+
+        // Primary ray-triangle loop
+        uint lblHdr = b.NewId(); uint lblBdy = b.NewId(); uint lblCont = b.NewId(); uint lblEnd = b.NewId();
+        b.Emit2(249, lblHdr);
+        b.Emit2(248, lblHdr);
+        uint curI = b.NewId(); b.Emit4(61, tU, curI, vLoopI);
+        uint cond = b.NewId(); b.Emit5(176, tBool, cond, curI, tcU);
+        b.Emit4(246, lblEnd, lblCont, 0u);
+        b.Emit4(250, cond, lblBdy, lblEnd);
+
+        b.Emit2(248, lblBdy);
+        uint base4 = b.NewId(); b.Emit5(132, tU, base4, curI, cU4);
+        uint i1 = b.NewId(); b.Emit5(128, tU, i1, base4, cU1);
+        uint i2 = b.NewId(); b.Emit5(128, tU, i2, base4, cU2);
+        uint i3 = b.NewId(); b.Emit5(128, tU, i3, base4, cU3);
+        uint pv0 = b.NewId(); b.Emit6(65, tPtrSsboV4, pv0, vTris, cU0, base4);
+        uint pv1 = b.NewId(); b.Emit6(65, tPtrSsboV4, pv1, vTris, cU0, i1);
+        uint pv2 = b.NewId(); b.Emit6(65, tPtrSsboV4, pv2, vTris, cU0, i2);
+        uint pv3 = b.NewId(); b.Emit6(65, tPtrSsboV4, pv3, vTris, cU0, i3);
+        uint tv0 = Swiz3(b, tV3, Load(b, tV4, pv0));
+        uint tv1 = Swiz3(b, tV3, Load(b, tV4, pv1));
+        uint tv2 = Swiz3(b, tV3, Load(b, tV4, pv2));
+        uint tAlb = Swiz3(b, tV3, Load(b, tV4, pv3));
+
+        uint e1 = Sub3(b, tV3, tv1, tv0);
+        uint e2 = Sub3(b, tV3, tv2, tv0);
+        uint pv = Cross3(b, glsl, tV3, rayD, e2);
+        uint det = Dot3(b, tF, e1, pv);
+        uint okDet = b.NewId(); b.Emit5(182, tBool, okDet, Ext1(b, glsl, tF, 4u, det), cFEps);
+        uint lblT1 = b.NewId(); uint lblTM = b.NewId();
+        b.Emit3(247, lblTM, 0u);
+        b.Emit4(250, okDet, lblT1, lblTM);
+
+        b.Emit2(248, lblT1);
+        uint invD = FDiv(b, tF, cF1, det);
+        uint sv = Sub3(b, tV3, rayO, tv0);
+        uint bu = FMul(b, tF, Dot3(b, tF, sv, pv), invD);
+        uint qv = Cross3(b, glsl, tV3, sv, e1);
+        uint bv = FMul(b, tF, Dot3(b, tF, rayD, qv), invD);
+        uint bt = FMul(b, tF, Dot3(b, tF, e2, qv), invD);
+        uint c1 = b.NewId(); b.Emit5(186, tBool, c1, bu, cF0);
+        uint c2 = b.NewId(); b.Emit5(186, tBool, c2, bv, cF0);
+        uint c3 = b.NewId(); b.Emit5(188, tBool, c3, FAdd(b, tF, bu, bv), cF1);
+        uint c4 = b.NewId(); b.Emit5(182, tBool, c4, bt, cFTMin);
+        uint c5 = b.NewId(); b.Emit5(184, tBool, c5, bt, Load(b, tF, vBestT));
+        uint a1 = b.NewId(); b.Emit5(167, tBool, a1, c1, c2);
+        uint a2 = b.NewId(); b.Emit5(167, tBool, a2, a1, c3);
+        uint a3 = b.NewId(); b.Emit5(167, tBool, a3, a2, c4);
+        uint a4 = b.NewId(); b.Emit5(167, tBool, a4, a3, c5);
+        uint lblHitB = b.NewId(); uint lblHitM = b.NewId();
+        b.Emit3(247, lblHitM, 0u);
+        b.Emit4(250, a4, lblHitB, lblHitM);
+
+        b.Emit2(248, lblHitB);
+        uint gn = Norm3(b, glsl, tV3, Cross3(b, glsl, tV3, e1, e2));
+        uint isBk = b.NewId(); b.Emit5(182, tBool, isBk, Dot3(b, tF, gn, rayD), cF0);
+        uint negGn = b.NewId(); b.Emit4(127, tV3, negGn, gn);
+        uint nrm = b.NewId(); b.Emit6(169, tV3, nrm, isBk, negGn, gn);
+        b.Emit3(62, vBestT, bt);
+        b.Emit3(62, vBestN, nrm);
+        b.Emit3(62, vBestA, tAlb);
+        b.Emit3(62, vHit, cTrue);
+        b.Emit3(62, vBack, isBk);
+        b.Emit2(249, lblHitM);
+        b.Emit2(248, lblHitM);
+        b.Emit2(249, lblTM);
+        b.Emit2(248, lblTM);
+        b.Emit2(249, lblCont);
+
+        b.Emit2(248, lblCont);
+        uint nextI = b.NewId(); b.Emit5(128, tU, nextI, curI, cU1);
+        b.Emit3(62, vLoopI, nextI);
+        b.Emit2(249, lblHdr);
+
+        // Shade hit / miss / backface
+        b.Emit2(248, lblEnd);
+        uint skyCol = Swiz3(b, tV3, u4);
+        b.Emit3(62, vOutR, skyCol);
+        b.Emit3(62, vOutD, maxD);
+        b.Emit3(62, vOutNF, cF0);
+
+        uint didHit = Load(b, tBool, vHit);
+        uint lblShade = b.NewId(); uint lblWrite = b.NewId();
+        b.Emit3(247, lblWrite, 0u);
+        b.Emit4(250, didHit, lblShade, lblWrite);
+
+        b.Emit2(248, lblShade);
+        uint hitT = Load(b, tF, vBestT);
+        uint hitN = Load(b, tV3, vBestN);
+        uint hitA = Load(b, tV3, vBestA);
+        uint hitBk = Load(b, tBool, vBack);
+        uint lblBk = b.NewId(); uint lblFr = b.NewId(); uint lblShM = b.NewId();
+        b.Emit3(247, lblShM, 0u);
+        b.Emit4(250, hitBk, lblBk, lblFr);
+
+        b.Emit2(248, lblBk);
+        b.Emit3(62, vOutR, cV3Zero);
+        b.Emit3(62, vOutD, FMul(b, tF, cFNeg02, hitT));
+        b.Emit3(62, vOutNF, cF1);
+        b.Emit2(249, lblShM);
+
+        b.Emit2(248, lblFr);
+        uint hp = Add3(b, tV3, rayO, Scale3(b, tV3, rayD, hitT));
+        uint lDir = Norm3(b, glsl, tV3, Swiz3(b, tV3, u2));
+        uint lCol = Swiz3(b, tV3, u3);
+        uint indStr = Comp(b, tF, u3, 3u);
+        uint ndl = Ext3(b, glsl, tF, 43u, Dot3(b, tF, hitN, lDir), cF0, cF1);
+        uint sO = Add3(b, tV3, hp, Scale3(b, tV3, hitN, cF001));
+
+        // Shadow test loop
+        b.Emit3(62, vLoopI, cU0);
+        b.Emit3(62, vShad, cFalse);
+        uint lblSH = b.NewId(); uint lblSB = b.NewId(); uint lblSC = b.NewId(); uint lblSE = b.NewId();
+        b.Emit2(249, lblSH);
+        b.Emit2(248, lblSH);
+        uint sI = Load(b, tU, vLoopI);
+        uint sCond = b.NewId(); b.Emit5(176, tBool, sCond, sI, tcU);
+        b.Emit4(246, lblSE, lblSC, 0u);
+        b.Emit4(250, sCond, lblSB, lblSE);
+
+        b.Emit2(248, lblSB);
+        uint sb4 = b.NewId(); b.Emit5(132, tU, sb4, sI, cU4);
+        uint si1 = b.NewId(); b.Emit5(128, tU, si1, sb4, cU1);
+        uint si2 = b.NewId(); b.Emit5(128, tU, si2, sb4, cU2);
+        uint spv0 = b.NewId(); b.Emit6(65, tPtrSsboV4, spv0, vTris, cU0, sb4);
+        uint spv1 = b.NewId(); b.Emit6(65, tPtrSsboV4, spv1, vTris, cU0, si1);
+        uint spv2 = b.NewId(); b.Emit6(65, tPtrSsboV4, spv2, vTris, cU0, si2);
+        uint sv0 = Swiz3(b, tV3, Load(b, tV4, spv0));
+        uint sv1 = Swiz3(b, tV3, Load(b, tV4, spv1));
+        uint sv2 = Swiz3(b, tV3, Load(b, tV4, spv2));
+        uint se1 = Sub3(b, tV3, sv1, sv0);
+        uint se2 = Sub3(b, tV3, sv2, sv0);
+        uint spv = Cross3(b, glsl, tV3, lDir, se2);
+        uint sdet = Dot3(b, tF, se1, spv);
+        uint sok = b.NewId(); b.Emit5(182, tBool, sok, Ext1(b, glsl, tF, 4u, sdet), cFEps);
+        uint lblST1 = b.NewId(); uint lblSTM = b.NewId();
+        b.Emit3(247, lblSTM, 0u);
+        b.Emit4(250, sok, lblST1, lblSTM);
+
+        b.Emit2(248, lblST1);
+        uint sinv = FDiv(b, tF, cF1, sdet);
+        uint ssv = Sub3(b, tV3, sO, sv0);
+        uint sbu = FMul(b, tF, Dot3(b, tF, ssv, spv), sinv);
+        uint sqv = Cross3(b, glsl, tV3, ssv, se1);
+        uint sbv = FMul(b, tF, Dot3(b, tF, lDir, sqv), sinv);
+        uint sbt = FMul(b, tF, Dot3(b, tF, se2, sqv), sinv);
+        uint sc1 = b.NewId(); b.Emit5(186, tBool, sc1, sbu, cF0);
+        uint sc2 = b.NewId(); b.Emit5(186, tBool, sc2, sbv, cF0);
+        uint sc3 = b.NewId(); b.Emit5(188, tBool, sc3, FAdd(b, tF, sbu, sbv), cF1);
+        uint sc4 = b.NewId(); b.Emit5(182, tBool, sc4, sbt, cFTMin);
+        uint sc5 = b.NewId(); b.Emit5(184, tBool, sc5, sbt, maxD);
+        uint sa1 = b.NewId(); b.Emit5(167, tBool, sa1, sc1, sc2);
+        uint sa2 = b.NewId(); b.Emit5(167, tBool, sa2, sa1, sc3);
+        uint sa3 = b.NewId(); b.Emit5(167, tBool, sa3, sa2, sc4);
+        uint sa4 = b.NewId(); b.Emit5(167, tBool, sa4, sa3, sc5);
+        uint prevSh = Load(b, tBool, vShad);
+        uint newSh = b.NewId(); b.Emit5(166, tBool, newSh, prevSh, sa4);
+        b.Emit3(62, vShad, newSh);
+        b.Emit2(249, lblSTM);
+        b.Emit2(248, lblSTM);
+        b.Emit2(249, lblSC);
+
+        b.Emit2(248, lblSC);
+        uint nsI = b.NewId(); b.Emit5(128, tU, nsI, sI, cU1);
+        b.Emit3(62, vLoopI, nsI);
+        b.Emit2(249, lblSH);
+
+        b.Emit2(248, lblSE);
+        uint vis = b.NewId(); b.Emit6(169, tF, vis, Load(b, tBool, vShad), cF0, cF1);
+        uint direct = Scale3(b, tV3, Mul3(b, tV3, hitA, lCol), FMul(b, tF, ndl, vis));
+        uint emissive = Scale3(b, tV3, Ext2(b, glsl, tV3, 40u, Sub3(b, tV3, hitA, cV3One), cV3Zero), cF25);
+
+        // Multi-bounce feedback from previous probe irradiance atlas center texel
+        uint imgVal = Load(b, tImg, vIrrIn);
+        uint pzCx = b.NewId(); b.Emit5(132, tU, pzCx, pzU, cxU);
+        uint tileX = b.NewId(); b.Emit5(128, tU, tileX, pzCx, pxU);
+        uint tileXi = b.NewId(); b.Emit4(124, tI, tileXi, tileX);
+        uint tileYi = b.NewId(); b.Emit4(124, tI, tileYi, pyU);
+        uint ix = b.NewId(); b.Emit5(128, tI, ix, MulI(b, tI, tileXi, cI8), cI4);
+        uint iy = b.NewId(); b.Emit5(128, tI, iy, MulI(b, tI, tileYi, cI8), cI4);
+        uint iCoord = b.NewId(); b.Emit5(80, tIV2, iCoord, ix, iy);
+        uint prevSample4 = b.NewId(); b.Emit5(98, tV4, prevSample4, imgVal, iCoord);
+        uint prevIrr3 = Swiz3(b, tV3, prevSample4);
+        uint hasPrev = b.NewId(); b.Emit5(170, tBool, hasPrev, fIdx, cU0);
+        uint mbScale = b.NewId(); b.Emit6(169, tF, mbScale, hasPrev, FMul(b, tF, indStr, cF065), cF0);
+        uint multiB = Scale3(b, tV3, Mul3(b, tV3, hitA, prevIrr3), mbScale);
+
+        b.Emit3(62, vOutR, Add3(b, tV3, Add3(b, tV3, direct, multiB), emissive));
+        b.Emit3(62, vOutD, hitT);
+        b.Emit3(62, vOutNF, cF0);
+        b.Emit2(249, lblShM);
+
+        b.Emit2(248, lblShM);
+        b.Emit2(249, lblWrite);
+
+        b.Emit2(248, lblWrite);
+        uint outR = Load(b, tV3, vOutR);
+        uint outD = Load(b, tF, vOutD);
+        uint outN = Load(b, tV3, vBestN);
+        uint outF = Load(b, tF, vOutNF);
+        uint w0 = Vec4(b, tV4, Comp(b, tF, outR, 0u), Comp(b, tF, outR, 1u), Comp(b, tF, outR, 2u), outD);
+        uint w1 = Vec4(b, tV4, Comp(b, tF, outN, 0u), Comp(b, tF, outN, 1u), Comp(b, tF, outN, 2u), outF);
+        uint hIdx0 = b.NewId(); b.Emit5(132, tU, hIdx0, tid, cU2);
+        uint hIdx1 = b.NewId(); b.Emit5(128, tU, hIdx1, hIdx0, cU1);
+        uint ph0 = b.NewId(); b.Emit6(65, tPtrSsboV4, ph0, vHits, cU0, hIdx0);
+        uint ph1 = b.NewId(); b.Emit6(65, tPtrSsboV4, ph1, vHits, cU0, hIdx1);
+        b.Emit3(62, ph0, w0);
+        b.Emit3(62, ph1, w1);
+        b.Emit2(249, lblRet);
+
+        b.Emit2(248, lblRet);
+        b.Emit1(253);
+        b.Emit1(56);
+        return b.Finish();
+    }
+
+    // =========================================================================
+    // Pass 2 & 3 共享构建器：BlendIrradiance (tile=8, inner=6) / BlendDistance (tile=16, inner=14)
+    //   binding 0: UBO (10 × vec4)
+    //   binding 1: SSBO gHits (vec4[])
+    //   binding 2: StorageImage gIn (rgba16f)
+    //   binding 3: StorageImage gOut (rgba16f)
+    // =========================================================================
+    private static uint[] BuildBlendSpirv(bool isDistance) {
+        uint tileSz = isDistance ? 16u : 8u;
+        int innerSz = isDistance ? 14 : 6;
+        SpirvBuilder3D b = new SpirvBuilder3D();
+        uint glsl = b.NewId();
+        uint tVoid = b.NewId(); uint tFn = b.NewId(); uint tBool = b.NewId();
+        uint tF = b.NewId(); uint tU = b.NewId(); uint tI = b.NewId();
+        uint tV3 = b.NewId(); uint tV4 = b.NewId(); uint tUV3 = b.NewId(); uint tIV2 = b.NewId();
+        uint tUboArr = b.NewId(); uint tUboStruct = b.NewId(); uint tPtrUbo = b.NewId(); uint tPtrUboV4 = b.NewId();
+        uint tRtArr = b.NewId(); uint tSsbo = b.NewId(); uint tPtrSsbo = b.NewId(); uint tPtrSsboV4 = b.NewId();
+        uint tImg = b.NewId(); uint tPtrImg = b.NewId();
+        uint tPtrInUV3 = b.NewId(); uint tPtrInU = b.NewId();
+        uint tPtrFnF = b.NewId(); uint tPtrFnU = b.NewId(); uint tPtrFnV3 = b.NewId();
+        uint vUbo = b.NewId(); uint vHits = b.NewId(); uint vIn = b.NewId(); uint vOut = b.NewId();
+        uint vWg = b.NewId(); uint vLid = b.NewId();
+        uint fnMain = b.NewId();
+
+        b.Emit2(17, 1u);
+        b.Emit6(11, glsl, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0u);
+        b.Emit3(14, 0u, 1u);
+        b.Emit7(15, 5u, fnMain, 0x6E69616Du, 0u, vWg, vLid);
+        b.Emit6(16, fnMain, 17u, tileSz, tileSz, 1u);
+
+        b.Emit4(71, vWg, 11u, 26u);  // WorkgroupId
+        b.Emit4(71, vLid, 11u, 27u); // LocalInvocationId
+        b.Emit4(71, tUboArr, 6u, 16u);
+        b.Emit3(71, tUboStruct, 2u);
+        b.Emit5(72, tUboStruct, 0u, 35u, 0u);
+        b.Emit4(71, tRtArr, 6u, 16u);
+        b.Emit3(71, tSsbo, 3u);
+        b.Emit5(72, tSsbo, 0u, 35u, 0u);
+        b.Emit4(71, vUbo, 34u, 0u);  b.Emit4(71, vUbo, 33u, 0u);
+        b.Emit4(71, vHits, 34u, 0u); b.Emit4(71, vHits, 33u, 1u);
+        b.Emit4(71, vIn, 34u, 0u);   b.Emit4(71, vIn, 33u, 2u);
+        b.Emit4(71, vOut, 34u, 0u);  b.Emit4(71, vOut, 33u, 3u);
+
+        b.Emit2(19, tVoid); b.Emit3(33, tFn, tVoid); b.Emit2(20, tBool);
+        b.Emit4(22, tF, 32u, 0u); b.Emit4(21, tU, 32u, 0u); b.Emit4(21, tI, 32u, 1u);
+        b.Emit4(23, tV3, tF, 3u); b.Emit4(23, tV4, tF, 4u);
+        b.Emit4(23, tUV3, tU, 3u); b.Emit4(23, tIV2, tI, 2u);
+
+        uint cU0 = b.NewId(); uint cU1 = b.NewId(); uint cU2 = b.NewId();
+        uint cU7 = b.NewId(); uint cU8 = b.NewId(); uint cU10 = b.NewId(); uint cUTile = b.NewId();
+        b.Emit4(43, tU, cU0, 0u); b.Emit4(43, tU, cU1, 1u); b.Emit4(43, tU, cU2, 2u);
+        b.Emit4(43, tU, cU7, 7u); b.Emit4(43, tU, cU8, 8u); b.Emit4(43, tU, cU10, 10u);
+        b.Emit4(43, tU, cUTile, tileSz);
+
+        b.Emit4(28, tUboArr, tV4, cU10);
+        b.Emit3(30, tUboStruct, tUboArr);
+        b.Emit4(32, tPtrUbo, 2u, tUboStruct);
+        b.Emit4(32, tPtrUboV4, 2u, tV4);
+        b.Emit3(29, tRtArr, tV4);
+        b.Emit3(30, tSsbo, tRtArr);
+        b.Emit4(32, tPtrSsbo, 2u, tSsbo);
+        b.Emit4(32, tPtrSsboV4, 2u, tV4);
+        b.Emit9(25, tImg, tF, 1u, 0u, 0u, 0u, 2u, 2u);
+        b.Emit4(32, tPtrImg, 0u, tImg);
+        b.Emit4(32, tPtrInUV3, 1u, tUV3);
+        b.Emit4(32, tPtrInU, 1u, tU);
+        b.Emit4(32, tPtrFnF, 7u, tF);
+        b.Emit4(32, tPtrFnU, 7u, tU);
+        b.Emit4(32, tPtrFnV3, 7u, tV3);
+
+        uint cI0 = b.NewId(); uint cI1 = b.NewId(); uint cIIn = b.NewId(); uint cIInM1 = b.NewId();
+        b.Emit4(43, tI, cI0, 0u); b.Emit4(43, tI, cI1, 1u);
+        b.Emit4(43, tI, cIIn, (uint)innerSz); b.Emit4(43, tI, cIInM1, (uint)(innerSz - 1));
+
+        uint cF0 = b.NewId(); uint cF05 = b.NewId(); uint cF1 = b.NewId(); uint cF2 = b.NewId();
+        uint cFNeg1 = b.NewId(); uint cFEps = b.NewId(); uint cFPhi = b.NewId(); uint cFGold = b.NewId();
+        uint cFIn = b.NewId(); uint cF32 = b.NewId();
+        b.Emit4(43, tF, cF0,    0x00000000u);
+        b.Emit4(43, tF, cF05,   0x3F000000u);
+        b.Emit4(43, tF, cF1,    0x3F800000u);
+        b.Emit4(43, tF, cF2,    0x40000000u);
+        b.Emit4(43, tF, cFNeg1, 0xBF800000u);
+        b.Emit4(43, tF, cFEps,  0x38D1B717u); // 1e-4
+        b.Emit4(43, tF, cFPhi,  0x40C90FDBu);
+        b.Emit4(43, tF, cFGold, 0x3F1E377Au);
+        b.Emit4(43, tF, cFIn,   isDistance ? 0x41600000u : 0x40C00000u); // 14.0 or 6.0
+        b.Emit4(43, tF, cF32,   0x42000000u); // 32.0
+        uint cV3Zero = b.NewId(); b.Emit6(44, tV3, cV3Zero, cF0, cF0, cF0);
+
+        b.Emit4(59, tPtrUbo, vUbo, 2u);
+        b.Emit4(59, tPtrSsbo, vHits, 2u);
+        b.Emit4(59, tPtrImg, vIn, 0u);
+        b.Emit4(59, tPtrImg, vOut, 0u);
+        b.Emit4(59, tPtrInUV3, vWg, 1u);
+        b.Emit4(59, tPtrInUV3, vLid, 1u);
+
+        b.Emit5(54, tVoid, fnMain, 0u, tFn);
+        uint lblEntry = b.NewId(); b.Emit2(248, lblEntry);
+
+        uint vR = b.NewId();    b.Emit4(59, tPtrFnU, vR, 7u);
+        uint vAcc = b.NewId();  b.Emit4(59, tPtrFnV3, vAcc, 7u);
+        uint vSumD = b.NewId(); b.Emit4(59, tPtrFnF, vSumD, 7u);
+        uint vSumD2 = b.NewId(); b.Emit4(59, tPtrFnF, vSumD2, 7u);
+        uint vWSum = b.NewId(); b.Emit4(59, tPtrFnF, vWSum, 7u);
+
+        uint pWgX = b.NewId(); b.Emit5(65, tPtrInU, pWgX, vWg, cU0);
+        uint pWgY = b.NewId(); b.Emit5(65, tPtrInU, pWgY, vWg, cU1);
+        uint pLx  = b.NewId(); b.Emit5(65, tPtrInU, pLx, vLid, cU0);
+        uint pLy  = b.NewId(); b.Emit5(65, tPtrInU, pLy, vLid, cU1);
+        uint wgX = Load(b, tU, pWgX); uint wgY = Load(b, tU, pWgY);
+        uint lx  = Load(b, tU, pLx);  uint ly  = Load(b, tU, pLy);
+
+        uint u1 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU1);
+        uint u2 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU2);
+        uint u7 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU7);
+        uint u8 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU8);
+        uint maxD = Comp(b, tF, u1, 3u);
+        uint hyst = Comp(b, tF, u2, 3u);
+        uint cxU = b.NewId(); b.Emit4(109, tU, cxU, Comp(b, tF, u8, 0u));
+        uint czU = b.NewId(); b.Emit4(109, tU, czU, Comp(b, tF, u8, 2u));
+        uint rppF = Comp(b, tF, u8, 3u);
+        uint rppU = b.NewId(); b.Emit4(109, tU, rppU, rppF);
+
+        uint px = b.NewId(); b.Emit5(137, tU, px, wgX, cxU);
+        uint pz = b.NewId(); b.Emit5(134, tU, pz, wgX, cxU);
+        uint pIdx = b.NewId(); b.Emit5(128, tU, pIdx, MulU(b, tU, AddU(b, tU, MulU(b, tU, wgY, czU), pz), cxU), px);
+        uint baseR = MulU(b, tU, pIdx, rppU);
+
+        // WrapOctBorder(int2(lx, ly), innerSz)
+        uint cx0 = SubI(b, tI, Bitcast(b, tI, lx), cI1);
+        uint cy0 = SubI(b, tI, Bitcast(b, tI, ly), cI1);
+        uint clpY = Ext3(b, glsl, tI, 44u, cy0, cI0, cIInM1); // SClamp
+        uint flipY = SubI(b, tI, cIInM1, clpY);
+        uint xLt = b.NewId(); b.Emit5(177, tBool, xLt, cx0, cI0);
+        uint xGe = b.NewId(); b.Emit5(173, tBool, xGe, cx0, cIIn);
+        uint cx1 = Select(b, tI, xLt, cI0, Select(b, tI, xGe, cIInM1, cx0));
+        uint cy1 = Select(b, tI, OrB(b, tBool, xLt, xGe), flipY, cy0);
+        uint clpX = Ext3(b, glsl, tI, 44u, cx1, cI0, cIInM1);
+        uint flipX = SubI(b, tI, cIInM1, clpX);
+        uint yLt = b.NewId(); b.Emit5(177, tBool, yLt, cy1, cI0);
+        uint yGe = b.NewId(); b.Emit5(173, tBool, yGe, cy1, cIIn);
+        uint icY = Select(b, tI, yLt, cI0, Select(b, tI, yGe, cIInM1, cy1));
+        uint icX = Select(b, tI, OrB(b, tBool, yLt, yGe), flipX, cx1);
+
+        uint icXf = b.NewId(); b.Emit4(111, tF, icXf, icX);
+        uint icYf = b.NewId(); b.Emit4(111, tF, icYf, icY);
+        uint octX = FSub(b, tF, FMul(b, tF, FDiv(b, tF, FAdd(b, tF, icXf, cF05), cFIn), cF2), cF1);
+        uint octY = FSub(b, tF, FMul(b, tF, FDiv(b, tF, FAdd(b, tF, icYf, cF05), cFIn), cF2), cF1);
+        uint dir = EmitOctDecode(b, glsl, tF, tV3, tBool, octX, octY, cF0, cF1, cFNeg1);
+
+        b.Emit3(62, vR, cU0);
+        b.Emit3(62, vAcc, cV3Zero);
+        b.Emit3(62, vSumD, cF0);
+        b.Emit3(62, vSumD2, cF0);
+        b.Emit3(62, vWSum, cF0);
+
+        uint lblH = b.NewId(); uint lblB = b.NewId(); uint lblC = b.NewId(); uint lblE = b.NewId();
+        b.Emit2(249, lblH);
+        b.Emit2(248, lblH);
+        uint curR = Load(b, tU, vR);
+        uint rCond = b.NewId(); b.Emit5(176, tBool, rCond, curR, rppU);
+        b.Emit4(246, lblE, lblC, 0u);
+        b.Emit4(250, rCond, lblB, lblE);
+
+        b.Emit2(248, lblB);
+        uint hIdx = MulU(b, tU, AddU(b, tU, baseR, curR), cU2);
+        uint ph = b.NewId(); b.Emit6(65, tPtrSsboV4, ph, vHits, cU0, hIdx);
+        uint radDist = Load(b, tV4, ph);
+        uint rF = b.NewId(); b.Emit4(112, tF, rF, curR);
+        uint rd = EmitSphericalFibonacci(b, glsl, tF, tV3, rF, rppF, u7, cF0, cF1, cF2, cFPhi, cFGold);
+        uint rawDot = Ext2(b, glsl, tF, 40u, Dot3(b, tF, dir, rd), cF0);
+        uint distW = Comp(b, tF, radDist, 3u);
+
+        if (!isDistance) {
+            uint valid = b.NewId(); b.Emit5(186, tBool, valid, distW, cF0);
+            uint w = Select(b, tF, valid, rawDot, cF0);
+            uint rad3 = Swiz3(b, tV3, radDist);
+            b.Emit3(62, vAcc, Add3(b, tV3, Load(b, tV3, vAcc), Scale3(b, tV3, rad3, w)));
+            b.Emit3(62, vWSum, FAdd(b, tF, Load(b, tF, vWSum), w));
+        } else {
+            uint w = Ext2(b, glsl, tF, 26u, rawDot, cF32); // Pow
+            uint dAbs = Ext2(b, glsl, tF, 37u, Ext1(b, glsl, tF, 4u, distW), maxD); // FMin
+            b.Emit3(62, vSumD, FAdd(b, tF, Load(b, tF, vSumD), FMul(b, tF, dAbs, w)));
+            b.Emit3(62, vSumD2, FAdd(b, tF, Load(b, tF, vSumD2), FMul(b, tF, FMul(b, tF, dAbs, dAbs), w)));
+            b.Emit3(62, vWSum, FAdd(b, tF, Load(b, tF, vWSum), w));
+        }
+        b.Emit2(249, lblC);
+
+        b.Emit2(248, lblC);
+        b.Emit3(62, vR, AddU(b, tU, curR, cU1));
+        b.Emit2(249, lblH);
+
+        b.Emit2(248, lblE);
+        uint wDen = Ext2(b, glsl, tF, 40u, Load(b, tF, vWSum), cFEps);
+        uint oxU = AddU(b, tU, MulU(b, tU, wgX, cUTile), lx);
+        uint oyU = AddU(b, tU, MulU(b, tU, wgY, cUTile), ly);
+        uint outCoord = b.NewId(); b.Emit5(80, tIV2, outCoord, Bitcast(b, tI, oxU), Bitcast(b, tI, oyU));
+        uint prev4 = b.NewId(); b.Emit5(98, tV4, prev4, Load(b, tImg, vIn), outCoord);
+        uint oneMH = FSub(b, tF, cF1, hyst);
+
+        uint outVal4;
+        if (!isDistance) {
+            uint newIrr = Scale3(b, tV3, Load(b, tV3, vAcc), FDiv(b, tF, cF1, wDen));
+            uint prevIrr = Swiz3(b, tV3, prev4);
+            uint fin = Add3(b, tV3, Scale3(b, tV3, newIrr, oneMH), Scale3(b, tV3, prevIrr, hyst));
+            outVal4 = Vec4(b, tV4, Comp(b, tF, fin, 0u), Comp(b, tF, fin, 1u), Comp(b, tF, fin, 2u), cF1);
+        } else {
+            uint newM0 = FDiv(b, tF, Load(b, tF, vSumD), wDen);
+            uint newM1 = FDiv(b, tF, Load(b, tF, vSumD2), wDen);
+            uint fin0 = FAdd(b, tF, FMul(b, tF, newM0, oneMH), FMul(b, tF, Comp(b, tF, prev4, 0u), hyst));
+            uint fin1 = FAdd(b, tF, FMul(b, tF, newM1, oneMH), FMul(b, tF, Comp(b, tF, prev4, 1u), hyst));
+            outVal4 = Vec4(b, tV4, fin0, fin1, cF0, cF1);
+        }
+        b.Emit4(99, Load(b, tImg, vOut), outCoord, outVal4);
+        b.Emit1(253);
+        b.Emit1(56);
+        return b.Finish();
+    }
+
+    public static uint[] BuildBlendIrradianceSpirv() { return BuildBlendSpirv(false); }
+    public static uint[] BuildBlendDistanceSpirv()   { return BuildBlendSpirv(true); }
+
+    // =========================================================================
+    // Pass 4: RenderPreview (8×8×1)
+    //   binding 0: UBO (10 × vec4)
+    //   binding 1: SSBO gTris (vec4[])
+    //   binding 2: StorageImage gIrrIn (rgba16f)
+    //   binding 3: StorageImage gDistIn (rgba16f)
+    //   binding 4: StorageImage gOut (rgba8)
+    // =========================================================================
+    public static uint[] BuildRenderPreviewSpirv() {
+        SpirvBuilder3D b = new SpirvBuilder3D();
+        uint glsl = b.NewId();
+        uint tVoid = b.NewId(); uint tFn = b.NewId(); uint tBool = b.NewId();
+        uint tF = b.NewId(); uint tU = b.NewId(); uint tI = b.NewId();
+        uint tV3 = b.NewId(); uint tV4 = b.NewId(); uint tUV3 = b.NewId(); uint tIV2 = b.NewId();
+        uint tUboArr = b.NewId(); uint tUboStruct = b.NewId(); uint tPtrUbo = b.NewId(); uint tPtrUboV4 = b.NewId();
+        uint tRtArr = b.NewId(); uint tSsbo = b.NewId(); uint tPtrSsbo = b.NewId(); uint tPtrSsboV4 = b.NewId();
+        uint tImg16 = b.NewId(); uint tPtrImg16 = b.NewId();
+        uint tImg8  = b.NewId(); uint tPtrImg8  = b.NewId();
+        uint tPtrInUV3 = b.NewId(); uint tPtrInU = b.NewId();
+        uint tPtrFnF = b.NewId(); uint tPtrFnU = b.NewId(); uint tPtrFnV3 = b.NewId(); uint tPtrFnB = b.NewId();
+        uint vUbo = b.NewId(); uint vTris = b.NewId(); uint vIrr = b.NewId(); uint vDist = b.NewId(); uint vOut = b.NewId();
+        uint vGid = b.NewId(); uint fnMain = b.NewId();
+
+        b.Emit2(17, 1u);
+        b.Emit6(11, glsl, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0u);
+        b.Emit3(14, 0u, 1u);
+        b.Emit6(15, 5u, fnMain, 0x6E69616Du, 0u, vGid);
+        b.Emit6(16, fnMain, 17u, 8u, 8u, 1u);
+
+        b.Emit4(71, vGid, 11u, 28u);
+        b.Emit4(71, tUboArr, 6u, 16u);
+        b.Emit3(71, tUboStruct, 2u);
+        b.Emit5(72, tUboStruct, 0u, 35u, 0u);
+        b.Emit4(71, tRtArr, 6u, 16u);
+        b.Emit3(71, tSsbo, 3u);
+        b.Emit5(72, tSsbo, 0u, 35u, 0u);
+        b.Emit4(71, vUbo, 34u, 0u);  b.Emit4(71, vUbo, 33u, 0u);
+        b.Emit4(71, vTris, 34u, 0u); b.Emit4(71, vTris, 33u, 1u);
+        b.Emit4(71, vIrr, 34u, 0u);  b.Emit4(71, vIrr, 33u, 2u);
+        b.Emit4(71, vDist, 34u, 0u); b.Emit4(71, vDist, 33u, 3u);
+        b.Emit4(71, vOut, 34u, 0u);  b.Emit4(71, vOut, 33u, 4u);
+
+        b.Emit2(19, tVoid); b.Emit3(33, tFn, tVoid); b.Emit2(20, tBool);
+        b.Emit4(22, tF, 32u, 0u); b.Emit4(21, tU, 32u, 0u); b.Emit4(21, tI, 32u, 1u);
+        b.Emit4(23, tV3, tF, 3u); b.Emit4(23, tV4, tF, 4u);
+        b.Emit4(23, tUV3, tU, 3u); b.Emit4(23, tIV2, tI, 2u);
+
+        uint cU0 = b.NewId(); uint cU1 = b.NewId(); uint cU2 = b.NewId(); uint cU3 = b.NewId();
+        uint cU4 = b.NewId(); uint cU5 = b.NewId(); uint cU6 = b.NewId(); uint cU8 = b.NewId();
+        uint cU9 = b.NewId(); uint cU10 = b.NewId();
+        b.Emit4(43, tU, cU0, 0u); b.Emit4(43, tU, cU1, 1u); b.Emit4(43, tU, cU2, 2u);
+        b.Emit4(43, tU, cU3, 3u); b.Emit4(43, tU, cU4, 4u); b.Emit4(43, tU, cU5, 5u);
+        b.Emit4(43, tU, cU6, 6u); b.Emit4(43, tU, cU8, 8u); b.Emit4(43, tU, cU9, 9u);
+        b.Emit4(43, tU, cU10, 10u);
+
+        b.Emit4(28, tUboArr, tV4, cU10);
+        b.Emit3(30, tUboStruct, tUboArr);
+        b.Emit4(32, tPtrUbo, 2u, tUboStruct);
+        b.Emit4(32, tPtrUboV4, 2u, tV4);
+        b.Emit3(29, tRtArr, tV4);
+        b.Emit3(30, tSsbo, tRtArr);
+        b.Emit4(32, tPtrSsbo, 2u, tSsbo);
+        b.Emit4(32, tPtrSsboV4, 2u, tV4);
+        b.Emit9(25, tImg16, tF, 1u, 0u, 0u, 0u, 2u, 2u); // Rgba16f=2
+        b.Emit4(32, tPtrImg16, 0u, tImg16);
+        b.Emit9(25, tImg8,  tF, 1u, 0u, 0u, 0u, 2u, 4u); // Rgba8=4
+        b.Emit4(32, tPtrImg8, 0u, tImg8);
+        b.Emit4(32, tPtrInUV3, 1u, tUV3);
+        b.Emit4(32, tPtrInU, 1u, tU);
+        b.Emit4(32, tPtrFnF, 7u, tF);
+        b.Emit4(32, tPtrFnU, 7u, tU);
+        b.Emit4(32, tPtrFnV3, 7u, tV3);
+        b.Emit4(32, tPtrFnB, 7u, tBool);
+
+        uint cFalse = b.NewId(); uint cTrue = b.NewId();
+        b.Emit3(42, tBool, cFalse); b.Emit3(41, tBool, cTrue);
+        uint cI0 = b.NewId(); uint cI1 = b.NewId(); uint cI4 = b.NewId(); uint cI8 = b.NewId();
+        b.Emit4(43, tI, cI0, 0u); b.Emit4(43, tI, cI1, 1u); b.Emit4(43, tI, cI4, 4u); b.Emit4(43, tI, cI8, 8u);
+        uint cF0 = b.NewId(); uint cF05 = b.NewId(); uint cF1 = b.NewId(); uint cF2 = b.NewId();
+        uint cFEps = b.NewId(); uint cFTMin = b.NewId(); uint cF001 = b.NewId(); uint cF25 = b.NewId();
+        uint cFInvGam = b.NewId();
+        b.Emit4(43, tF, cF0,     0x00000000u);
+        b.Emit4(43, tF, cF05,    0x3F000000u);
+        b.Emit4(43, tF, cF1,     0x3F800000u);
+        b.Emit4(43, tF, cF2,     0x40000000u);
+        b.Emit4(43, tF, cFEps,   0x358637BDu);
+        b.Emit4(43, tF, cFTMin,  0x3B03126Fu);
+        b.Emit4(43, tF, cF001,   0x3C23D70Au);
+        b.Emit4(43, tF, cF25,    0x40200000u);
+        b.Emit4(43, tF, cFInvGam, 0x3EE8BA2Eu); // 1/2.2
+        uint cV3Zero = b.NewId(); b.Emit6(44, tV3, cV3Zero, cF0, cF0, cF0);
+        uint cV3Up   = b.NewId(); b.Emit6(44, tV3, cV3Up,   cF0, cF1, cF0);
+        uint cV3One  = b.NewId(); b.Emit6(44, tV3, cV3One,  cF1, cF1, cF1);
+        uint cV3Gam  = b.NewId(); b.Emit6(44, tV3, cV3Gam,  cFInvGam, cFInvGam, cFInvGam);
+
+        b.Emit4(59, tPtrUbo, vUbo, 2u);
+        b.Emit4(59, tPtrSsbo, vTris, 2u);
+        b.Emit4(59, tPtrImg16, vIrr, 0u);
+        b.Emit4(59, tPtrImg16, vDist, 0u);
+        b.Emit4(59, tPtrImg8, vOut, 0u);
+        b.Emit4(59, tPtrInUV3, vGid, 1u);
+
+        b.Emit5(54, tVoid, fnMain, 0u, tFn);
+        uint lblEntry = b.NewId(); b.Emit2(248, lblEntry);
+
+        uint vLoopI = b.NewId(); b.Emit4(59, tPtrFnU, vLoopI, 7u);
+        uint vBestT = b.NewId(); b.Emit4(59, tPtrFnF, vBestT, 7u);
+        uint vBestN = b.NewId(); b.Emit4(59, tPtrFnV3, vBestN, 7u);
+        uint vBestA = b.NewId(); b.Emit4(59, tPtrFnV3, vBestA, 7u);
+        uint vHit   = b.NewId(); b.Emit4(59, tPtrFnB, vHit, 7u);
+        uint vShad  = b.NewId(); b.Emit4(59, tPtrFnB, vShad, 7u);
+        uint vCol   = b.NewId(); b.Emit4(59, tPtrFnV3, vCol, 7u);
+
+        uint pX = b.NewId(); b.Emit5(65, tPtrInU, pX, vGid, cU0);
+        uint pY = b.NewId(); b.Emit5(65, tPtrInU, pY, vGid, cU1);
+        uint gx = Load(b, tU, pX); uint gy = Load(b, tU, pY);
+
+        uint u0 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU0);
+        uint u1 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU1);
+        uint u2 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU2);
+        uint u3 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU3);
+        uint u4 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU4);
+        uint u5 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU5);
+        uint u6 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU6);
+        uint u8 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU8);
+        uint u9 = UboVec4(b, tPtrUboV4, tV4, vUbo, cU9);
+
+        uint tcU = b.NewId(); b.Emit4(109, tU, tcU, Comp(b, tF, u9, 0u));
+        uint pwF = Comp(b, tF, u9, 1u); uint phF = Comp(b, tF, u9, 2u);
+        uint pwU = b.NewId(); b.Emit4(109, tU, pwU, pwF);
+        uint phU = b.NewId(); b.Emit4(109, tU, phU, phF);
+        uint oob = OrB(b, tBool, UGe(b, tBool, gx, pwU), UGe(b, tBool, gy, phU));
+        uint lblRet = b.NewId(); uint lblBody = b.NewId();
+        b.Emit3(247, lblRet, 0u);
+        b.Emit4(250, oob, lblRet, lblBody);
+
+        b.Emit2(248, lblBody);
+        uint camPos = Swiz3(b, tV3, u5);
+        uint fovY = Comp(b, tF, u5, 3u);
+        uint camTgt = Swiz3(b, tV3, u6);
+        uint indOnly = Comp(b, tF, u6, 3u);
+        uint maxD = Comp(b, tF, u1, 3u);
+        uint maxD2 = FMul(b, tF, maxD, cF2);
+
+        uint fwd = Norm3(b, glsl, tV3, Sub3(b, tV3, camTgt, camPos));
+        uint right = Norm3(b, glsl, tV3, Cross3(b, glsl, tV3, fwd, cV3Up));
+        uint up = Cross3(b, glsl, tV3, right, fwd);
+        uint th = Ext1(b, glsl, tF, 15u, FMul(b, tF, fovY, cF05)); // Tan
+        uint aspect = FDiv(b, tF, pwF, Ext2(b, glsl, tF, 40u, phF, cF1));
+        uint gxf = b.NewId(); b.Emit4(112, tF, gxf, gx);
+        uint gyf = b.NewId(); b.Emit4(112, tF, gyf, gy);
+        uint ndcX = FSub(b, tF, FMul(b, tF, FDiv(b, tF, FAdd(b, tF, gxf, cF05), pwF), cF2), cF1);
+        uint ndcY = FSub(b, tF, cF1, FMul(b, tF, FDiv(b, tF, FAdd(b, tF, gyf, cF05), phF), cF2));
+        uint rd = Norm3(b, glsl, tV3, Add3(b, tV3, Add3(b, tV3, fwd, Scale3(b, tV3, right, FMul(b, tF, FMul(b, tF, ndcX, aspect), th))), Scale3(b, tV3, up, FMul(b, tF, ndcY, th))));
+
+        b.Emit3(62, vLoopI, cU0);
+        b.Emit3(62, vBestT, maxD2);
+        b.Emit3(62, vBestN, cV3Up);
+        b.Emit3(62, vBestA, cV3Zero);
+        b.Emit3(62, vHit, cFalse);
+        b.Emit3(62, vCol, Swiz3(b, tV3, u4));
+
+        // Primary camera ray loop
+        uint lblH = b.NewId(); uint lblB = b.NewId(); uint lblC = b.NewId(); uint lblE = b.NewId();
+        b.Emit2(249, lblH);
+        b.Emit2(248, lblH);
+        uint curI = Load(b, tU, vLoopI);
+        uint cond = b.NewId(); b.Emit5(176, tBool, cond, curI, tcU);
+        b.Emit4(246, lblE, lblC, 0u);
+        b.Emit4(250, cond, lblB, lblE);
+
+        b.Emit2(248, lblB);
+        uint base4 = MulU(b, tU, curI, cU4);
+        uint pv0 = b.NewId(); b.Emit6(65, tPtrSsboV4, pv0, vTris, cU0, base4);
+        uint pv1 = b.NewId(); b.Emit6(65, tPtrSsboV4, pv1, vTris, cU0, AddU(b, tU, base4, cU1));
+        uint pv2 = b.NewId(); b.Emit6(65, tPtrSsboV4, pv2, vTris, cU0, AddU(b, tU, base4, cU2));
+        uint pv3 = b.NewId(); b.Emit6(65, tPtrSsboV4, pv3, vTris, cU0, AddU(b, tU, base4, cU3));
+        uint tv0 = Swiz3(b, tV3, Load(b, tV4, pv0));
+        uint tv1 = Swiz3(b, tV3, Load(b, tV4, pv1));
+        uint tv2 = Swiz3(b, tV3, Load(b, tV4, pv2));
+        uint tAlb = Swiz3(b, tV3, Load(b, tV4, pv3));
+        uint e1 = Sub3(b, tV3, tv1, tv0);
+        uint e2 = Sub3(b, tV3, tv2, tv0);
+        uint pv = Cross3(b, glsl, tV3, rd, e2);
+        uint det = Dot3(b, tF, e1, pv);
+        uint okDet = b.NewId(); b.Emit5(182, tBool, okDet, Ext1(b, glsl, tF, 4u, det), cFEps);
+        uint lblT1 = b.NewId(); uint lblTM = b.NewId();
+        b.Emit3(247, lblTM, 0u);
+        b.Emit4(250, okDet, lblT1, lblTM);
+
+        b.Emit2(248, lblT1);
+        uint invD = FDiv(b, tF, cF1, det);
+        uint sv = Sub3(b, tV3, camPos, tv0);
+        uint bu = FMul(b, tF, Dot3(b, tF, sv, pv), invD);
+        uint qv = Cross3(b, glsl, tV3, sv, e1);
+        uint bv = FMul(b, tF, Dot3(b, tF, rd, qv), invD);
+        uint bt = FMul(b, tF, Dot3(b, tF, e2, qv), invD);
+        uint a1 = AndB(b, tBool, FGe(b, tBool, bu, cF0), FGe(b, tBool, bv, cF0));
+        uint a2 = AndB(b, tBool, a1, FLe(b, tBool, FAdd(b, tF, bu, bv), cF1));
+        uint a3 = AndB(b, tBool, a2, FGt(b, tBool, bt, cFTMin));
+        uint a4 = AndB(b, tBool, a3, FLt(b, tBool, bt, Load(b, tF, vBestT)));
+        uint lblHB = b.NewId(); uint lblHM = b.NewId();
+        b.Emit3(247, lblHM, 0u);
+        b.Emit4(250, a4, lblHB, lblHM);
+
+        b.Emit2(248, lblHB);
+        uint gn = Norm3(b, glsl, tV3, Cross3(b, glsl, tV3, e1, e2));
+        uint isBk = FGt(b, tBool, Dot3(b, tF, gn, rd), cF0);
+        uint negGn = b.NewId(); b.Emit4(127, tV3, negGn, gn);
+        b.Emit3(62, vBestT, bt);
+        b.Emit3(62, vBestN, Select(b, tV3, isBk, negGn, gn));
+        b.Emit3(62, vBestA, tAlb);
+        b.Emit3(62, vHit, cTrue);
+        b.Emit2(249, lblHM);
+        b.Emit2(248, lblHM);
+        b.Emit2(249, lblTM);
+        b.Emit2(248, lblTM);
+        b.Emit2(249, lblC);
+
+        b.Emit2(248, lblC);
+        b.Emit3(62, vLoopI, AddU(b, tU, curI, cU1));
+        b.Emit2(249, lblH);
+
+        b.Emit2(248, lblE);
+        uint lblSh = b.NewId(); uint lblTone = b.NewId();
+        b.Emit3(247, lblTone, 0u);
+        b.Emit4(250, Load(b, tBool, vHit), lblSh, lblTone);
+
+        b.Emit2(248, lblSh);
+        uint hp = Add3(b, tV3, camPos, Scale3(b, tV3, rd, Load(b, tF, vBestT)));
+        uint hitN = Load(b, tV3, vBestN);
+        uint hitA = Load(b, tV3, vBestA);
+        uint lDir = Norm3(b, glsl, tV3, Swiz3(b, tV3, u2));
+        uint lCol = Swiz3(b, tV3, u3);
+        uint indStr = Comp(b, tF, u3, 3u);
+        uint ndl = Ext3(b, glsl, tF, 43u, Dot3(b, tF, hitN, lDir), cF0, cF1);
+
+        // Nearest probe irradiance + distance lookup from DDGI volume
+        uint origin = Swiz3(b, tV3, u0);
+        uint spacing = Swiz3(b, tV3, u1);
+        uint bias = Comp(b, tF, u0, 3u);
+        uint biased = Add3(b, tV3, hp, Scale3(b, tV3, hitN, bias));
+        uint rel = b.NewId(); b.Emit5(136, tV3, rel, Sub3(b, tV3, biased, origin), Ext2(b, glsl, tV3, 40u, spacing, cV3Zero));
+        uint cxI = b.NewId(); b.Emit4(110, tI, cxI, Comp(b, tF, u8, 0u));
+        uint cyI = b.NewId(); b.Emit4(110, tI, cyI, Comp(b, tF, u8, 1u));
+        uint czI = b.NewId(); b.Emit4(110, tI, czI, Comp(b, tF, u8, 2u));
+        uint rxI = Ext3(b, glsl, tI, 44u, FToS(b, tI, Comp(b, tF, rel, 0u)), cI0, SubI(b, tI, cxI, cI1));
+        uint ryI = Ext3(b, glsl, tI, 44u, FToS(b, tI, Comp(b, tF, rel, 1u)), cI0, SubI(b, tI, cyI, cI1));
+        uint rzI = Ext3(b, glsl, tI, 44u, FToS(b, tI, Comp(b, tF, rel, 2u)), cI0, SubI(b, tI, czI, cI1));
+        uint txI = AddI(b, tI, MulI(b, tI, rzI, cxI), rxI);
+        uint icX = AddI(b, tI, MulI(b, tI, txI, cI8), cI4);
+        uint icY = AddI(b, tI, MulI(b, tI, ryI, cI8), cI4);
+        uint iCoord = b.NewId(); b.Emit5(80, tIV2, iCoord, icX, icY);
+        uint irrSample = Swiz3(b, tV3, ImageRead(b, tV4, Load(b, tImg16, vIrr), iCoord));
+
+        uint direct = Scale3(b, tV3, Mul3(b, tV3, hitA, lCol), ndl);
+        uint indirect = Scale3(b, tV3, Mul3(b, tV3, hitA, irrSample), indStr);
+        uint emissive = Scale3(b, tV3, Ext2(b, glsl, tV3, 40u, Sub3(b, tV3, hitA, cV3One), cV3Zero), cF25);
+        uint combined = Add3(b, tV3, Add3(b, tV3, direct, indirect), emissive);
+        uint useInd = FGt(b, tBool, indOnly, cF05);
+        b.Emit3(62, vCol, Select(b, tV3, useInd, indirect, combined));
+        b.Emit2(249, lblTone);
+
+        b.Emit2(248, lblTone);
+        uint expVal = Comp(b, tF, u4, 3u);
+        uint mapped = Scale3(b, tV3, Load(b, tV3, vCol), expVal);
+        uint reinhard = b.NewId(); b.Emit5(136, tV3, reinhard, mapped, Add3(b, tV3, mapped, cV3One));
+        uint clamped = Ext3(b, glsl, tV3, 43u, reinhard, cV3Zero, cV3One);
+        uint gamma = Ext2(b, glsl, tV3, 26u, clamped, cV3Gam);
+        uint outCoord = b.NewId(); b.Emit5(80, tIV2, outCoord, Bitcast(b, tI, gx), Bitcast(b, tI, gy));
+        uint out4 = Vec4(b, tV4, Comp(b, tF, gamma, 0u), Comp(b, tF, gamma, 1u), Comp(b, tF, gamma, 2u), cF1);
+        b.Emit4(99, Load(b, tImg8, vOut), outCoord, out4);
+        b.Emit2(249, lblRet);
+
+        b.Emit2(248, lblRet);
+        b.Emit1(253);
+        b.Emit1(56);
+        return b.Finish();
+    }
+}
