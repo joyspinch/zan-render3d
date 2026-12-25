@@ -171,6 +171,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     private VulkanVectorPath2D vkVector2D;
     private VulkanRayTracing3D vkRayTracing;
     private VulkanDdgi3D vkDdgi;
+    private VulkanTransientHeap3D vkTransientHeap;
     private bool enableRtDenoiser = true;
     private D3D12SvgfConfig3D rtDenoiserConfig;
 
@@ -196,6 +197,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     private MetalVectorPath2D mtlVector2D;
     private MetalRayTracing3D mtlRayTracing;
     private MetalDdgi3D mtlDdgi;
+    private MetalTransientHeap3D mtlTransientHeap;
     private MetalAsyncCopyQueue3D mtlAsyncCopy;
     private MetalFrameRing3D mtlRing;
     private MetalGpuProfiler3D mtlProfiler;
@@ -275,7 +277,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
     public MetalRayTracing3D MetalRayTracing { get { return this.mtlRayTracing; } }
     public bool EnableRayTracingDenoiser { get { return this.enableRtDenoiser; } set { this.enableRtDenoiser = value; } }
     public D3D12SvgfConfig3D RayTracingDenoiserConfig { get { return this.rtDenoiserConfig; } set { this.rtDenoiserConfig = value; } }
-    public bool RayTracingDenoiserReady { get { return this.d3dSvgf != null && this.d3dSvgf.IsReady; } }
+    public bool RayTracingDenoiserReady { get { return (this.d3dSvgf != null && this.d3dSvgf.IsReady) || (this.vkSvgf != null && this.vkSvgf.IsReady) || (this.mtlSvgf != null && this.mtlSvgf.IsReady); } }
     public bool DdgiReady { get { return (this.d3dDdgi != null && this.d3dDdgi.IsReady) || (this.vkDdgi != null && this.vkDdgi.IsReady) || (this.mtlDdgi != null && this.mtlDdgi.IsReady); } }
     public bool DdgiHardwareDxr11 { get { return this.d3dDdgi != null && this.d3dDdgi.UsingHardwareDxr11; } }
     public bool DdgiHardwareSupported { get { return (this.d3dDdgi != null && this.d3dDdgi.UsingHardwareDxr11) || (this.vkDdgi != null && this.vkDdgi.SupportsHardwareRayTracing) || (this.mtlDdgi != null && this.mtlDdgi.SupportsHardwareRayTracing); } }
@@ -335,8 +337,26 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
             return false;
         }
     }
-    public long SharedTransientHeapBytes { get { return this.d3dTransientHeap != null && this.d3dTransientHeap.IsReady ? (long)this.d3dTransientHeap.HeapBytes : 0L; } }
-    public int SharedTransientAliasedCount { get { return this.d3dTransientHeap != null && this.d3dTransientHeap.IsReady ? this.d3dTransientHeap.AliasedResourceCount : 0; } }
+    public bool SharedTransientHeapReady { get { return (this.d3dTransientHeap != null && this.d3dTransientHeap.IsReady) || (this.vkTransientHeap != null && this.vkTransientHeap.IsReady) || (this.mtlTransientHeap != null && this.mtlTransientHeap.IsReady); } }
+    public D3D12TransientHeap3D D3D12TransientHeap { get { return this.d3dTransientHeap; } }
+    public VulkanTransientHeap3D VulkanTransientHeap { get { return this.vkTransientHeap; } }
+    public MetalTransientHeap3D MetalTransientHeap { get { return this.mtlTransientHeap; } }
+    public long SharedTransientHeapBytes {
+        get {
+            if (this.d3dTransientHeap != null && this.d3dTransientHeap.IsReady) { return (long)this.d3dTransientHeap.HeapBytes; }
+            if (this.vkTransientHeap != null && this.vkTransientHeap.IsReady) { return (long)this.vkTransientHeap.HeapBytes; }
+            if (this.mtlTransientHeap != null && this.mtlTransientHeap.IsReady) { return (long)this.mtlTransientHeap.HeapBytes; }
+            return 0L;
+        }
+    }
+    public int SharedTransientAliasedCount {
+        get {
+            if (this.d3dTransientHeap != null && this.d3dTransientHeap.IsReady) { return this.d3dTransientHeap.AliasedResourceCount; }
+            if (this.vkTransientHeap != null && this.vkTransientHeap.IsReady) { return this.vkTransientHeap.AliasedResourceCount; }
+            if (this.mtlTransientHeap != null && this.mtlTransientHeap.IsReady) { return this.mtlTransientHeap.AliasedResourceCount; }
+            return 0;
+        }
+    }
     public double LastGpuFrameMs {
         get {
             if (this.d3dProfiler != null && this.d3dProfiler.IsReady) { return this.d3dProfiler.TotalGpuMs; }
@@ -844,6 +864,62 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
 #else
         return null;
 #endif
+    }
+
+    private VulkanTransientHeap3D EnsureVkTransientHeap(ulong sizeBytes, bool forRenderTargetOrDepth) {
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.vkTransientHeap != null && this.vkTransientHeap.IsReady) { return this.vkTransientHeap; }
+        if (this.vkDev == null || !this.vkDev.IsReady) { return null; }
+        VulkanTransientHeap3D th = new VulkanTransientHeap3D(this.vkDev);
+        ulong need = sizeBytes > 0UL ? sizeBytes : VulkanTransientHeap3D.EstimateTex2DBytes(this.width, this.height, VulkanTransientHeap3D.VkFormatR8G8B8A8Unorm);
+        if (need == 0UL || !th.Initialize(need, forRenderTargetOrDepth)) { th.Dispose(); return null; }
+        this.vkTransientHeap = th;
+        return th;
+#else
+        return null;
+#endif
+    }
+
+    private MetalTransientHeap3D EnsureMtlTransientHeap(ulong sizeBytes, bool forRenderTargetOrDepth) {
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.mtlTransientHeap != null && this.mtlTransientHeap.IsReady) { return this.mtlTransientHeap; }
+        if (this.mtlDev == null || !this.mtlDev.IsReady) { return null; }
+        MetalTransientHeap3D th = new MetalTransientHeap3D(this.mtlDev);
+        ulong need = sizeBytes > 0UL ? sizeBytes : MetalTransientHeap3D.EstimateTex2DBytes(this.width, this.height, MetalTransientHeap3D.MtlPixelFormatRgba8Unorm);
+        if (need == 0UL || !th.Initialize(need, forRenderTargetOrDepth)) { th.Dispose(); return null; }
+        this.mtlTransientHeap = th;
+        return th;
+#else
+        return null;
+#endif
+    }
+
+    // 按需启用三后端(D3D12 / Vulkan / Apple Metal)共享瞬态显存别名堆。
+    public bool EnableSharedTransientHeap(ulong sizeBytes, bool forRenderTargetOrDepth) {
+        if (!this.ready) { return false; }
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null) {
+            if (sizeBytes > 0UL) {
+                if (this.d3dTransientHeap != null) { this.d3dTransientHeap.Dispose(); this.d3dTransientHeap = null; }
+                D3D12TransientHeap3D th = new D3D12TransientHeap3D(this.d3dDev);
+                if (!th.Initialize(sizeBytes, forRenderTargetOrDepth)) { th.Dispose(); return false; }
+                this.d3dTransientHeap = th;
+                return true;
+            }
+            return this.EnsureD3dTransientHeap() != null;
+        }
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null) {
+            return this.EnsureVkTransientHeap(sizeBytes, forRenderTargetOrDepth) != null;
+        }
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null) {
+            return this.EnsureMtlTransientHeap(sizeBytes, forRenderTargetOrDepth) != null;
+        }
+#endif
+        return false;
     }
 
     private bool EnsureD3dSsao() {
@@ -2634,6 +2710,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.vkShadow != null) { this.vkShadow.Dispose(); this.vkShadow = null; }
 #endif
 #if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.vkTransientHeap != null) { this.vkTransientHeap.Dispose(); this.vkTransientHeap = null; }
         if (this.vkDev != null) { this.vkDev.Dispose(); this.vkDev = null; }
 #endif
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
@@ -2737,6 +2814,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.mtlShadow != null) { this.mtlShadow.Dispose(); this.mtlShadow = null; }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.mtlTransientHeap != null) { this.mtlTransientHeap.Dispose(); this.mtlTransientHeap = null; }
         if (this.mtlDev != null) { this.mtlDev.Dispose(); this.mtlDev = null; }
 #endif
         if (this.softRaster != null) { this.softRaster.Dispose(); this.softRaster = null; }

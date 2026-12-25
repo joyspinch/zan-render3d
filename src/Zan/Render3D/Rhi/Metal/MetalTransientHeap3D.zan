@@ -1,0 +1,267 @@
+// MetalTransientHeap3D.zan: 原生 Apple Metal 共享瞬态显存别名堆（真 MTLHeap Placement / Automatic + makeAliasable，零 C 胶水）。
+//
+// 与 D3D12TransientHeap3D / VulkanTransientHeap3D 保持 1:1 契约齐平：
+//   - 单块 64 KiB 页对齐的 MTLStorageModePrivate 私有 MTLHeap 承载多张非重叠生命周期的瞬态 2D 纹理；
+//   - 优先使用 MTLHeapTypePlacement 显式偏移创建 MTLTexture，不支持时自动回落 MTLHeapTypeAutomatic + makeAliasable；
+//   - 支持跨平台 DXGI / RgTextureFormat3D 格式映射与确定性 Dispose 零泄漏释放。
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+public sealed class MetalTransientHeap3D : IDisposable {
+    public const ulong PlacementAlignBytes        = 65536UL;
+    public const ulong MtlPixelFormatRgba8Unorm   = 70UL;
+    public const ulong MtlPixelFormatRgba16Float  = 115UL;
+    public const ulong MtlPixelFormatR32Float     = 55UL;
+    public const ulong MtlPixelFormatDepth32Float = 252UL;
+    public const ulong MtlPixelFormatRg11B10Float = 92UL;
+
+    public const ulong MtlTexUsageShaderRead   = 1UL;
+    public const ulong MtlTexUsageShaderWrite  = 2UL;
+    public const ulong MtlTexUsageRenderTarget = 4UL;
+
+    private const ulong MtlHeapTypeAutomatic         = 0UL;
+    private const ulong MtlHeapTypePlacement         = 1UL;
+    private const ulong MtlStorageModePrivate        = 2UL;
+    private const ulong MtlHazardTrackingModeTracked = 2UL;
+
+    private MetalDevice3D mtl;
+    private nint heapObj;
+    private ulong heapBytes;
+    private bool usingPlacementHeap;
+    private bool forRtDs;
+    private bool ready;
+    private List<nint> aliasedTextures;
+
+#if (MACOS || IOS) && ARM64
+    private static bool objcReady;
+    private static nint fnSend;
+    private static nint fnGetClass;
+    private static nint fnSelReg;
+    private static nint fnPoolPush;
+    private static nint fnPoolPop;
+    private static nint clsHeapDesc;
+    private static nint clsTexDesc;
+    private static nint selAlloc;
+    private static nint selInit;
+    private static nint selRelease;
+    private static nint selSetType;
+    private static nint selSetStorageMode;
+    private static nint selSetHazardTrackingMode;
+    private static nint selSetSize;
+    private static nint selNewHeapWithDesc;
+    private static nint selTex2dDesc;
+    private static nint selSetUsage;
+    private static nint selNewTexWithDescOffset;
+    private static nint selNewTexWithDesc;
+    private static nint selMakeAliasable;
+
+    private static nint RegSel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.Invoke<nint>(fnSelReg, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint GetCls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.Invoke<nint>(fnGetClass, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static bool EnsureObjC() {
+        if (objcReady) { return fnSend != (nint)0 && clsHeapDesc != (nint)0 && clsTexDesc != (nint)0; }
+        objcReady = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objc == (nint)0) { return false; }
+        fnSend = Interop.Symbol(objc, "objc_msgSend");
+        fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnSend == (nint)0 || fnGetClass == (nint)0 || fnSelReg == (nint)0) { return false; }
+        clsHeapDesc = GetCls("MTLHeapDescriptor");
+        clsTexDesc = GetCls("MTLTextureDescriptor");
+        selAlloc = RegSel("alloc");
+        selInit = RegSel("init");
+        selRelease = RegSel("release");
+        selSetType = RegSel("setType:");
+        selSetStorageMode = RegSel("setStorageMode:");
+        selSetHazardTrackingMode = RegSel("setHazardTrackingMode:");
+        selSetSize = RegSel("setSize:");
+        selNewHeapWithDesc = RegSel("newHeapWithDescriptor:");
+        selTex2dDesc = RegSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
+        selSetUsage = RegSel("setUsage:");
+        selNewTexWithDescOffset = RegSel("newTextureWithDescriptor:offset:");
+        selNewTexWithDesc = RegSel("newTextureWithDescriptor:");
+        selMakeAliasable = RegSel("makeAliasable");
+        return clsHeapDesc != (nint)0 && clsTexDesc != (nint)0;
+    }
+#endif
+
+    public MetalTransientHeap3D(MetalDevice3D device) {
+        this.mtl = device;
+        this.aliasedTextures = new List<nint>();
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public ulong HeapBytes { get { return this.heapBytes; } }
+    public int AliasedResourceCount { get { return this.aliasedTextures != null ? this.aliasedTextures.Count : 0; } }
+    public nint RawHeap { get { return this.heapObj; } }
+    public bool UsingPlacementHeap { get { return this.usingPlacementHeap; } }
+    public bool ForRenderTargetOrDepth { get { return this.forRtDs; } }
+
+    public static ulong Align64K(ulong size) {
+        if (size == 0UL) { return 0UL; }
+        return (size + 65535UL) & ~65535UL;
+    }
+
+    public static ulong MapDxgiFormatToMtl(uint dxgiFmt) {
+        if (dxgiFmt == 10u) { return MtlPixelFormatRgba16Float; }
+        if (dxgiFmt == 41u) { return MtlPixelFormatR32Float; }
+        if (dxgiFmt == 40u) { return MtlPixelFormatDepth32Float; }
+        if (dxgiFmt == 26u) { return MtlPixelFormatRg11B10Float; }
+        return MtlPixelFormatRgba8Unorm;
+    }
+
+    public static ulong MapRgFormatToMtl(RgTextureFormat3D fmt) {
+        if (fmt == RgTextureFormat3D.Rgba16Float)    { return MtlPixelFormatRgba16Float; }
+        if (fmt == RgTextureFormat3D.R32Float)       { return MtlPixelFormatR32Float; }
+        if (fmt == RgTextureFormat3D.D32Float)       { return MtlPixelFormatDepth32Float; }
+        if (fmt == RgTextureFormat3D.R11G11B10Float) { return MtlPixelFormatRg11B10Float; }
+        return MtlPixelFormatRgba8Unorm;
+    }
+
+    public static ulong ComputeUsageFlags(bool forRenderTargetOrDepth, bool isDepth) {
+        if (isDepth) { return MtlTexUsageRenderTarget | MtlTexUsageShaderRead; }
+        if (forRenderTargetOrDepth) { return MtlTexUsageRenderTarget | MtlTexUsageShaderRead | MtlTexUsageShaderWrite; }
+        return MtlTexUsageShaderRead | MtlTexUsageShaderWrite;
+    }
+
+    public static ulong EstimateTex2DBytes(int width, int height, ulong mtlPixelFmt) {
+        if (width <= 0 || height <= 0) { return 0UL; }
+        ulong bpp = mtlPixelFmt == MtlPixelFormatRgba16Float ? 8UL : 4UL;
+        ulong raw = (ulong)width * (ulong)height * bpp;
+        return Align64K(raw);
+    }
+
+    public bool Initialize(ulong sizeBytes, bool forRenderTargetOrDepth) {
+#if (MACOS || IOS) && ARM64
+        if (this.mtl == null || !this.mtl.IsReady || sizeBytes == 0UL || !EnsureObjC()) {
+            return false;
+        }
+        this.Dispose();
+        ulong aligned = Align64K(sizeBytes);
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        try {
+            nint desc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsHeapDesc, selAlloc), selInit);
+            if (desc == (nint)0) { return false; }
+            try {
+                NativeMemory.InvokeVoid(fnSend, desc, selSetStorageMode, MtlStorageModePrivate);
+                NativeMemory.InvokeVoid(fnSend, desc, selSetHazardTrackingMode, MtlHazardTrackingModeTracked);
+                NativeMemory.InvokeVoid(fnSend, desc, selSetSize, aligned);
+                NativeMemory.InvokeVoid(fnSend, desc, selSetType, MtlHeapTypePlacement);
+                nint heap = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selNewHeapWithDesc, desc);
+                bool usedPlacement = heap != (nint)0;
+                if (heap == (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, desc, selSetType, MtlHeapTypeAutomatic);
+                    heap = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selNewHeapWithDesc, desc);
+                }
+                if (heap == (nint)0) { return false; }
+                this.heapObj = heap;
+                this.heapBytes = aligned;
+                this.usingPlacementHeap = usedPlacement;
+                this.forRtDs = forRenderTargetOrDepth;
+                this.ready = true;
+                return true;
+            } finally {
+                NativeMemory.InvokeVoid(fnSend, desc, selRelease);
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+#else
+        return false;
+#endif
+    }
+
+    public bool QueryTex2DAllocationInfo(int width, int height, ulong mtlPixelFmt, ulong usageFlags,
+                                         out ulong outSize, out ulong outAlign) {
+        outSize = 0UL; outAlign = PlacementAlignBytes;
+        if (width <= 0 || height <= 0 || this.mtl == null || !this.mtl.IsReady) {
+            return false;
+        }
+        ulong fmt = mtlPixelFmt != 0UL ? mtlPixelFmt : MtlPixelFormatRgba8Unorm;
+        ulong est = EstimateTex2DBytes(width, height, fmt);
+        if (est == 0UL) { return false; }
+        outAlign = PlacementAlignBytes;
+        outSize = est;
+        return usageFlags >= 0UL;
+    }
+
+    public nint CreateAliasedTex2D(int width, int height, ulong mtlPixelFmt, ulong usageFlags, ulong heapOffset) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.heapObj == (nint)0 || width <= 0 || height <= 0 || heapOffset >= this.heapBytes || !EnsureObjC()) {
+            return (nint)0;
+        }
+        ulong fmt = mtlPixelFmt != 0UL ? mtlPixelFmt : MtlPixelFormatRgba8Unorm;
+        ulong usage = usageFlags != 0UL ? usageFlags : ComputeUsageFlags(this.forRtDs, fmt == MtlPixelFormatDepth32Float);
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        try {
+            nint td = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2dDesc, fmt, (ulong)width, (ulong)height, (byte)0);
+            if (td == (nint)0) { return (nint)0; }
+            NativeMemory.InvokeVoid(fnSend, td, selSetStorageMode, MtlStorageModePrivate);
+            NativeMemory.InvokeVoid(fnSend, td, selSetUsage, usage);
+
+            nint tex = (nint)0;
+            if (this.usingPlacementHeap) {
+                tex = NativeMemory.Invoke<nint>(fnSend, this.heapObj, selNewTexWithDescOffset, td, heapOffset);
+            }
+            if (tex == (nint)0) {
+                tex = NativeMemory.Invoke<nint>(fnSend, this.heapObj, selNewTexWithDesc, td);
+                if (tex != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, tex, selMakeAliasable);
+                }
+            }
+            if (tex != (nint)0) {
+                this.aliasedTextures.Add(tex);
+            }
+            return tex;
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+#else
+        return (nint)0;
+#endif
+    }
+
+    public void Dispose() {
+        if (this.mtl != null && this.mtl.IsReady) { this.mtl.WaitIdle(); }
+#if (MACOS || IOS) && ARM64
+        if (objcReady && fnSend != (nint)0 && selRelease != (nint)0) {
+            if (this.aliasedTextures != null) {
+                for (int i = 0; i < this.aliasedTextures.Count; i = i + 1) {
+                    nint tex = this.aliasedTextures[i];
+                    if (tex != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, tex, selRelease);
+                    }
+                }
+            }
+            if (this.heapObj != (nint)0) {
+                NativeMemory.InvokeVoid(fnSend, this.heapObj, selRelease);
+            }
+        }
+#endif
+        if (this.aliasedTextures != null) { this.aliasedTextures.Clear(); }
+        this.heapObj = (nint)0;
+        this.heapBytes = 0UL;
+        this.usingPlacementHeap = false;
+        this.forRtDs = false;
+        this.ready = false;
+    }
+}

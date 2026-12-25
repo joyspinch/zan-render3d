@@ -1,0 +1,124 @@
+// render3d_cross_platform_transient_heap.zan: 三后端(D3D12 / Vulkan / Apple Metal)共享瞬态显存别名堆跨平台一致性回归测试。
+// 验证：
+//   1. VulkanTransientHeap3D / MetalTransientHeap3D 64 KiB 页对齐、DXGI/RG 格式映射、Usage 标志与纹理字节估算契约；
+//   2. 空设备 / 非法参数安全拒绝与幂等 Dispose 零泄漏；
+//   3. UniversalMasterRenderer3D 统一共享瞬态堆入口（EnableSharedTransientHeap / SharedTransientHeapReady / SharedTransientHeapBytes / SharedTransientAliasedCount）与 RayTracingDenoiserReady 三后端属性契约；
+//   4. 宿主具备可用 Vulkan 设备时实机验证 VulkanTransientHeap3D 查询、创建与同偏移别名绑定（AliasedResourceCount == 2）。
+
+using System;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Universal;
+using Zan.Render3D.Rhi.Vulkan;
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.D3D12;
+#endif
+
+namespace Render3DCrossPlatformTransientHeapTest;
+
+public static class Program {
+    private static int fails = 0;
+
+    private static void Check(bool ok, string name) {
+        if (!ok) {
+            fails = fails + 1;
+            Console.WriteLine("FAIL " + name);
+        }
+    }
+
+    public static int Main() {
+        // 1) 64 KiB 对齐与跨后端格式/Usage/尺寸估算契约
+        Check(VulkanTransientHeap3D.PlacementAlignBytes == 65536UL
+              && MetalTransientHeap3D.PlacementAlignBytes == 65536UL, "align-const");
+        Check(VulkanTransientHeap3D.Align64K(0UL) == 0UL
+              && VulkanTransientHeap3D.Align64K(1UL) == 65536UL
+              && VulkanTransientHeap3D.Align64K(65536UL) == 65536UL
+              && VulkanTransientHeap3D.Align64K(65537UL) == 131072UL, "vk-align64k");
+        Check(MetalTransientHeap3D.Align64K(0UL) == 0UL
+              && MetalTransientHeap3D.Align64K(1UL) == 65536UL
+              && MetalTransientHeap3D.Align64K(65536UL) == 65536UL
+              && MetalTransientHeap3D.Align64K(65537UL) == 131072UL, "mtl-align64k");
+
+        Check(VulkanTransientHeap3D.MapDxgiFormatToVk(28u) == VulkanTransientHeap3D.VkFormatR8G8B8A8Unorm
+              && VulkanTransientHeap3D.MapDxgiFormatToVk(10u) == VulkanTransientHeap3D.VkFormatR16G16B16A16Sfloat
+              && VulkanTransientHeap3D.MapDxgiFormatToVk(41u) == VulkanTransientHeap3D.VkFormatR32Sfloat
+              && VulkanTransientHeap3D.MapDxgiFormatToVk(40u) == VulkanTransientHeap3D.VkFormatD32Sfloat
+              && VulkanTransientHeap3D.MapDxgiFormatToVk(26u) == VulkanTransientHeap3D.VkFormatB10G11R11UfloatPack32, "vk-dxgi-fmt");
+        Check(MetalTransientHeap3D.MapDxgiFormatToMtl(28u) == MetalTransientHeap3D.MtlPixelFormatRgba8Unorm
+              && MetalTransientHeap3D.MapDxgiFormatToMtl(10u) == MetalTransientHeap3D.MtlPixelFormatRgba16Float
+              && MetalTransientHeap3D.MapDxgiFormatToMtl(41u) == MetalTransientHeap3D.MtlPixelFormatR32Float
+              && MetalTransientHeap3D.MapDxgiFormatToMtl(40u) == MetalTransientHeap3D.MtlPixelFormatDepth32Float
+              && MetalTransientHeap3D.MapDxgiFormatToMtl(26u) == MetalTransientHeap3D.MtlPixelFormatRg11B10Float, "mtl-dxgi-fmt");
+
+        Check(VulkanTransientHeap3D.MapRgFormatToVk(RgTextureFormat3D.Rgba16Float) == VulkanTransientHeap3D.VkFormatR16G16B16A16Sfloat
+              && MetalTransientHeap3D.MapRgFormatToMtl(RgTextureFormat3D.Rgba16Float) == MetalTransientHeap3D.MtlPixelFormatRgba16Float, "rg-fmt-parity");
+        Check(VulkanTransientHeap3D.ComputeUsageFlags(true, false) == VulkanTransientHeap3D.VkUsageColorRt
+              && VulkanTransientHeap3D.ComputeUsageFlags(false, false) == VulkanTransientHeap3D.VkUsageStorageSampled
+              && VulkanTransientHeap3D.ComputeUsageFlags(true, true) == VulkanTransientHeap3D.VkUsageDepth, "vk-usage");
+        Check(MetalTransientHeap3D.ComputeUsageFlags(true, false) == (MetalTransientHeap3D.MtlTexUsageRenderTarget | MetalTransientHeap3D.MtlTexUsageShaderRead | MetalTransientHeap3D.MtlTexUsageShaderWrite)
+              && MetalTransientHeap3D.ComputeUsageFlags(false, false) == (MetalTransientHeap3D.MtlTexUsageShaderRead | MetalTransientHeap3D.MtlTexUsageShaderWrite)
+              && MetalTransientHeap3D.ComputeUsageFlags(true, true) == (MetalTransientHeap3D.MtlTexUsageRenderTarget | MetalTransientHeap3D.MtlTexUsageShaderRead), "mtl-usage");
+        Check(VulkanTransientHeap3D.EstimateTex2DBytes(256, 256, VulkanTransientHeap3D.VkFormatR8G8B8A8Unorm) == 262144UL
+              && MetalTransientHeap3D.EstimateTex2DBytes(256, 256, MetalTransientHeap3D.MtlPixelFormatRgba8Unorm) == 262144UL
+              && VulkanTransientHeap3D.EstimateTex2DBytes(256, 256, VulkanTransientHeap3D.VkFormatR16G16B16A16Sfloat) == 524288UL
+              && MetalTransientHeap3D.EstimateTex2DBytes(256, 256, MetalTransientHeap3D.MtlPixelFormatRgba16Float) == 524288UL, "est-bytes");
+
+        // 2) 空设备安全拒绝 + 幂等 Dispose
+        VulkanTransientHeap3D vkNull = new VulkanTransientHeap3D(null);
+        ulong qSz = 0UL; ulong qAl = 0UL;
+        Check(!vkNull.IsReady && vkNull.HeapBytes == 0UL && vkNull.AliasedResourceCount == 0, "vk-null-init-state");
+        Check(!vkNull.Initialize(262144UL, false), "vk-null-reject-init");
+        Check(!vkNull.QueryTex2DAllocationInfo(256, 256, VulkanTransientHeap3D.VkFormatR8G8B8A8Unorm, 0u, out qSz, out qAl), "vk-null-reject-query");
+        Check(vkNull.CreateAliasedTex2D(256, 256, VulkanTransientHeap3D.VkFormatR8G8B8A8Unorm, 0u, 0UL) == 0UL, "vk-null-reject-create");
+        vkNull.Dispose();
+        vkNull.Dispose();
+
+        MetalTransientHeap3D mtlNull = new MetalTransientHeap3D(null);
+        Check(!mtlNull.IsReady && mtlNull.HeapBytes == 0UL && mtlNull.AliasedResourceCount == 0, "mtl-null-init-state");
+        Check(!mtlNull.Initialize(262144UL, false), "mtl-null-reject-init");
+        Check(!mtlNull.QueryTex2DAllocationInfo(256, 256, MetalTransientHeap3D.MtlPixelFormatRgba8Unorm, 0UL, out qSz, out qAl), "mtl-null-reject-query");
+        Check(mtlNull.CreateAliasedTex2D(256, 256, MetalTransientHeap3D.MtlPixelFormatRgba8Unorm, 0UL, 0UL) == (nint)0, "mtl-null-reject-create");
+        mtlNull.Dispose();
+        mtlNull.Dispose();
+
+        // 3) UniversalMasterRenderer3D 统一共享瞬态堆 API 与 Software 回落安全契约
+        UniversalMasterRenderer3D mr = new UniversalMasterRenderer3D();
+        Check(!mr.SharedTransientHeapReady && mr.SharedTransientHeapBytes == 0L && mr.SharedTransientAliasedCount == 0
+              && !mr.RayTracingDenoiserReady, "mr-uninit-state");
+        Check(mr.InitializeBackend(GpuBackendKind3D.Software, 160, 90, 0, 16, UniversalMasterRenderer3D.DeviceIndexAuto), "mr-sw-init");
+        Check(!mr.EnableSharedTransientHeap(262144UL, false) && !mr.SharedTransientHeapReady, "mr-sw-reject-heap");
+        Check(mr.VulkanTransientHeap == null && mr.MetalTransientHeap == null, "mr-sw-null-heaps");
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        Check(mr.D3D12TransientHeap == null, "mr-sw-null-d3d-heap");
+#endif
+        mr.Dispose();
+        mr.Dispose();
+
+        // 4) 宿主支持 Vulkan 时实机验证真 VkDeviceMemory 瞬态别名堆
+        VulkanDevice3D vkDev = new VulkanDevice3D();
+        try {
+            if (vkDev.Initialize()) {
+                VulkanTransientHeap3D vkTh = new VulkanTransientHeap3D(vkDev);
+                try {
+                    ulong vSz = 0UL; ulong vAl = 0UL;
+                    if (vkTh.QueryTex2DAllocationInfo(256, 256, VulkanTransientHeap3D.VkFormatR8G8B8A8Unorm, VulkanTransientHeap3D.VkUsageStorageSampled, out vSz, out vAl)
+                        && vkTh.Initialize(vSz, false)) {
+                        ulong img1 = vkTh.CreateAliasedTex2D(256, 256, VulkanTransientHeap3D.VkFormatR8G8B8A8Unorm, VulkanTransientHeap3D.VkUsageStorageSampled, 0UL);
+                        ulong img2 = vkTh.CreateAliasedTex2D(256, 256, VulkanTransientHeap3D.VkFormatR8G8B8A8Unorm, VulkanTransientHeap3D.VkUsageStorageSampled, 0UL);
+                        Check(img1 != 0UL && img2 != 0UL && vkTh.IsReady && vkTh.AliasedResourceCount == 2 && vkTh.HeapBytes >= vSz, "vk-live-alias");
+                    }
+                } finally {
+                    vkTh.Dispose();
+                }
+            }
+        } finally {
+            vkDev.Dispose();
+        }
+
+        if (fails == 0) {
+            Console.WriteLine("CROSS_PLATFORM_TRANSIENT_HEAP_OK");
+            return 0;
+        }
+        return 1;
+    }
+}

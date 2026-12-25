@@ -1027,24 +1027,27 @@ public static class Program {
 
         // Vulkan Triple Frame Ring + RayQuery 硬件探测（宿主支持 Vulkan 时）
         VulkanDevice3D vk = new VulkanDevice3D();
-        if (vk.Initialize()) {
-            VulkanFrameRing3D vring = new VulkanFrameRing3D(vk);
-            if (vring.Initialize(4096L)) {
-                for (int i = 0; i < 6; i = i + 1) {
-                    Check(vring.SubmitPipelined((int slot, nint cmd, long bufH) => { }), "s40-vk-ring-step");
+        try {
+            if (vk.Initialize()) {
+                VulkanFrameRing3D vring = new VulkanFrameRing3D(vk);
+                if (vring.Initialize(4096L)) {
+                    for (int i = 0; i < 6; i = i + 1) {
+                        Check(vring.SubmitPipelined((int slot, nint cmd, long bufH) => { }), "s40-vk-ring-step");
+                    }
+                    vring.FlushAll();
+                    Check(vring.SubmittedFrameCount == 6L, "s40-vk-ring-count");
                 }
-                vring.FlushAll();
-                Check(vring.SubmittedFrameCount == 6L, "s40-vk-ring-count");
+                vring.Dispose();
+                VulkanRayQuery3D vrq = new VulkanRayQuery3D(vk);
+                Check(vrq.Probe(), "s42-vk-rq-probe");
             }
-            vring.Dispose();
-            VulkanRayQuery3D vrq = new VulkanRayQuery3D(vk);
-            Check(vrq.Probe(), "s42-vk-rq-probe");
+        } finally {
             vk.Dispose();
         }
 
         // D3D12 S40 Triple Ring + S41 Froxel Volumetric/WBOIT + S42 DXR 1.1 / Compute RT
         D3D12Device3D d3d = new D3D12Device3D();
-        if (!d3d.Initialize()) { return; }
+        if (!d3d.Initialize()) { d3d.Dispose(); return; }
 
         // S40: Triple Frames-in-Flight 粒子管线
         D3D12ParticleSystem3D ps = new D3D12ParticleSystem3D(d3d);
@@ -1427,9 +1430,9 @@ public static class Program {
             for (int i = 0; i < depth.Length; i = i + 1) { depth[i] = zWall; }
             Check(culler.BuildHiZFromHostDepth(depth) && culler.HiZMipCount == 7, "lm2-vk-hiz-build");
 
-            int dNo; int vNo;
+            int dNo = 0; int vNo = 0;
             Check(culler.ExecuteCullAndCompact(vp, 0.0f, 0.0f, 0.0f, 30, false, 0.0005f, false, true) && culler.ReadbackStats(out dNo, out vNo), "lm2-vk-hiz-frustum");
-            int dYes; int vYes;
+            int dYes = 0; int vYes = 0;
             Check(culler.ExecuteCullAndCompact(vp, 0.0f, 0.0f, 0.0f, 30, true, 0.0005f, false, true) && culler.ReadbackStats(out dYes, out vYes), "lm2-vk-hiz-occ");
             Check(vNo == 20 && dNo == 2 && vYes == 5 && dYes == 1, "lm2-vk-hiz-counts");
         }

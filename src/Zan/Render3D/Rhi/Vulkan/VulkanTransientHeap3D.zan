@@ -1,0 +1,236 @@
+// VulkanTransientHeap3D.zan: 原生 Vulkan 共享瞬态显存别名堆（真 VkDeviceMemory + VK_IMAGE_CREATE_ALIAS_BIT 多纹理零重复分配，零 C 胶水）。
+//
+// 与 D3D12TransientHeap3D / MetalTransientHeap3D 保持 1:1 契约齐平：
+//   - 单块 64 KiB 对齐的 Device-Local VkDeviceMemory 承载多张非重叠生命周期的瞬态 2D 纹理；
+//   - 通过 vkGetImageMemoryRequirements 精确查询驱动对齐需求，并经 vkBindImageMemory 显式偏移别名绑定；
+//   - 支持跨平台 DXGI / RgTextureFormat3D 格式映射与确定性 Dispose 零泄漏释放。
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Vulkan;
+
+public sealed class VulkanTransientHeap3D : IDisposable {
+    public const ulong PlacementAlignBytes          = 65536UL;
+    public const uint VkFormatR8G8B8A8Unorm         = 37u;
+    public const uint VkFormatR16G16B16A16Sfloat    = 97u;
+    public const uint VkFormatR32Sfloat             = 100u;
+    public const uint VkFormatD32Sfloat             = 126u;
+    public const uint VkFormatB10G11R11UfloatPack32 = 122u;
+
+    public const uint VkUsageColorRt        = 0x1Fu; // TRANSFER_SRC | TRANSFER_DST | SAMPLED | STORAGE | COLOR_ATTACHMENT
+    public const uint VkUsageStorageSampled = 0x0Fu; // TRANSFER_SRC | TRANSFER_DST | SAMPLED | STORAGE
+    public const uint VkUsageDepth          = 0x27u; // TRANSFER_SRC | TRANSFER_DST | SAMPLED | DEPTH_STENCIL_ATTACHMENT
+
+    private const int VkSuccess = 0;
+    private const uint VkMemoryPropertyDeviceLocalBit = 1u;
+    private const uint VkImageCreateAliasBit = 0x0400u;
+
+    private VulkanDevice3D vk;
+    private ulong poolMem;
+    private ulong heapBytes;
+    private uint memoryTypeIndex;
+    private bool forRtDs;
+    private bool ready;
+    private List<ulong> aliasedImages;
+
+    public VulkanTransientHeap3D(VulkanDevice3D device) {
+        this.vk = device;
+        this.aliasedImages = new List<ulong>();
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public ulong HeapBytes { get { return this.heapBytes; } }
+    public int AliasedResourceCount { get { return this.aliasedImages != null ? this.aliasedImages.Count : 0; } }
+    public ulong RawMemory { get { return this.poolMem; } }
+    public bool ForRenderTargetOrDepth { get { return this.forRtDs; } }
+
+    public static ulong Align64K(ulong size) {
+        if (size == 0UL) { return 0UL; }
+        return (size + 65535UL) & ~65535UL;
+    }
+
+    public static uint MapDxgiFormatToVk(uint dxgiFmt) {
+        if (dxgiFmt == 10u) { return VkFormatR16G16B16A16Sfloat; }
+        if (dxgiFmt == 41u) { return VkFormatR32Sfloat; }
+        if (dxgiFmt == 40u) { return VkFormatD32Sfloat; }
+        if (dxgiFmt == 26u) { return VkFormatB10G11R11UfloatPack32; }
+        return VkFormatR8G8B8A8Unorm;
+    }
+
+    public static uint MapRgFormatToVk(RgTextureFormat3D fmt) {
+        if (fmt == RgTextureFormat3D.Rgba16Float)    { return VkFormatR16G16B16A16Sfloat; }
+        if (fmt == RgTextureFormat3D.R32Float)       { return VkFormatR32Sfloat; }
+        if (fmt == RgTextureFormat3D.D32Float)       { return VkFormatD32Sfloat; }
+        if (fmt == RgTextureFormat3D.R11G11B10Float) { return VkFormatB10G11R11UfloatPack32; }
+        return VkFormatR8G8B8A8Unorm;
+    }
+
+    public static uint ComputeUsageFlags(bool forRenderTargetOrDepth, bool isDepth) {
+        if (isDepth) { return VkUsageDepth; }
+        return forRenderTargetOrDepth ? VkUsageColorRt : VkUsageStorageSampled;
+    }
+
+    public static ulong EstimateTex2DBytes(int width, int height, uint vkFmt) {
+        if (width <= 0 || height <= 0) { return 0UL; }
+        ulong bpp = vkFmt == VkFormatR16G16B16A16Sfloat ? 8UL : 4UL;
+        ulong raw = (ulong)width * (ulong)height * bpp;
+        return Align64K(raw);
+    }
+
+    private ulong CreateRawAliasedImage(int width, int height, uint vkFmt, uint usageFlags) {
+        nint ci = NativeMemory.Alloc(88);
+        if (ci == (nint)0) { return 0UL; }
+        nint outImg = NativeMemory.Alloc(8);
+        if (outImg == (nint)0) { NativeMemory.Free(ci); return 0UL; }
+        try {
+            NativeMemory.Fill(ci, 0, 88);
+            NativeMemory.Write<uint>(ci + (nint)0, 14u); // VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO
+            NativeMemory.Write<uint>(ci + (nint)16, VkImageCreateAliasBit);
+            NativeMemory.Write<uint>(ci + (nint)20, 1u); // VK_IMAGE_TYPE_2D
+            NativeMemory.Write<uint>(ci + (nint)24, vkFmt);
+            NativeMemory.Write<uint>(ci + (nint)28, (uint)width);
+            NativeMemory.Write<uint>(ci + (nint)32, (uint)height);
+            NativeMemory.Write<uint>(ci + (nint)36, 1u); // depth
+            NativeMemory.Write<uint>(ci + (nint)40, 1u); // mipLevels
+            NativeMemory.Write<uint>(ci + (nint)44, 1u); // arrayLayers
+            NativeMemory.Write<uint>(ci + (nint)48, 1u); // samples
+            NativeMemory.Write<uint>(ci + (nint)52, 0u); // VK_IMAGE_TILING_OPTIMAL
+            NativeMemory.Write<uint>(ci + (nint)56, usageFlags);
+            NativeMemory.Write<uint>(ci + (nint)60, 0u); // VK_SHARING_MODE_EXCLUSIVE
+            NativeMemory.Write<uint>(ci + (nint)84, 0u); // VK_IMAGE_LAYOUT_UNDEFINED
+            NativeMemory.Write<ulong>(outImg, 0UL);
+            int rc = NativeMemory.Invoke<int>(this.vk.FnCreateImage, this.vk.RawDevice, ci, (nint)0, outImg);
+            return rc == VkSuccess ? NativeMemory.Read<ulong>(outImg) : 0UL;
+        } finally {
+            NativeMemory.Free(outImg);
+            NativeMemory.Free(ci);
+        }
+    }
+
+    private bool QueryImageMemReq(ulong img, out ulong outSize, out ulong outAlign, out uint outTypeBits) {
+        outSize = 0UL; outAlign = PlacementAlignBytes; outTypeBits = 0u;
+        if (img == 0UL || this.vk == null || !this.vk.IsReady) { return false; }
+        nint req = NativeMemory.Alloc(24);
+        if (req == (nint)0) { return false; }
+        try {
+            NativeMemory.Fill(req, 0, 24);
+            NativeMemory.InvokeVoid(this.vk.FnGetImageMemReq, this.vk.RawDevice, img, req);
+            outSize = NativeMemory.Read<ulong>(req + (nint)0);
+            outAlign = NativeMemory.Read<ulong>(req + (nint)8);
+            outTypeBits = NativeMemory.Read<uint>(req + (nint)16);
+            if (outAlign < PlacementAlignBytes) { outAlign = PlacementAlignBytes; }
+            return outSize > 0UL;
+        } finally {
+            NativeMemory.Free(req);
+        }
+    }
+
+    public bool Initialize(ulong sizeBytes, bool forRenderTargetOrDepth) {
+        if (this.vk == null || !this.vk.IsReady || !this.vk.HasComputeImageProcs || sizeBytes == 0UL) {
+            return false;
+        }
+        this.Dispose();
+        ulong aligned = Align64K(sizeBytes);
+        uint probeUsage = forRenderTargetOrDepth ? VkUsageColorRt : VkUsageStorageSampled;
+        ulong probeImg = this.CreateRawAliasedImage(64, 64, VkFormatR8G8B8A8Unorm, probeUsage);
+        if (probeImg == 0UL) { return false; }
+        ulong pSz; ulong pAl; uint typeBits;
+        bool qOk = this.QueryImageMemReq(probeImg, out pSz, out pAl, out typeBits);
+        NativeMemory.InvokeVoid(this.vk.FnDestroyImage, this.vk.RawDevice, probeImg, (nint)0);
+        if (!qOk || typeBits == 0u) { return false; }
+
+        int memIdx = this.vk.FindMemoryTypeIndex(typeBits, VkMemoryPropertyDeviceLocalBit);
+        if (memIdx < 0) { memIdx = this.vk.FindMemoryTypeIndex(typeBits, 0u); }
+        if (memIdx < 0) { return false; }
+
+        nint ai = NativeMemory.Alloc(32);
+        if (ai == (nint)0) { return false; }
+        nint outMem = NativeMemory.Alloc(8);
+        if (outMem == (nint)0) { NativeMemory.Free(ai); return false; }
+        try {
+            NativeMemory.Fill(ai, 0, 32);
+            NativeMemory.Write<uint>(ai + (nint)0, 5u); // VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
+            NativeMemory.Write<ulong>(ai + (nint)16, aligned);
+            NativeMemory.Write<uint>(ai + (nint)24, (uint)memIdx);
+            NativeMemory.Write<ulong>(outMem, 0UL);
+            int rc = NativeMemory.Invoke<int>(this.vk.FnAllocateMemory, this.vk.RawDevice, ai, (nint)0, outMem);
+            if (rc != VkSuccess) { return false; }
+            this.poolMem = NativeMemory.Read<ulong>(outMem);
+            if (this.poolMem == 0UL) { return false; }
+            this.heapBytes = aligned;
+            this.memoryTypeIndex = (uint)memIdx;
+            this.forRtDs = forRenderTargetOrDepth;
+            this.ready = true;
+            return true;
+        } finally {
+            NativeMemory.Free(outMem);
+            NativeMemory.Free(ai);
+        }
+    }
+
+    public bool QueryTex2DAllocationInfo(int width, int height, uint vkFmt, uint usageFlags,
+                                         out ulong outSize, out ulong outAlign) {
+        outSize = 0UL; outAlign = PlacementAlignBytes;
+        if (width <= 0 || height <= 0 || this.vk == null || !this.vk.IsReady || !this.vk.HasComputeImageProcs) {
+            return false;
+        }
+        uint u = usageFlags != 0u ? usageFlags : (this.forRtDs ? VkUsageColorRt : VkUsageStorageSampled);
+        ulong img = this.CreateRawAliasedImage(width, height, vkFmt != 0u ? vkFmt : VkFormatR8G8B8A8Unorm, u);
+        if (img == 0UL) { return false; }
+        ulong sz; ulong al; uint tb;
+        bool ok = this.QueryImageMemReq(img, out sz, out al, out tb);
+        NativeMemory.InvokeVoid(this.vk.FnDestroyImage, this.vk.RawDevice, img, (nint)0);
+        if (!ok) { return false; }
+        outAlign = al;
+        outSize = Align64K(sz);
+        return true;
+    }
+
+    public ulong CreateAliasedTex2D(int width, int height, uint vkFmt, uint usageFlags, ulong heapOffset) {
+        if (!this.ready || this.poolMem == 0UL || width <= 0 || height <= 0 || heapOffset >= this.heapBytes) {
+            return 0UL;
+        }
+        uint u = usageFlags != 0u ? usageFlags : (this.forRtDs ? VkUsageColorRt : VkUsageStorageSampled);
+        ulong img = this.CreateRawAliasedImage(width, height, vkFmt != 0u ? vkFmt : VkFormatR8G8B8A8Unorm, u);
+        if (img == 0UL) { return 0UL; }
+        ulong sz; ulong al; uint tb;
+        bool qOk = this.QueryImageMemReq(img, out sz, out al, out tb);
+        if (!qOk || (heapOffset % al) != 0UL || heapOffset + sz > this.heapBytes || ((tb & (1u << (int)this.memoryTypeIndex)) == 0u)) {
+            NativeMemory.InvokeVoid(this.vk.FnDestroyImage, this.vk.RawDevice, img, (nint)0);
+            return 0UL;
+        }
+        int rc = NativeMemory.Invoke<int>(this.vk.FnBindImageMemory, this.vk.RawDevice, img, this.poolMem, heapOffset);
+        if (rc != VkSuccess) {
+            NativeMemory.InvokeVoid(this.vk.FnDestroyImage, this.vk.RawDevice, img, (nint)0);
+            return 0UL;
+        }
+        this.aliasedImages.Add(img);
+        return img;
+    }
+
+    public void Dispose() {
+        if (this.vk != null && this.vk.IsReady) {
+            this.vk.WaitIdle();
+            if (this.aliasedImages != null && this.vk.FnDestroyImage != (nint)0) {
+                for (int i = 0; i < this.aliasedImages.Count; i = i + 1) {
+                    ulong img = this.aliasedImages[i];
+                    if (img != 0UL) {
+                        NativeMemory.InvokeVoid(this.vk.FnDestroyImage, this.vk.RawDevice, img, (nint)0);
+                    }
+                }
+            }
+            if (this.poolMem != 0UL && this.vk.FnFreeMemory != (nint)0) {
+                NativeMemory.InvokeVoid(this.vk.FnFreeMemory, this.vk.RawDevice, this.poolMem, (nint)0);
+            }
+        }
+        if (this.aliasedImages != null) { this.aliasedImages.Clear(); }
+        this.poolMem = 0UL;
+        this.heapBytes = 0UL;
+        this.memoryTypeIndex = 0u;
+        this.forRtDs = false;
+        this.ready = false;
+    }
+}
