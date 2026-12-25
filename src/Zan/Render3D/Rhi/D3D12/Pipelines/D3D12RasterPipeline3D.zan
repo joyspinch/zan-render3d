@@ -28,6 +28,7 @@ public sealed class D3D12RasterLighting3D {
     public float AlbedoR; public float AlbedoG; public float AlbedoB;
     public float NormalScale;
     public float AoStrength;
+    public float AlphaCutoff;
     public float HemiSkyR; public float HemiSkyG; public float HemiSkyB;
     public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
     public bool HemiEnabled;
@@ -52,6 +53,7 @@ public sealed class D3D12RasterLighting3D {
         this.AlbedoR = 1.0f; this.AlbedoG = 1.0f; this.AlbedoB = 1.0f;
         this.NormalScale = 1.0f;
         this.AoStrength = 1.0f;
+        this.AlphaCutoff = 0.0f;
         this.HemiSkyR = 0.28f; this.HemiSkyG = 0.34f; this.HemiSkyB = 0.44f;
         this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
         this.HemiEnabled = false;
@@ -702,7 +704,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         NativeMemory.At<float>(p, 52L) = l.HemiSkyR;  NativeMemory.At<float>(p, 53L) = l.HemiSkyG;
         NativeMemory.At<float>(p, 54L) = l.HemiSkyB;  NativeMemory.At<float>(p, 55L) = l.HemiEnabled ? 1.0f : 0.0f;
         NativeMemory.At<float>(p, 56L) = l.HemiGroundR; NativeMemory.At<float>(p, 57L) = l.HemiGroundG;
-        NativeMemory.At<float>(p, 58L) = l.HemiGroundB; NativeMemory.At<float>(p, 59L) = l.ShadowStrength;
+        NativeMemory.At<float>(p, 58L) = l.HemiGroundB; NativeMemory.At<float>(p, 59L) = l.AlphaCutoff;
         if (lightVp16 != null && lightVp16.Length >= 16) {
             NativeMemory.Copy(p + (nint)240, (nint)lightVp16, 64);
         } else { NativeMemory.Fill(p + (nint)240, 0, 64); }
@@ -806,6 +808,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "    }\n"
              + "  }\n"
              + "  float4 texCol = uAlbedoTex.Sample(uLinearSamp, i.uv);\n"
+             + "  if (i.hemiGround.w > 0.001 && (i.col.a * texCol.a) < i.hemiGround.w) { discard; }\n"
              + "  float3 orm = uOrmTex.Sample(uLinearSamp, i.uv).rgb;\n"
              + "  float ao = lerp(1.0, orm.r, clamp(i.normAoWeather.y, 0.0, 1.0));\n"
              + "  float rough = clamp(i.lightDirRough.w * orm.g, 0.04, 1.0);\n"

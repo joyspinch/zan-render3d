@@ -28,6 +28,7 @@ public sealed class MetalRasterLighting3D {
     public float AlbedoR; public float AlbedoG; public float AlbedoB;
     public float NormalScale;
     public float AoStrength;
+    public float AlphaCutoff;
     public float HemiSkyR; public float HemiSkyG; public float HemiSkyB;
     public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
     public bool HemiEnabled;
@@ -52,6 +53,7 @@ public sealed class MetalRasterLighting3D {
         this.AlbedoR = 1.0f; this.AlbedoG = 1.0f; this.AlbedoB = 1.0f;
         this.NormalScale = 1.0f;
         this.AoStrength = 1.0f;
+        this.AlphaCutoff = 0.0f;
         this.HemiSkyR = 0.28f; this.HemiSkyG = 0.34f; this.HemiSkyB = 0.44f;
         this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
         this.HemiEnabled = false;
@@ -82,7 +84,7 @@ internal sealed class MetalTexEntry {
 
 public sealed class MetalRasterPipeline3D : IDisposable {
     public const int VertexStrideBytes = 48; // pos(12) + normal(12) + uv(8) + color(16)
-    public const long InstanceStrideBytes = 96L; // uModel(64) + uAlbedoRough(16) + uMetalExpNormAo(16)
+    public const long InstanceStrideBytes = 112L; // uModel(64) + uAlbedoRough(16) + uMetalExpNormAo(16) + uExtra(16)
     private const long FrameUniformBytes = 224L; // uViewProj(64) + uLightViewProj(64) + uLightDirFlip(16) + uCamPosWeather(16) + uLightColAmb(16) + uHemiSkyOn(16) + uHemiGround(16) + uShadowParams(16)
     private const int ShadowMapSize = 1024;
     // 保留旧常量以兼容调用方。此值只决定初始容量，RenderFrame 可按需扩容。
@@ -312,6 +314,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  float4x4 uModel;\n"
              + "  float4 uAlbedoRough;\n"
              + "  float4 uMetalExpNormAo;\n"
+             + "  float4 uExtra;\n"
              + "};\n"
              + "struct ShadowVSOut {\n"
              + "  float4 svPos [[position]];\n"
@@ -337,6 +340,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  float4 hemiSky [[flat]];\n"
              + "  float4 hemiGround [[flat]];\n"
              + "  float4 shadowParams [[flat]];\n"
+             + "  float alphaCutoff [[flat]];\n"
              + "  float4 lightSpacePos;\n"
              + "  float3 wPos;\n"
              + "  float3 wNrm;\n"
@@ -368,6 +372,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  o.hemiSky = frame.uHemiSkyOn;\n"
              + "  o.hemiGround = frame.uHemiGround;\n"
              + "  o.shadowParams = frame.uShadowParams;\n"
+             + "  o.alphaCutoff = cb.uExtra.x;\n"
              + "  o.lightSpacePos = frame.uLightViewProj * float4(wp.xyz + wnUnit * 0.045, 1.0);\n"
              + "  return o;\n"
              + "}\n"
@@ -399,6 +404,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "    }\n"
              + "  }\n"
              + "  float4 texCol = uAlbedoTex.sample(uLinearSamp, i.uv);\n"
+             + "  float outA = i.col.a * texCol.a;\n"
+             + "  if (i.alphaCutoff > 0.001 && outA < i.alphaCutoff) { discard_fragment(); }\n"
              + "  float3 orm = uOrmTex.sample(uLinearSamp, i.uv).rgb;\n"
              + "  float ao = mix(1.0, orm.r, clamp(i.normAoWeather.y, 0.0, 1.0));\n"
              + "  float rough = clamp(i.lightDirRough.w * orm.g, 0.04, 1.0);\n"
@@ -709,6 +716,10 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         NativeMemory.At<float>(p, 21L) = l.Exposure;
         NativeMemory.At<float>(p, 22L) = l.NormalScale;
         NativeMemory.At<float>(p, 23L) = l.AoStrength;
+        NativeMemory.At<float>(p, 24L) = l.AlphaCutoff;
+        NativeMemory.At<float>(p, 25L) = 0.0f;
+        NativeMemory.At<float>(p, 26L) = 0.0f;
+        NativeMemory.At<float>(p, 27L) = 0.0f;
     }
 
     // 构造带纹素对齐防抖的右手正交方向光视图投影矩阵（列主序，Metal [0,1] 深度）。
@@ -886,7 +897,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                     bool sCbBound = false;
                     for (int i = 0; i < drawCount; i = i + 1) {
                         MetalDrawItem3D it = items[i];
-                        if (it == null || it.Lighting == null || it.VertexCount <= 0 || it.IndexCount <= 0) { continue; }
+                        if (it == null || it.Lighting == null || it.Lighting.AlphaCutoff > 0.001f || it.VertexCount <= 0 || it.IndexCount <= 0) { continue; }
                         nint vbObj = this.mtl.GetBufferObj(it.VertexBuffer);
                         nint ibObj = this.mtl.GetBufferObj(it.IndexBuffer);
                         if (vbObj == (nint)0 || ibObj == (nint)0) { continue; }
@@ -904,7 +915,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                         int end = i + 1;
                         while (end < drawCount) {
                             MetalDrawItem3D next = items[end];
-                            if (next == null || next.Lighting == null ||
+                            if (next == null || next.Lighting == null || next.Lighting.AlphaCutoff > 0.001f ||
                                 next.VertexBuffer != it.VertexBuffer || next.VertexCount != it.VertexCount ||
                                 next.IndexBuffer != it.IndexBuffer || next.IndexCount != it.IndexCount) { break; }
                             end++;

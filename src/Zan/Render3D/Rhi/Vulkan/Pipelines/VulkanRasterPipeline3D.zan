@@ -57,6 +57,7 @@ public sealed class VulkanDrawItem3D {
     public long OrmTextureHandle;
     public float NormalScale;
     public float AoStrength;
+    public float AlphaCutoff;
     public float HemiSkyR;
     public float HemiSkyG;
     public float HemiSkyB;
@@ -98,6 +99,7 @@ public sealed class VulkanDrawItem3D {
         this.OrmTextureHandle = 0L;
         this.NormalScale = 1.0f;
         this.AoStrength = 1.0f;
+        this.AlphaCutoff = 0.0f;
         this.HemiSkyR = 0.28f;
         this.HemiSkyG = 0.34f;
         this.HemiSkyB = 0.44f;

@@ -28,6 +28,7 @@ public sealed class OpenGlLighting3D {
     public float AlbedoR;   public float AlbedoG;   public float AlbedoB;
     public float NormalScale;
     public float AoStrength;
+    public float AlphaCutoff;
     public float HemiSkyR;    public float HemiSkyG;    public float HemiSkyB;
     public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
     public bool HemiEnabled;
@@ -49,6 +50,7 @@ public sealed class OpenGlLighting3D {
         this.AlbedoR = 1.0f; this.AlbedoG = 1.0f; this.AlbedoB = 1.0f;
         this.NormalScale = 1.0f;
         this.AoStrength = 1.0f;
+        this.AlphaCutoff = 0.0f;
         this.HemiSkyR = 0.28f;    this.HemiSkyG = 0.34f;    this.HemiSkyB = 0.44f;
         this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
         this.HemiEnabled = false;
@@ -72,6 +74,7 @@ public sealed class OpenGlDrawItem3D {
     public float Metallic;
     public float NormalScale;
     public float AoStrength;
+    public float AlphaCutoff;
 
     public OpenGlDrawItem3D() {
         this.AlbedoR = 1.0f; this.AlbedoG = 1.0f; this.AlbedoB = 1.0f;
@@ -79,6 +82,7 @@ public sealed class OpenGlDrawItem3D {
         this.Metallic = -1.0f;
         this.NormalScale = 1.0f;
         this.AoStrength = 1.0f;
+        this.AlphaCutoff = 0.0f;
     }
 }
 
@@ -152,7 +156,7 @@ public sealed class OpenGlRasterPipeline3D {
     private long boundTextureHandle;
     private long boundNormalTextureHandle;
     private long boundOrmTextureHandle;
-    private float boundR; private float boundG; private float boundB;
+    private float boundR; private float boundG; private float boundB; private float boundAlphaCutoff;
     private float boundRough; private float boundMetal;
     private float boundNormScale; private float boundAoStrength;
     private float frameRough; private float frameMetal;
@@ -350,6 +354,7 @@ public sealed class OpenGlRasterPipeline3D {
              + "    }\n"
              + "  }\n"
              + "  vec4 texC = texture(uAlbedoTex, vUv);\n"
+             + "  if (uAlbedo.a > 0.001 && (vCol.a * texC.a) < uAlbedo.a) discard;\n"
              + "  vec3 orm = texture(uOrmTex, vUv).rgb;\n"
              + "  float ao = mix(1.0, orm.r, clamp(uNormAoWeather.y, 0.0, 1.0));\n"
              + "  float rough = clamp(uPbrExpFlip.x * orm.g, 0.04, 1.0);\n"
@@ -556,7 +561,7 @@ public sealed class OpenGlRasterPipeline3D {
             this.DrawItemFull(it.MeshHandle, it.TextureHandle, it.NormalTextureHandle, it.OrmTextureHandle,
                               it.ModelColMajor != null ? it.ModelColMajor : lit.ModelColMajor,
                               it.AlbedoR * lit.AlbedoR, it.AlbedoG * lit.AlbedoG, it.AlbedoB * lit.AlbedoB,
-                              r, m, it.NormalScale, it.AoStrength);
+                              r, m, it.NormalScale, it.AoStrength, it.AlphaCutoff);
         }
         this.EndBatch();
         return true;
@@ -619,12 +624,12 @@ public sealed class OpenGlRasterPipeline3D {
     }
 
     internal void DrawItem(long meshHandle, long textureHandle, float[] model, float r, float g, float b) {
-        this.DrawItemFull(meshHandle, textureHandle, 0L, 0L, model, r, g, b, this.frameRough, this.frameMetal, 1.0f, 1.0f);
+        this.DrawItemFull(meshHandle, textureHandle, 0L, 0L, model, r, g, b, this.frameRough, this.frameMetal, 1.0f, 1.0f, 0.0f);
     }
 
     internal void DrawItemFull(long meshHandle, long textureHandle, long normalTextureHandle, long ormTextureHandle,
                                float[] model, float r, float g, float b,
-                               float rough, float metal, float normScale, float aoStrength) {
+                               float rough, float metal, float normScale, float aoStrength, float alphaCutoff) {
         bool first = this.boundVao == 0u;
         if (first || meshHandle != this.boundMeshHandle) {
             OpenGlMeshEntry me;
@@ -635,9 +640,9 @@ public sealed class OpenGlRasterPipeline3D {
             this.boundIndexCount = me.IndexCount;
         }
         this.SetMatrix(this.locModel, model);
-        if (first || r != this.boundR || g != this.boundG || b != this.boundB) {
-            NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locAlbedo, r, g, b, 1.0f);
-            this.boundR = r; this.boundG = g; this.boundB = b;
+        if (first || r != this.boundR || g != this.boundG || b != this.boundB || alphaCutoff != this.boundAlphaCutoff) {
+            NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locAlbedo, r, g, b, alphaCutoff);
+            this.boundR = r; this.boundG = g; this.boundB = b; this.boundAlphaCutoff = alphaCutoff;
         }
         if (first || rough != this.boundRough || metal != this.boundMetal) {
             NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locPbrExpFlip, rough, metal, this.frameExposure, this.frameFlip);

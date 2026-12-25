@@ -163,6 +163,7 @@ public sealed class UniversalDrawItem3D {
     public float Metallic;
     public float NormalScale;
     public float AoStrength;
+    public float AlphaCutoff;
 
     public UniversalDrawItem3D() {
         this.AlbedoR = 1.0f;
@@ -172,6 +173,7 @@ public sealed class UniversalDrawItem3D {
         this.Metallic = -1.0f;  // <0 表示沿用帧级 Metallic
         this.NormalScale = 1.0f;
         this.AoStrength = 1.0f;
+        this.AlphaCutoff = 0.0f;
     }
 }
 
@@ -1062,6 +1064,7 @@ public sealed class UniversalRenderer3D : IDisposable {
             it.AlbedoR = u.AlbedoR; it.AlbedoG = u.AlbedoG; it.AlbedoB = u.AlbedoB;
             it.NormalScale = u.NormalScale;
             it.AoStrength = u.AoStrength;
+            it.AlphaCutoff = u.AlphaCutoff;
             it.SpecularStrength = 1.0f;
             it.HemiSkyR = l.HemiSkyR;       it.HemiSkyG = l.HemiSkyG;       it.HemiSkyB = l.HemiSkyB;
             it.HemiGroundR = l.HemiGroundR; it.HemiGroundG = l.HemiGroundG; it.HemiGroundB = l.HemiGroundB;
@@ -1109,6 +1112,7 @@ public sealed class UniversalRenderer3D : IDisposable {
             dl.AlbedoR = u.AlbedoR;     dl.AlbedoG = u.AlbedoG;     dl.AlbedoB = u.AlbedoB;
             dl.NormalScale = u.NormalScale;
             dl.AoStrength = u.AoStrength;
+            dl.AlphaCutoff = u.AlphaCutoff;
             dl.HemiSkyR = l.HemiSkyR;       dl.HemiSkyG = l.HemiSkyG;       dl.HemiSkyB = l.HemiSkyB;
             dl.HemiGroundR = l.HemiGroundR; dl.HemiGroundG = l.HemiGroundG; dl.HemiGroundB = l.HemiGroundB;
             dl.HemiEnabled = l.HemiEnabled;
@@ -1167,6 +1171,7 @@ public sealed class UniversalRenderer3D : IDisposable {
             ml.AlbedoR = u.AlbedoR;     ml.AlbedoG = u.AlbedoG;     ml.AlbedoB = u.AlbedoB;
             ml.NormalScale = u.NormalScale;
             ml.AoStrength = u.AoStrength;
+            ml.AlphaCutoff = u.AlphaCutoff;
             ml.HemiSkyR = l.HemiSkyR;       ml.HemiSkyG = l.HemiSkyG;       ml.HemiSkyB = l.HemiSkyB;
             ml.HemiGroundR = l.HemiGroundR; ml.HemiGroundG = l.HemiGroundG; ml.HemiGroundB = l.HemiGroundB;
             ml.HemiEnabled = l.HemiEnabled;
@@ -1244,6 +1249,7 @@ public sealed class UniversalRenderer3D : IDisposable {
             it.Metallic = u.Metallic;
             it.NormalScale = u.NormalScale;
             it.AoStrength = u.AoStrength;
+            it.AlphaCutoff = u.AlphaCutoff;
             list.Add(it);
         }
         bool ok = this.glPipe.RenderFrame(list, glLit, cr, cg, cb, ca);
