@@ -695,13 +695,13 @@ public sealed class D3D12RayTracing3D {
                 ulong esz = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(errBlob, 4), errBlob);
                 if (ep != (nint)0 && esz > 0UL) {
                     int n = (int)(esz > 300UL ? 300UL : esz);
-                    string em = "";
+                    StringBuilder em = new StringBuilder();
                     for (int k = 0; k < n; k = k + 1) {
                         byte ch = NativeMemory.Read<byte>(ep + (nint)k);
                         if (ch == 0) { break; }
-                        em = em + ((char)ch).ToString();
+                        em.Append(((char)ch).ToString());
                     }
-                    diag = "DXC status=" + status + " " + em;
+                    diag = "DXC status=" + status + " " + em.ToString();
                 } else {
                     diag = "DXC status=" + status;
                 }
