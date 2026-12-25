@@ -12,7 +12,9 @@ using Zan.Render3D.Rhi;
 using Zan.Render3D.Rhi.D3D12.Pipelines;
 using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
-namespace Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Metal;
+
+namespace Zan.Render3D.Rhi.Metal.Pipelines;
 
 public sealed class MetalShadowScene3D {
     public float[] ViewProjColMajor;      // 16 floats

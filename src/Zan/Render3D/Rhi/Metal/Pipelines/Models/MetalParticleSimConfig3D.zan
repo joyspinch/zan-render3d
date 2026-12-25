@@ -2,7 +2,7 @@
 
 using System;
 
-namespace Zan.Render3D.Rhi.Metal;
+namespace Zan.Render3D.Rhi.Metal.Pipelines;
 
 public sealed class MetalParticleSimConfig3D {
     public float DeltaTime;

@@ -1,31 +1,37 @@
-// MetalSsao3D.zan: 纯 Zan Apple Metal 2.x 原生 4-Pass Compute SSAO + 深度保边双边滤波管线（零 C 胶水）。
-// 对齐 VulkanSsao3D 与 D3D12Ssao3D，采用对称平面切线 8-Tap 屏幕空间遮蔽，消除斜平面自遮蔽。
+// MetalPostProcess3D.zan: 纯 Zan Apple Metal 原生 4-Pass Compute 后处理管线（Bloom + 9-Tap 高斯模糊 + FXAA + ACES + 暗角，零 C 胶水）。
+// 对齐 VulkanPostProcess3D 与 D3D12PostProcess3D，在 Apple Silicon (macOS / iOS arm64) 原生全速运行，非 Apple 平台开放 MSL 2.x 契约检验。
 
 using System;
 using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 
-namespace Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Metal;
 
-internal sealed class MetalSsaoConfig3D {
-    public float NearPlane;
-    public float FarPlane;
-    public float WorldRadius;
-    public float Bias;
-    public float Intensity;
-    public float MaxRange;
-    public float EdgeSharpness;
-    public float Strength;
+namespace Zan.Render3D.Rhi.Metal.Pipelines;
 
-    public MetalSsaoConfig3D() {
-        this.NearPlane = 0.2f; this.FarPlane = 80.0f;
-        this.WorldRadius = 0.85f; this.Bias = 0.04f;
-        this.Intensity = 2.6f; this.MaxRange = 2.4f;
-        this.EdgeSharpness = 1.2f; this.Strength = 0.85f;
+internal sealed class MetalPostConfig3D {
+    public float BloomThreshold;
+    public float BloomIntensity;
+    public float Exposure;
+    public float VignetteStrength;
+    public float FxaaStrength;
+    public bool EnableBloom;
+    public bool EnableFxaa;
+    public bool EnableAces;
+
+    public MetalPostConfig3D() {
+        this.BloomThreshold = 0.72f;
+        this.BloomIntensity = 0.85f;
+        this.Exposure = 1.0f;
+        this.VignetteStrength = 0.25f;
+        this.FxaaStrength = 0.75f;
+        this.EnableBloom = true;
+        this.EnableFxaa = true;
+        this.EnableAces = true;
     }
 }
 
-public sealed class MetalSsao3D : IDisposable {
+public sealed class MetalPostProcess3D : IDisposable {
     private MetalDevice3D mtl;
     private int width;
     private int height;
@@ -34,14 +40,14 @@ public sealed class MetalSsao3D : IDisposable {
     private bool ready;
 
     private nint library;
-    private nint psoSsao;
-    private nint psoBilateral;
-    private nint psoApply;
-    private nint aoATex;
-    private nint aoBTex;
+    private nint psoBright;
+    private nint psoBlurH;
+    private nint psoBlurV;
+    private nint psoComposite;
+    private nint bloomATex;
+    private nint bloomBTex;
     private nint outputTex;
     private long cbBuf;
-    private long axisBuf;
     private long readbackBuf;
     private nint sizeBuf;
     private nint lastFence;
@@ -161,13 +167,13 @@ public sealed class MetalSsao3D : IDisposable {
     private static nint CreatePrivateRwTex(nint dev, int w, int h) {
         nint td = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 70UL, (ulong)w, (ulong)h, 0);
         if (td == (nint)0) { return (nint)0; }
-        NativeMemory.InvokeVoid(fnSend, td, selSetUsage, 3UL);       // ShaderRead | ShaderWrite
+        NativeMemory.InvokeVoid(fnSend, td, selSetUsage, 3UL);       // ShaderRead (1) | ShaderWrite (2)
         NativeMemory.InvokeVoid(fnSend, td, selSetStorageMode, 2UL); // MTLStorageModePrivate
         return NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, td);
     }
 #endif
 
-    public MetalSsao3D(MetalDevice3D device) {
+    public MetalPostProcess3D(MetalDevice3D device) {
         this.mtl = device;
     }
 
@@ -176,68 +182,81 @@ public sealed class MetalSsao3D : IDisposable {
     public int Height { get { return this.height; } }
     internal nint OutputTextureObj { get { return this.outputTex; } }
 
-    public static string BuildSsaoMsl() {
+    public static string BuildPostMsl() {
         return "#include <metal_stdlib>\n"
              + "using namespace metal;\n"
-             + "struct SsaoCB { float4 uDims; float4 uDepth; float4 uParams; };\n"
-             + "static inline float LinDepth(float d, float zn, float zf) { return (zn * zf) / max(zf - d * (zf - zn), 1e-5); }\n"
-             + "kernel void CSSsaoHalf(constant SsaoCB& cb [[buffer(0)]],\n"
-             + "                       texture2d<float, access::sample> uDepthTex [[texture(0)]],\n"
-             + "                       texture2d<float, access::write>  uOut      [[texture(1)]],\n"
-             + "                       uint2 tid [[thread_position_in_grid]]) {\n"
+             + "struct PostCB { float4 uDims; float4 uParams; float4 uFlags; };\n"
+             + "constant float kW[5] = { 0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216 };\n"
+             + "kernel void CSBrightPass(constant PostCB& cb [[buffer(0)]],\n"
+             + "                         texture2d<float, access::sample> uTex0 [[texture(0)]],\n"
+             + "                         texture2d<float, access::write>  uOut  [[texture(1)]],\n"
+             + "                         uint2 tid [[thread_position_in_grid]]) {\n"
              + "  if (tid.x >= (uint)cb.uDims.z || tid.y >= (uint)cb.uDims.w) { return; }\n"
              + "  constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
              + "  float2 uv = (float2(tid) + 0.5) / cb.uDims.zw;\n"
-             + "  float d0 = uDepthTex.sample(s, uv).r;\n"
-             + "  if (d0 >= 0.9999) { uOut.write(float4(1.0, 1.0, 0.0, 1.0), tid); return; }\n"
-             + "  float z0 = LinDepth(d0, cb.uDepth.x, cb.uDepth.y);\n"
-             + "  float radUv = clamp(cb.uDepth.z / max(z0, 0.5), 0.004, 0.08);\n"
-             + "  float ang0 = fract(52.9829189 * fract(dot(float2(tid), float2(0.06711056, 0.00583715)))) * 6.2831853;\n"
-             + "  float occ = 0.0;\n"
-             + "  for (int i = 0; i < 4; i++) {\n"
-             + "    float a = ang0 + (float)i * 0.78539816;\n"
-             + "    float2 dir = float2(cos(a), sin(a)) * (radUv * (0.35 + 0.20 * (float)i));\n"
-             + "    float zA = LinDepth(uDepthTex.sample(s, uv + dir).r, cb.uDepth.x, cb.uDepth.y);\n"
-             + "    float zB = LinDepth(uDepthTex.sample(s, uv - dir).r, cb.uDepth.x, cb.uDepth.y);\n"
-             + "    float diff = z0 - 0.5 * (zA + zB);\n"
-             + "    if (diff > cb.uDepth.w && max(z0 - zA, z0 - zB) < cb.uParams.y && min(z0 - zA, z0 - zB) > -cb.uParams.y) {\n"
-             + "      occ += saturate((diff - cb.uDepth.w) / max(cb.uDepth.z, 0.05)) * smoothstep(cb.uParams.y, cb.uDepth.w, diff);\n"
-             + "    }\n"
-             + "  }\n"
-             + "  uOut.write(float4(saturate(1.0 - (occ * 0.25) * cb.uParams.x), saturate(z0 / cb.uDepth.y), 0.0, 1.0), tid);\n"
+             + "  float3 c = uTex0.sample(s, uv).rgb;\n"
+             + "  float lum = dot(c, float3(0.2126, 0.7152, 0.0722));\n"
+             + "  float w = saturate((lum - cb.uParams.x) / max(1.0 - cb.uParams.x, 0.05));\n"
+             + "  uOut.write(float4(c * w, 1.0), tid);\n"
              + "}\n"
-             + "constant float kBW[4] = { 0.30, 0.23, 0.12, 0.05 };\n"
-             + "kernel void CSBilateral(constant SsaoCB& cb [[buffer(0)]],\n"
-             + "                        constant float2& axis [[buffer(1)]],\n"
-             + "                        texture2d<float, access::sample> uAo [[texture(0)]],\n"
-             + "                        texture2d<float, access::write>  uOut [[texture(1)]],\n"
-             + "                        uint2 tid [[thread_position_in_grid]]) {\n"
+             + "kernel void CSBlurH(constant PostCB& cb [[buffer(0)]],\n"
+             + "                    texture2d<float, access::sample> uTex0 [[texture(0)]],\n"
+             + "                    texture2d<float, access::write>  uOut  [[texture(1)]],\n"
+             + "                    uint2 tid [[thread_position_in_grid]]) {\n"
              + "  if (tid.x >= (uint)cb.uDims.z || tid.y >= (uint)cb.uDims.w) { return; }\n"
              + "  constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
              + "  float2 uv = (float2(tid) + 0.5) / cb.uDims.zw;\n"
-             + "  float2 c0 = uAo.sample(s, uv).rg;\n"
-             + "  float sum = c0.x * kBW[0]; float wSum = kBW[0];\n"
-             + "  float2 stepUv = axis / cb.uDims.zw; float sharp = cb.uParams.z * cb.uDepth.y;\n"
-             + "  for (int i = 1; i <= 3; i++) {\n"
-             + "    float2 sP = uAo.sample(s, uv + stepUv * (float)i).rg;\n"
-             + "    float2 sN = uAo.sample(s, uv - stepUv * (float)i).rg;\n"
-             + "    float wP = kBW[i] * exp(-abs(sP.y - c0.y) * sharp);\n"
-             + "    float wN = kBW[i] * exp(-abs(sN.y - c0.y) * sharp);\n"
-             + "    sum += sP.x * wP + sN.x * wN; wSum += wP + wN;\n"
+             + "  float dx = 1.5 / cb.uDims.z;\n"
+             + "  float3 acc = uTex0.sample(s, uv).rgb * kW[0];\n"
+             + "  for (int i = 1; i <= 4; i++) {\n"
+             + "    acc += (uTex0.sample(s, uv + float2(dx * i, 0)).rgb + uTex0.sample(s, uv - float2(dx * i, 0)).rgb) * kW[i];\n"
              + "  }\n"
-             + "  uOut.write(float4(sum / max(wSum, 1e-5), c0.y, 0.0, 1.0), tid);\n"
+             + "  uOut.write(float4(acc, 1.0), tid);\n"
              + "}\n"
-             + "kernel void CSApplySsao(constant SsaoCB& cb [[buffer(0)]],\n"
-             + "                        texture2d<float, access::sample> uColor [[texture(0)]],\n"
-             + "                        texture2d<float, access::sample> uAo    [[texture(1)]],\n"
-             + "                        texture2d<float, access::write>  uOut   [[texture(2)]],\n"
-             + "                        uint2 tid [[thread_position_in_grid]]) {\n"
+             + "kernel void CSBlurV(constant PostCB& cb [[buffer(0)]],\n"
+             + "                    texture2d<float, access::sample> uTex0 [[texture(0)]],\n"
+             + "                    texture2d<float, access::write>  uOut  [[texture(1)]],\n"
+             + "                    uint2 tid [[thread_position_in_grid]]) {\n"
+             + "  if (tid.x >= (uint)cb.uDims.z || tid.y >= (uint)cb.uDims.w) { return; }\n"
+             + "  constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
+             + "  float2 uv = (float2(tid) + 0.5) / cb.uDims.zw;\n"
+             + "  float dy = 1.5 / cb.uDims.w;\n"
+             + "  float3 acc = uTex0.sample(s, uv).rgb * kW[0];\n"
+             + "  for (int i = 1; i <= 4; i++) {\n"
+             + "    acc += (uTex0.sample(s, uv + float2(0, dy * i)).rgb + uTex0.sample(s, uv - float2(0, dy * i)).rgb) * kW[i];\n"
+             + "  }\n"
+             + "  uOut.write(float4(acc, 1.0), tid);\n"
+             + "}\n"
+             + "kernel void CSCompositeFxaa(constant PostCB& cb [[buffer(0)]],\n"
+             + "                            texture2d<float, access::sample> uTex0 [[texture(0)]],\n"
+             + "                            texture2d<float, access::sample> uTex1 [[texture(1)]],\n"
+             + "                            texture2d<float, access::write>  uOut  [[texture(2)]],\n"
+             + "                            uint2 tid [[thread_position_in_grid]]) {\n"
              + "  if (tid.x >= (uint)cb.uDims.x || tid.y >= (uint)cb.uDims.y) { return; }\n"
              + "  constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
              + "  float2 uv = (float2(tid) + 0.5) / cb.uDims.xy;\n"
-             + "  float4 col = uColor.sample(s, uv);\n"
-             + "  float ao = uAo.sample(s, uv).r;\n"
-             + "  uOut.write(float4(col.rgb * mix(1.0, ao, saturate(cb.uParams.w)), col.a), tid);\n"
+             + "  float2 px = 1.0 / cb.uDims.xy;\n"
+             + "  float3 cM = uTex0.sample(s, uv).rgb;\n"
+             + "  float3 col = cM;\n"
+             + "  if (cb.uFlags.z > 0.5) {\n"
+             + "    float3 cN = uTex0.sample(s, uv + float2(0, -px.y)).rgb;\n"
+             + "    float3 cS = uTex0.sample(s, uv + float2(0,  px.y)).rgb;\n"
+             + "    float3 cW = uTex0.sample(s, uv + float2(-px.x, 0)).rgb;\n"
+             + "    float3 cE = uTex0.sample(s, uv + float2( px.x, 0)).rgb;\n"
+             + "    float lM = dot(cM, float3(0.299, 0.587, 0.114));\n"
+             + "    float lN = dot(cN, float3(0.299, 0.587, 0.114));\n"
+             + "    float lS = dot(cS, float3(0.299, 0.587, 0.114));\n"
+             + "    float lW = dot(cW, float3(0.299, 0.587, 0.114));\n"
+             + "    float lE = dot(cE, float3(0.299, 0.587, 0.114));\n"
+             + "    float rng = max(max(lM, max(lN, lS)), max(lW, lE)) - min(min(lM, min(lN, lS)), min(lW, lE));\n"
+             + "    if (rng > 0.08) { col = mix(cM, (cN + cS + cW + cE) * 0.25, saturate(rng * cb.uFlags.x)); }\n"
+             + "  }\n"
+             + "  if (cb.uFlags.y > 0.5) { col += uTex1.sample(s, uv).rgb * cb.uParams.y; }\n"
+             + "  col *= max(cb.uParams.z, 0.001);\n"
+             + "  float2 d = uv - 0.5;\n"
+             + "  col *= saturate(1.0 - dot(d, d) * cb.uParams.w * 2.0);\n"
+             + "  if (cb.uFlags.w > 0.5) { col = saturate((col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14)); }\n"
+             + "  uOut.write(float4(saturate(col), 1.0), tid);\n"
              + "}\n";
     }
 
@@ -256,36 +275,29 @@ public sealed class MetalSsao3D : IDisposable {
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
         try {
             nint err = (nint)0;
-            this.library = NativeMemory.Invoke<nint>(fnSend, dev, selNewLibSrc, MakeNsString(BuildSsaoMsl()), (nint)0, ref err);
+            this.library = NativeMemory.Invoke<nint>(fnSend, dev, selNewLibSrc, MakeNsString(BuildPostMsl()), (nint)0, ref err);
             if (this.library == (nint)0) { return false; }
 
-            this.psoSsao = this.CreateComputePso(dev, this.library, "CSSsaoHalf");
-            this.psoBilateral = this.CreateComputePso(dev, this.library, "CSBilateral");
-            this.psoApply = this.CreateComputePso(dev, this.library, "CSApplySsao");
+            this.psoBright = this.CreateComputePso(dev, this.library, "CSBrightPass");
+            this.psoBlurH = this.CreateComputePso(dev, this.library, "CSBlurH");
+            this.psoBlurV = this.CreateComputePso(dev, this.library, "CSBlurV");
+            this.psoComposite = this.CreateComputePso(dev, this.library, "CSCompositeFxaa");
 
-            this.aoATex = CreatePrivateRwTex(dev, this.halfW, this.halfH);
-            this.aoBTex = CreatePrivateRwTex(dev, this.halfW, this.halfH);
+            this.bloomATex = CreatePrivateRwTex(dev, this.halfW, this.halfH);
+            this.bloomBTex = CreatePrivateRwTex(dev, this.halfW, this.halfH);
             this.outputTex = CreatePrivateRwTex(dev, this.width, this.height);
         } finally {
             if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
         }
 
         this.cbBuf = this.mtl.CreateBuffer(256L, GpuBufferUsage3D.Upload);
-        this.axisBuf = this.mtl.CreateBuffer(512L, GpuBufferUsage3D.Upload);
         this.sizeBuf = NativeMemory.Alloc(72);
-        if (this.psoSsao == (nint)0 || this.psoBilateral == (nint)0 || this.psoApply == (nint)0
-            || this.aoATex == (nint)0 || this.aoBTex == (nint)0 || this.outputTex == (nint)0
-            || this.cbBuf == 0L || this.axisBuf == 0L || this.sizeBuf == (nint)0) {
+        if (this.psoBright == (nint)0 || this.psoBlurH == (nint)0 || this.psoBlurV == (nint)0 || this.psoComposite == (nint)0
+            || this.bloomATex == (nint)0 || this.bloomBTex == (nint)0 || this.outputTex == (nint)0
+            || this.cbBuf == 0L || this.sizeBuf == (nint)0) {
             this.Dispose();
             return false;
         }
-
-        // 预写水平 (offset 0) 与垂直 (offset 256) 双边滤波方向常量
-        nint ap = this.mtl.MappedPointerUnsynced(this.axisBuf);
-        if (ap == (nint)0) { this.Dispose(); return false; }
-        NativeMemory.Fill(ap, 0, 512);
-        NativeMemory.At<float>(ap, 0L) = 1.0f;  NativeMemory.At<float>(ap, 1L) = 0.0f;
-        NativeMemory.At<float>(ap, 64L) = 0.0f; NativeMemory.At<float>(ap, 65L) = 1.0f;
 
         // 预写 3 个 24B MTLSize: [0..23] halfGrid, [24..47] fullGrid, [48..71] tg8x8
         NativeMemory.Write<ulong>(this.sizeBuf + (nint)0,  (ulong)((this.halfW + 7) / 8));
@@ -302,18 +314,18 @@ public sealed class MetalSsao3D : IDisposable {
         return true;
 #else
         if (this.mtl == null || !this.mtl.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
-        this.width = targetWidth; this.height = targetHeight;
+        this.width = targetWidth;
+        this.height = targetHeight;
         this.ready = false;
         return false;
 #endif
     }
 
-    internal bool Execute(nint colorTexObj, nint depthTexObj, MetalSsaoConfig3D cfg) {
+    internal bool Execute(nint inputTexObj, MetalPostConfig3D cfg) {
 #if (MACOS || IOS) && ARM64
-        if (!this.ready || colorTexObj == (nint)0 || depthTexObj == (nint)0 || cfg == null) { return false; }
+        if (!this.ready || inputTexObj == (nint)0 || cfg == null) { return false; }
         nint cbObj = this.mtl.GetBufferObj(this.cbBuf);
-        nint axisObj = this.mtl.GetBufferObj(this.axisBuf);
-        if (cbObj == (nint)0 || axisObj == (nint)0) { return false; }
+        if (cbObj == (nint)0) { return false; }
 
         this.WaitLastFence();
         nint p = this.mtl.MappedPointerUnsynced(this.cbBuf);
@@ -323,14 +335,14 @@ public sealed class MetalSsao3D : IDisposable {
         NativeMemory.At<float>(p, 1L) = (float)this.height;
         NativeMemory.At<float>(p, 2L) = (float)this.halfW;
         NativeMemory.At<float>(p, 3L) = (float)this.halfH;
-        NativeMemory.At<float>(p, 4L) = cfg.NearPlane;
-        NativeMemory.At<float>(p, 5L) = cfg.FarPlane;
-        NativeMemory.At<float>(p, 6L) = cfg.WorldRadius;
-        NativeMemory.At<float>(p, 7L) = cfg.Bias;
-        NativeMemory.At<float>(p, 8L) = cfg.Intensity;
-        NativeMemory.At<float>(p, 9L) = cfg.MaxRange;
-        NativeMemory.At<float>(p, 10L) = cfg.EdgeSharpness;
-        NativeMemory.At<float>(p, 11L) = cfg.Strength;
+        NativeMemory.At<float>(p, 4L) = cfg.BloomThreshold;
+        NativeMemory.At<float>(p, 5L) = cfg.BloomIntensity;
+        NativeMemory.At<float>(p, 6L) = cfg.Exposure;
+        NativeMemory.At<float>(p, 7L) = cfg.VignetteStrength;
+        NativeMemory.At<float>(p, 8L) = cfg.FxaaStrength;
+        NativeMemory.At<float>(p, 9L) = cfg.EnableBloom ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 10L) = cfg.EnableFxaa ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 11L) = cfg.EnableAces ? 1.0f : 0.0f;
 
         nint halfGrid = this.sizeBuf;
         nint fullGrid = this.sizeBuf + (nint)24;
@@ -343,34 +355,34 @@ public sealed class MetalSsao3D : IDisposable {
             if (cb != (nint)0) {
                 nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
                 if (enc != (nint)0) {
-                    // Pass 1: Half-Res 8-Tap Symmetric Tangent-Plane SSAO
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoSsao);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, depthTexObj, 0UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.aoATex, 1UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, halfGrid, tg8x8);
+                    if (cfg.EnableBloom) {
+                        // Pass 1: Bright-Pass (Full -> Half bloomATex)
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoBright);
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, inputTexObj, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.bloomATex, 1UL);
+                        NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, halfGrid, tg8x8);
 
-                    // Pass 2: Depth-Aware Bilateral Blur Horizontal
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoBilateral);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, axisObj, 0UL, 1UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.aoATex, 0UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.aoBTex, 1UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, halfGrid, tg8x8);
+                        // Pass 2: 9-Tap Horizontal Gaussian Blur (bloomATex -> bloomBTex)
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoBlurH);
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.bloomATex, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.bloomBTex, 1UL);
+                        NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, halfGrid, tg8x8);
 
-                    // Pass 3: Depth-Aware Bilateral Blur Vertical
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoBilateral);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, axisObj, 256UL, 1UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.aoBTex, 0UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.aoATex, 1UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, halfGrid, tg8x8);
+                        // Pass 3: 9-Tap Vertical Gaussian Blur (bloomBTex -> bloomATex)
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoBlurV);
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.bloomBTex, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.bloomATex, 1UL);
+                        NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, halfGrid, tg8x8);
+                    }
 
-                    // Pass 4: Full-Res AO Composite onto Color
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoApply);
+                    // Pass 4: FXAA + Bloom Composite + Exposure + Vignette + ACES (Full -> outputTex)
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoComposite);
                     NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, colorTexObj, 0UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.aoATex, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, inputTexObj, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.bloomATex, 1UL);
                     NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.outputTex, 2UL);
                     NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, fullGrid, tg8x8);
 
@@ -454,16 +466,16 @@ public sealed class MetalSsao3D : IDisposable {
         if (this.sizeBuf != (nint)0) { NativeMemory.Free(this.sizeBuf); this.sizeBuf = (nint)0; }
         if (this.mtl != null && this.mtl.IsReady) {
             if (this.readbackBuf != 0L) { this.mtl.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
-            if (this.axisBuf != 0L) { this.mtl.DestroyBuffer(this.axisBuf); this.axisBuf = 0L; }
             if (this.cbBuf != 0L) { this.mtl.DestroyBuffer(this.cbBuf); this.cbBuf = 0L; }
         }
 #if (MACOS || IOS) && ARM64
         if (this.outputTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.outputTex, selRelease); this.outputTex = (nint)0; }
-        if (this.aoBTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.aoBTex, selRelease); this.aoBTex = (nint)0; }
-        if (this.aoATex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.aoATex, selRelease); this.aoATex = (nint)0; }
-        if (this.psoApply != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoApply, selRelease); this.psoApply = (nint)0; }
-        if (this.psoBilateral != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoBilateral, selRelease); this.psoBilateral = (nint)0; }
-        if (this.psoSsao != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoSsao, selRelease); this.psoSsao = (nint)0; }
+        if (this.bloomBTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.bloomBTex, selRelease); this.bloomBTex = (nint)0; }
+        if (this.bloomATex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.bloomATex, selRelease); this.bloomATex = (nint)0; }
+        if (this.psoComposite != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoComposite, selRelease); this.psoComposite = (nint)0; }
+        if (this.psoBlurV != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoBlurV, selRelease); this.psoBlurV = (nint)0; }
+        if (this.psoBlurH != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoBlurH, selRelease); this.psoBlurH = (nint)0; }
+        if (this.psoBright != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoBright, selRelease); this.psoBright = (nint)0; }
         if (this.library != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.library, selRelease); this.library = (nint)0; }
 #endif
         this.ready = false;

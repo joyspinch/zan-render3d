@@ -11,7 +11,9 @@ using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 using Zan.Render3D.Rhi.D3D12.Pipelines;
 
-namespace Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Metal;
+
+namespace Zan.Render3D.Rhi.Metal.Pipelines;
 
 public sealed class MetalDdgi3D : IDisposable {
     public const int TriangleRecordBytes = 64;

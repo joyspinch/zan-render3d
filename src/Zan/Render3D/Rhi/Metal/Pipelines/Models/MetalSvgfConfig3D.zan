@@ -2,7 +2,7 @@
 
 using System;
 
-namespace Zan.Render3D.Rhi.Metal;
+namespace Zan.Render3D.Rhi.Metal.Pipelines;
 
 public sealed class MetalSvgfConfig3D {
     public float TemporalAlpha;   // 时间融合下限（0.02..1.0，默认 0.12）

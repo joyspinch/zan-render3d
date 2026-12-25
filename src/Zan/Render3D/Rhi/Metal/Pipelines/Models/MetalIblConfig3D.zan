@@ -2,7 +2,7 @@
 
 using System;
 
-namespace Zan.Render3D.Rhi.Metal;
+namespace Zan.Render3D.Rhi.Metal.Pipelines;
 
 public sealed class MetalIblConfig3D {
     public float SunDirX; public float SunDirY; public float SunDirZ;

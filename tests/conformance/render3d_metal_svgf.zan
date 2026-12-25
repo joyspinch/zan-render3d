@@ -2,6 +2,7 @@
 using System;
 using Zan.Render3D.Abstractions;
 using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Metal.Pipelines;
 using Zan.Render3D.Rhi.Universal;
 
 namespace Render3DMetalSvgfTest;

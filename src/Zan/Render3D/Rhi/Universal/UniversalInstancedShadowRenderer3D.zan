@@ -15,6 +15,7 @@ using Zan.Render3D.Rhi.D3D12;
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
 using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Metal.Pipelines;
 #endif
 #if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
 using Zan.Render3D.Rhi.Vulkan;

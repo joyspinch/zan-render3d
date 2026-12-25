@@ -12,7 +12,9 @@ using System;
 using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 
-namespace Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Metal;
+
+namespace Zan.Render3D.Rhi.Metal.Pipelines;
 
 public sealed class MetalVolumetricWboit3D : IDisposable {
     public const int FroxelW = 64;

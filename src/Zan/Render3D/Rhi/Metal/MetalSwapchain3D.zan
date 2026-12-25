@@ -9,6 +9,8 @@
 using System;
 using System.Runtime.InteropServices;
 
+using Zan.Render3D.Rhi.Metal.Pipelines;
+
 namespace Zan.Render3D.Rhi.Metal;
 
 public sealed class MetalSwapchain3D : IDisposable {

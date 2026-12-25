@@ -9,6 +9,8 @@ using System;
 using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 
+using Zan.Render3D.Rhi.Metal.Pipelines;
+
 namespace Zan.Render3D.Rhi.Metal;
 
 public sealed class MetalHiZMdiCuller3D : IDisposable {

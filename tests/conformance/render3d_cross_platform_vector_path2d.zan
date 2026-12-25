@@ -12,6 +12,7 @@ using Zan.Render3D.Rhi;
 using Zan.Render3D.Rhi.D3D12;
 using Zan.Render3D.Rhi.D3D12.Pipelines;
 using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Metal.Pipelines;
 using Zan.Render3D.Rhi.Universal;
 using Zan.Render3D.Rhi.Vulkan;
 using Zan.Render3D.Rhi.Vulkan.Pipelines;

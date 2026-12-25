@@ -2,6 +2,7 @@
 using System;
 using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Metal.Pipelines;
 
 namespace Render3DMetalParticlesIblTest;
 
