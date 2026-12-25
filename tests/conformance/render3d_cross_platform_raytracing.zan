@@ -1,0 +1,151 @@
+// render3d_cross_platform_raytracing.zan: 验证 Wave 34 跨平台三后端(D3D12 / Vulkan / Metal)
+// 实时 GPU 光追管线：
+//   1. Vulkan 纯 Zan SPIR-V 1.0 二进制着色器汇编契约(VulkanRayTracingShaders3D.BuildRayTraceSpirv)
+//   2. Apple Metal 原生 MSL 源码契约(MetalRayTracing3D.BuildRayTraceMsl)
+//   3. 跨后端共享 64B 三角形打包(D3D12RayTracing3D.WriteTriangle)与 D3D12RayTracingScene3D 参数
+//   4. D3D12 / Vulkan / Metal 三后端空设备安全拒绝与幂等 Dispose
+//   5. 若当前环境 Vulkan ICD 可用则执行实机 GPU 光追(含阴影与一次镜面反弹) + 回读校验
+//   6. UniversalMasterRenderer3D Software 回落路径安全拒绝与零泄漏
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Universal;
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Shaders;
+
+public static class Program {
+    private static bool CheckSpirv(uint[] words, int minWords) {
+        if (words == null || words.Length < minWords) { return false; }
+        return words[0] == 0x07230203u && words[1] == 0x00010000u;
+    }
+
+    public static int Main() {
+        // 1. 验证 Vulkan 纯 Zan SPIR-V 1.0 光追 Compute 二进制
+        uint[] spvRt = VulkanRayTracingShaders3D.BuildRayTraceSpirv();
+        if (!CheckSpirv(spvRt, 120)) {
+            Console.WriteLine("FAIL_SPIRV");
+            return 1;
+        }
+
+        // 2. 验证 Metal 原生 MSL 光追着色器源码契约
+        string msl = MetalRayTracing3D.BuildRayTraceMsl();
+        if (msl == null || msl.Length < 500
+            || !msl.Contains("RayTraceCS")
+            || !msl.Contains("struct TriRec")
+            || !msl.Contains("struct RtCb")) {
+            Console.WriteLine("FAIL_MSL");
+            return 2;
+        }
+
+        // 3. 验证 64B 三角形打包契约与场景配置
+        int triCount = 2;
+        nint triBuf = NativeMemory.Alloc((long)triCount * (long)D3D12RayTracing3D.TriangleRecordBytes);
+        if (triBuf == (nint)0) {
+            Console.WriteLine("FAIL_ALLOC");
+            return 3;
+        }
+        try {
+            // 红色正面大三角形(z = 0) + 地面反射三角形
+            D3D12RayTracing3D.WriteTriangle(triBuf, 0,
+                -1.5f, -1.0f, 0.0f,
+                 1.5f, -1.0f, 0.0f,
+                 0.0f,  1.5f, 0.0f,
+                 0.95f, 0.20f, 0.15f, 0.25f);
+            D3D12RayTracing3D.WriteTriangle(triBuf, 1,
+                -4.0f, -1.0f, -4.0f,
+                 4.0f, -1.0f, -4.0f,
+                 0.0f, -1.0f,  4.0f,
+                 0.75f, 0.78f, 0.82f, 0.45f);
+
+            float t0x0 = NativeMemory.Read<float>(triBuf + (nint)0);
+            float t0refl = NativeMemory.Read<float>(triBuf + (nint)12);
+            float t0r = NativeMemory.Read<float>(triBuf + (nint)48);
+            if (t0x0 > -1.49f || t0refl < 0.24f || t0r < 0.94f) {
+                Console.WriteLine("FAIL_PACK");
+                return 4;
+            }
+
+            // 4. 验证三后端空设备安全拒绝与幂等 Dispose
+            D3D12RayTracing3D d3dRt = new D3D12RayTracing3D(null);
+            VulkanRayTracing3D vkRt = new VulkanRayTracing3D(null);
+            MetalRayTracing3D mtlRt = new MetalRayTracing3D(null);
+            try {
+                if (d3dRt.Initialize(64, 64, true) || vkRt.Initialize(64, 64, true) || mtlRt.Initialize(64, 64, true)) {
+                    Console.WriteLine("FAIL_NULL_INIT");
+                    return 5;
+                }
+                if (d3dRt.IsReady || vkRt.IsReady || mtlRt.IsReady) {
+                    Console.WriteLine("FAIL_NULL_READY");
+                    return 6;
+                }
+            } finally {
+                d3dRt.Dispose(); d3dRt.Dispose();
+                vkRt.Dispose(); vkRt.Dispose();
+                mtlRt.Dispose(); mtlRt.Dispose();
+            }
+
+            // 5. 若当前环境 Vulkan ICD 可用则执行实机 GPU 光追与回读校验
+            VulkanDevice3D vkDev = new VulkanDevice3D();
+            try {
+                if (vkDev.Initialize()) {
+                    VulkanRayTracing3D liveVk = new VulkanRayTracing3D(vkDev);
+                    try {
+                        bool ok = liveVk.Initialize(64, 64, true);
+                        if (ok) {
+                            D3D12RayTracingScene3D scene = new D3D12RayTracingScene3D();
+                            scene.CamPosX = 0.0f; scene.CamPosY = 0.2f; scene.CamPosZ = 3.2f;
+                            scene.CamTargetX = 0.0f; scene.CamTargetY = 0.0f; scene.CamTargetZ = 0.0f;
+                            scene.LightDirX = 0.4f; scene.LightDirY = 0.8f; scene.LightDirZ = 0.5f;
+                            scene.ShadowSampleCount = 2;
+                            scene.ReflectionStrength = 0.35f;
+                            scene.Exposure = 1.2f;
+
+                            bool bOk = liveVk.BuildScene(triBuf, triCount);
+                            bool tOk = bOk && liveVk.TraceFrame(scene, true);
+                            byte[] rgba = new byte[64 * 64 * 4];
+                            bool rbOk = tOk && liveVk.ReadbackRgba8(rgba);
+                            if (!rbOk) {
+                                Console.WriteLine("FAIL_VK_LIVE");
+                                return 7;
+                            }
+                            int cOff = (32 * 64 + 32) * 4;
+                            if (rgba[cOff] < 40) {
+                                Console.WriteLine("FAIL_VK_PIXEL");
+                                return 8;
+                            }
+                        }
+                    } finally {
+                        liveVk.Dispose();
+                    }
+                }
+            } finally {
+                vkDev.Dispose();
+            }
+        } finally {
+            NativeMemory.Free(triBuf);
+        }
+
+        // 6. 验证 UniversalMasterRenderer3D Software 回落路径安全拒绝与零泄漏
+        UniversalMasterRenderer3D master = new UniversalMasterRenderer3D();
+        try {
+            if (!master.InitializeBackend(GpuBackendKind3D.Software, 64, 64, 0, 16, UniversalMasterRenderer3D.DeviceIndexAuto)) {
+                Console.WriteLine("FAIL_MASTER_SW");
+                return 9;
+            }
+            if (master.EnableRayTracing(true) || master.RayTracingReady || master.RayTracingHardwareSupported) {
+                Console.WriteLine("FAIL_MASTER_SW_RT");
+                return 10;
+            }
+        } finally {
+            master.Dispose();
+        }
+
+        Console.WriteLine("CROSS_PLATFORM_RAYTRACING_OK");
+        return 0;
+    }
+}

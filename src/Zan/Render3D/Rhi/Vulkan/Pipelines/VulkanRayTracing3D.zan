@@ -1,0 +1,250 @@
+// VulkanRayTracing3D.zan: 纯 Zan 原生 Vulkan GPU 光线追踪管线（硬件 RayQuery 探测 + 纯 Zan SPIR-V 1.0 Compute 光追，零 C 胶水）。
+//
+// 与 D3D12RayTracing3D / MetalRayTracing3D 1:1 齐平：
+//   - 共享 64 字节 TriRec 三角形格式与 D3D12RayTracingScene3D 场景参数；
+//   - 集成 VulkanRayQuery3D 硬件扩展探测（VK_KHR_acceleration_structure + VK_KHR_ray_query + VK_KHR_buffer_device_address）；
+//   - 单 Pass 8×8×1 SPIR-V 1.0 Compute 光追管线：主光线求交 + 面光源多采样软阴影 + 1 次弹射镜面反射 + ACES Filmic + Gamma 2.2；
+//   - 支持零拷贝 PresentToSwapchain 与 ReadbackRgba8/Ptr。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.Vulkan.Shaders;
+
+namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+public sealed class VulkanRayTracing3D : IDisposable {
+    public const int TriangleRecordBytes = 64;
+    private const long UboBytes = 80L;
+
+    private VulkanDevice3D vk;
+    private int width;
+    private int height;
+    private int triangleCount;
+    private bool ready;
+    private bool supportsHardwareRt;
+
+    private ulong dsl;
+    private ulong pipeLayout;
+    private ulong descPool;
+    private ulong descSet;
+    private ulong pipeRt;
+
+    private ulong outImg;
+    private ulong outMem;
+    private ulong outView;
+
+    private long uboBuf;
+    private long triBuf;
+    private long readbackBuf;
+    private bool descBound;
+
+    public VulkanRayTracing3D(VulkanDevice3D device) {
+        this.vk = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int Width { get { return this.width; } }
+    public int Height { get { return this.height; } }
+    public int TriangleCount { get { return this.triangleCount; } }
+    public bool SupportsHardwareRayTracing { get { return this.supportsHardwareRt; } }
+    public ulong OutputImage { get { return this.outImg; } }
+    public ulong OutputImageView { get { return this.outView; } }
+
+    public bool Initialize(int targetWidth, int targetHeight, bool allowHardwareRt) {
+        if (this.ready) { return true; }
+        if (this.vk == null || !this.vk.IsReady || !this.vk.HasComputeImageProcs || !this.vk.SupportsStorageRgba8
+            || targetWidth <= 0 || targetHeight <= 0) {
+            return false;
+        }
+
+        this.width = targetWidth;
+        this.height = targetHeight;
+        this.supportsHardwareRt = false;
+
+        if (allowHardwareRt) {
+            VulkanRayQuery3D probe = new VulkanRayQuery3D(this.vk);
+            if (probe.Probe()) {
+                this.supportsHardwareRt = probe.SupportsHardwareRayTracing;
+            }
+        }
+
+        // 1. 输出 Storage Image (VK_FORMAT_R8G8B8A8_UNORM = 37)
+        if (!this.vk.CreateImage2D(this.width, this.height, 37u, 0x0Du, 1u,
+                                   out this.outImg, out this.outMem, out this.outView)) {
+            this.Dispose(); return false;
+        }
+
+        // 2. 80B UBO (5 × vec4)
+        this.uboBuf = this.vk.CreateBuffer(UboBytes, GpuBufferUsage3D.Upload | GpuBufferUsage3D.Uniform);
+        if (this.uboBuf == 0L) { this.Dispose(); return false; }
+
+        // 3. Descriptor Set Layout (0=UBO, 1=SSBO gTris, 2=StorageImage gOut)
+        this.dsl = this.vk.CreateSequentialDescSetLayout(new uint[] { 6u, 7u, 3u }, 0x20u);
+        if (this.dsl == 0UL) { this.Dispose(); return false; }
+
+        // 4. Pipeline Layout
+        this.pipeLayout = this.vk.CreatePipelineLayout(this.dsl, 0u, 0u);
+        if (this.pipeLayout == 0UL) { this.Dispose(); return false; }
+
+        // 5. Compute Pipeline (Pure-Zan SPIR-V 1.0)
+        ulong mod = this.vk.CreateShaderModule(VulkanRayTracingShaders3D.BuildRayTraceSpirv());
+        if (mod == 0UL) { this.Dispose(); return false; }
+        this.pipeRt = this.vk.CreateComputePipeline(mod, this.pipeLayout);
+        this.vk.DestroyShaderModule(ref mod);
+        if (this.pipeRt == 0UL) { this.Dispose(); return false; }
+
+        // 6. Descriptor Pool & Set
+        this.descPool = this.vk.CreateDescPool(
+            1u, 0u,
+            new uint[] { 6u, 7u, 3u },
+            new uint[] { 1u, 1u, 1u });
+        if (this.descPool == 0UL) { this.Dispose(); return false; }
+
+        this.descSet = this.vk.AllocDescSet(this.descPool, this.dsl);
+        if (this.descSet == 0UL) { this.Dispose(); return false; }
+
+        this.descBound = false;
+        this.ready = true;
+        return true;
+    }
+
+    private void UpdateDescriptors() {
+        ulong vkUbo = this.vk.GetVkBufferHandle(this.uboBuf);
+        ulong vkTri = this.vk.GetVkBufferHandle(this.triBuf);
+        ulong triBytes = (ulong)((long)this.triangleCount * (long)TriangleRecordBytes);
+
+        this.vk.UpdateSingleBufferDesc(this.descSet, 0u, 6u, vkUbo, (ulong)UboBytes);
+        this.vk.UpdateSingleBufferDesc(this.descSet, 1u, 7u, vkTri, triBytes);
+        this.vk.UpdateSingleImageDesc(this.descSet, 2u, 3u, 0UL, this.outView, 1u);
+        this.descBound = true;
+    }
+
+    public bool BuildScene(nint triangles64B, int triCount) {
+        if (!this.ready || triangles64B == (nint)0 || triCount <= 0) { return false; }
+        this.vk.WaitIdle();
+        if (this.triBuf != 0L) { this.vk.DestroyBuffer(this.triBuf); this.triBuf = 0L; }
+        long bytes = (long)triCount * (long)TriangleRecordBytes;
+        this.triBuf = this.vk.CreateBuffer(bytes, GpuBufferUsage3D.Upload | GpuBufferUsage3D.Storage);
+        if (this.triBuf == 0L || !this.vk.UploadBuffer(this.triBuf, triangles64B, bytes, 0L)) {
+            if (this.triBuf != 0L) { this.vk.DestroyBuffer(this.triBuf); this.triBuf = 0L; }
+            this.triangleCount = 0;
+            this.descBound = false;
+            return false;
+        }
+        this.triangleCount = triCount;
+        this.UpdateDescriptors();
+        return true;
+    }
+
+    public bool TraceFrame(D3D12RayTracingScene3D scene, bool copyToReadback) {
+        if (!this.ready || scene == null || this.triangleCount <= 0 || this.triBuf == 0L || !this.descBound) { return false; }
+
+        nint ubo = NativeMemory.Alloc(UboBytes);
+        if (ubo == (nint)0) { return false; }
+        NativeMemory.Fill(ubo, 0, UboBytes);
+        NativeMemory.At<float>(ubo, 0L)  = scene.CamPosX;    NativeMemory.At<float>(ubo, 1L)  = scene.CamPosY;
+        NativeMemory.At<float>(ubo, 2L)  = scene.CamPosZ;    NativeMemory.At<float>(ubo, 3L)  = scene.FovYRad;
+        NativeMemory.At<float>(ubo, 4L)  = scene.CamTargetX; NativeMemory.At<float>(ubo, 5L)  = scene.CamTargetY;
+        NativeMemory.At<float>(ubo, 6L)  = scene.CamTargetZ; NativeMemory.At<float>(ubo, 7L)  = scene.Exposure;
+        NativeMemory.At<float>(ubo, 8L)  = scene.LightDirX;  NativeMemory.At<float>(ubo, 9L)  = scene.LightDirY;
+        NativeMemory.At<float>(ubo, 10L) = scene.LightDirZ;  NativeMemory.At<float>(ubo, 11L) = scene.LightAngularRadius;
+        NativeMemory.At<float>(ubo, 12L) = scene.ReflectionStrength;
+        NativeMemory.At<float>(ubo, 13L) = (float)(scene.ShadowSampleCount > 0 ? scene.ShadowSampleCount : 1);
+        NativeMemory.At<float>(ubo, 14L) = (float)this.width;
+        NativeMemory.At<float>(ubo, 15L) = (float)this.height;
+        NativeMemory.At<float>(ubo, 16L) = (float)this.triangleCount;
+        bool upOk = this.vk.UploadBuffer(this.uboBuf, ubo, UboBytes, 0L);
+        NativeMemory.Free(ubo);
+        if (!upOk) { return false; }
+
+        ulong rbVk = 0UL;
+        if (copyToReadback) {
+            rbVk = this.vk.EnsureReadbackVkBuffer(ref this.readbackBuf, this.width, this.height);
+            if (rbVk == 0UL) { return false; }
+        }
+
+        nint dsPtr = NativeMemory.Alloc(8);
+        nint bar = NativeMemory.Alloc(72);
+        nint copyReg = NativeMemory.Alloc(56);
+        bool ok = false;
+        try {
+            if (dsPtr == (nint)0 || bar == (nint)0 || copyReg == (nint)0) { return false; }
+            NativeMemory.Write<ulong>(dsPtr, this.descSet);
+            NativeMemory.Fill(copyReg, 0, 56);
+            NativeMemory.Write<uint>(copyReg + (nint)16, 1u);
+            NativeMemory.Write<uint>(copyReg + (nint)28, 1u);
+            NativeMemory.Write<uint>(copyReg + (nint)44, (uint)this.width);
+            NativeMemory.Write<uint>(copyReg + (nint)48, (uint)this.height);
+            NativeMemory.Write<uint>(copyReg + (nint)52, 1u);
+
+            uint gx = (uint)((this.width + 7) / 8);
+            uint gy = (uint)((this.height + 7) / 8);
+
+            ok = this.vk.SubmitCommandInternal(() => {
+                nint cmd = this.vk.RawCommandBuffer;
+                this.vk.EmitImageBarrier(cmd, bar, this.outImg, 0u, 1u, 0u, 0x40u, 0x0001u, 0x0800u);
+
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.pipeRt);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.pipeLayout, 0u, 1u, dsPtr, 0u, (nint)0);
+                NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, gx, gy, 1u);
+
+                this.vk.EmitImageBarrier(cmd, bar, this.outImg, 1u, 6u, 0x40u, 0x0800u, 0x0800u, 0x1000u);
+                if (copyToReadback && rbVk != 0UL) {
+                    NativeMemory.InvokeVoid(this.vk.FnCmdCopyImageToBuffer, cmd, this.outImg, 6u, rbVk, 1u, copyReg);
+                }
+            });
+        } finally {
+            if (copyReg != (nint)0) { NativeMemory.Free(copyReg); }
+            if (bar != (nint)0) { NativeMemory.Free(bar); }
+            if (dsPtr != (nint)0) { NativeMemory.Free(dsPtr); }
+        }
+        return ok;
+    }
+
+    public bool PresentToSwapchain(VulkanSwapchain3D swapchain) {
+        if (!this.ready || swapchain == null || !swapchain.IsReady || this.outImg == 0UL) { return false; }
+        return swapchain.PresentFromImage(this.outImg, this.width, this.height);
+    }
+
+    public bool ReadbackRgba8(nint dstRgbaPtr) {
+        if (!this.ready || this.readbackBuf == 0L || dstRgbaPtr == (nint)0) { return false; }
+        return this.vk.ReadbackBuffer(this.readbackBuf, dstRgbaPtr, (long)this.width * (long)this.height * 4L, 0L);
+    }
+
+    public bool ReadbackRgba8(byte[] dstRgba) {
+        if (!this.ready || this.readbackBuf == 0L || dstRgba == null) { return false; }
+        long bytes = (long)this.width * (long)this.height * 4L;
+        if ((long)dstRgba.Length < bytes) { return false; }
+        nint tmp = NativeMemory.Alloc(bytes);
+        if (tmp == (nint)0) { return false; }
+        try {
+            if (!this.ReadbackRgba8(tmp)) { return false; }
+            for (int i = 0; i < (int)bytes; i = i + 1) { dstRgba[i] = NativeMemory.At<byte>(tmp, (long)i); }
+            return true;
+        } finally {
+            NativeMemory.Free(tmp);
+        }
+    }
+
+    public void Dispose() {
+        if (this.vk != null && this.vk.IsReady) {
+            this.vk.WaitIdle();
+            this.vk.DestroyPipeline(ref this.pipeRt);
+            this.vk.DestroyPipelineLayout(ref this.pipeLayout);
+            this.vk.DestroyDescPool(ref this.descPool);
+            this.vk.DestroyDescSetLayout(ref this.dsl);
+            this.vk.DestroyImageTriple(ref this.outImg, ref this.outMem, ref this.outView);
+            if (this.readbackBuf != 0L) { this.vk.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
+            if (this.triBuf != 0L)      { this.vk.DestroyBuffer(this.triBuf);      this.triBuf = 0L; }
+            if (this.uboBuf != 0L)      { this.vk.DestroyBuffer(this.uboBuf);      this.uboBuf = 0L; }
+        }
+        this.descSet = 0UL;
+        this.descBound = false;
+        this.triangleCount = 0;
+        this.supportsHardwareRt = false;
+        this.ready = false;
+    }
+}
