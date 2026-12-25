@@ -14,69 +14,6 @@ using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 
-public sealed class D3D12ShadowScene3D {
-    public float[] ViewProjColMajor;      // 16 floats
-    public float[] LightViewProjColMajor; // 16 floats
-    public float LightDirX; public float LightDirY; public float LightDirZ;
-    public float ShadowBias;
-    public float CamPosX;   public float CamPosY;   public float CamPosZ;
-    public float ShadowStrength; // 0..1，阴影区直光衰减系数（默认 0.72）
-    public float LightR;    public float LightG;    public float LightB;
-    public float Ambient;
-    public float Roughness;
-    public float Metallic;
-    public float Exposure;
-    public float AlphaCutoff;
-    public float NormalStrength;
-    public float AoStrength;
-    public bool UseNormalTexture;
-    public bool UseOrmTexture;
-    public float HemiSkyR;    public float HemiSkyG;    public float HemiSkyB;
-    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
-    public bool HemiEnabled;
-    public float WindTime;
-    public float WindStrength;
-    public float FogR;        public float FogG;        public float FogB;
-    public float FogDensity;
-    public bool FlipYForVulkanViewProj;
-
-    public D3D12ShadowScene3D() {
-        this.ViewProjColMajor = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
-        this.LightViewProjColMajor = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
-        this.LightDirX = 0.45f; this.LightDirY = 0.78f; this.LightDirZ = 0.43f;
-        this.ShadowBias = 0.0025f;
-        this.CamPosX = 0.0f; this.CamPosY = 12.0f; this.CamPosZ = 22.0f;
-        this.ShadowStrength = 0.72f;
-        this.LightR = 1.40f; this.LightG = 1.36f; this.LightB = 1.30f;
-        this.Ambient = 0.24f;
-        this.Roughness = 0.42f;
-        this.Metallic = 0.12f;
-        this.Exposure = 1.0f;
-        this.AlphaCutoff = 0.0f;
-        this.NormalStrength = 1.0f;
-        this.AoStrength = 1.0f;
-        this.UseNormalTexture = true;
-        this.UseOrmTexture = true;
-        this.HemiSkyR = 0.28f;    this.HemiSkyG = 0.34f;    this.HemiSkyB = 0.44f;
-        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
-        this.HemiEnabled = false;
-        this.WindTime = 0.0f;
-        this.WindStrength = 0.0f;
-        this.FogR = 0.62f;        this.FogG = 0.70f;        this.FogB = 0.78f;
-        this.FogDensity = 0.0f;
-        this.FlipYForVulkanViewProj = true;
-    }
-
-    // 构造方向光正交阴影投影矩阵（[0,1] 深度，适配 D3D12 与 Vulkan）。
-    public static float[] BuildDirectionalLightOrthoColMajor(
-        float dirX, float dirY, float dirZ,
-        float targetX, float targetY, float targetZ,
-        float halfExtent, float dist, float zNear, float zFar, bool vulkanFlipY) {
-        return PixelTransfer3D.BuildDirectionalLightOrthoColMajor(
-            dirX, dirY, dirZ, targetX, targetY, targetZ, halfExtent, dist, zNear, zFar, vulkanFlipY);
-    }
-}
-
 public sealed class D3D12InstancedShadowPipeline3D {
     public const int VertexStrideBytes = 48;
     public const int InstanceStrideBytes = 80; // mat4 world(64B) + vec4 baseColor(16B)

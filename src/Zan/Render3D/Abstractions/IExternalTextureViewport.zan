@@ -1,0 +1,25 @@
+using System;
+
+namespace Zan.Render3D.Abstractions;
+
+// 现代显式 3D RHI（Metal / Direct3D 12 / OpenGL）与 2D 宿主表面的原生纹理零拷贝桥接扩展：
+// 避免 EnsureGlForEmbedding 强制把 macOS Metal 降级为 OpenGL，并彻底消除每帧 GPU->CPU Readback 与 CPU->GPU Upload。
+public interface IExternalTextureViewport {
+    int ActiveBackendKind();
+    nint ActiveNativeDevice();
+    bool PresentExternalTexture(
+        int surfaceId,
+        int backendKind,
+        nint nativeDevice,
+        nint nativeTexture,
+        int texWidth,
+        int texHeight,
+        uint resourceState,
+        bool flipY,
+        int x,
+        int y,
+        int w,
+        int h
+    );
+    void EvictExternalTexture(nint nativeTexture);
+}

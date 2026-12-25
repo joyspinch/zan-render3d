@@ -6,23 +6,6 @@ using System.Collections.Generic;
 
 namespace Zan.Render3D.Rhi;
 
-public enum GpuTextureFormat3D {
-    Rgba8Unorm = 0, // 32 bpp (4 B/px)
-    Bc1Unorm   = 1, // DXT1: 4 bpp (8 B / 4x4 block, 8:1 压缩)
-    Bc3Unorm   = 2, // DXT5: 8 bpp (16 B / 4x4 block, 4:1 压缩)
-    Bc5Unorm   = 3, // RGTC2/ATI2: 8 bpp (16 B / 4x4 block, 4:1 双通道法线贴图)
-    Bc7Unorm   = 4  // BPTC: 8 bpp (16 B / 4x4 block, 4:1 高质量 PBR 色彩/材质)
-}
-
-public sealed class GpuTextureMip3D {
-    public int Width;
-    public int Height;
-    public int RowBytes;
-    public int RowCount;
-    public int ByteSize;
-    public int DataOffset;
-}
-
 public sealed class GpuTextureData3D {
     private const uint DdsMagic = 0x20534444u;   // "DDS "
     private const uint FourCcDxt1 = 0x31545844u; // "DXT1"

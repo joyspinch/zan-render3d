@@ -1,0 +1,30 @@
+// MeshletBuilder3D.zan: 跨平台 Meshlet 网格集群切分器（≤64 顶点 / ≤124 三角形）+ 包围球/背面法线锥生成 + Mesh Shader 契约。
+
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Render3D.Rhi;
+
+public sealed class MeshletDesc3D {
+    public const int GpuStrideBytes = 64;
+
+    public uint VertexOffset;
+    public uint TriangleOffset;
+    public uint VertexCount;
+    public uint TriangleCount;
+
+    public float BoundCenterX;
+    public float BoundCenterY;
+    public float BoundCenterZ;
+    public float BoundRadius;
+
+    public float ConeApexX;
+    public float ConeApexY;
+    public float ConeApexZ;
+    public float ConeCutoff;
+
+    public float ConeAxisX;
+    public float ConeAxisY;
+    public float ConeAxisZ;
+    public uint Flags;
+}

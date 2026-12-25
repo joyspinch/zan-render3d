@@ -15,68 +15,6 @@ using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 
-public sealed class D3D12CsmScene3D {
-    public float[] ViewProjColMajor;   // 16 floats
-    public float[] CascadeVp0ColMajor; // 16 floats (Near)
-    public float[] CascadeVp1ColMajor; // 16 floats (Mid)
-    public float[] CascadeVp2ColMajor; // 16 floats (Far)
-    public float Split0;
-    public float Split1;
-    public float Split2;
-    public float CamPosX;     public float CamPosY;     public float CamPosZ;
-    public float CamForwardX; public float CamForwardY; public float CamForwardZ;
-    public float LightDirX;   public float LightDirY;   public float LightDirZ; // 指向光源（toLight）
-    public float LightR;      public float LightG;      public float LightB;
-    public float Ambient;
-    public float Roughness;
-    public float Metallic;
-    public float ShadowBias;
-    public float ShadowStrength;
-    public float Exposure;
-    public bool EnableShadows;
-    public bool FlipYForVulkanViewProj;
-
-    public D3D12CsmScene3D() {
-        this.ViewProjColMajor   = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
-        this.CascadeVp0ColMajor = new float[16];
-        this.CascadeVp1ColMajor = new float[16];
-        this.CascadeVp2ColMajor = new float[16];
-        this.Split0 = 16.0f;
-        this.Split1 = 42.0f;
-        this.Split2 = 120.0f;
-        this.CamPosX = 0.0f; this.CamPosY = 4.0f; this.CamPosZ = 10.0f;
-        this.CamForwardX = 0.0f; this.CamForwardY = 0.0f; this.CamForwardZ = -1.0f;
-        this.LightDirX = 0.35f; this.LightDirY = 0.85f; this.LightDirZ = 0.40f;
-        this.LightR = 1.25f; this.LightG = 1.25f; this.LightB = 1.20f;
-        this.Ambient = 0.22f;
-        this.Roughness = 0.45f;
-        this.Metallic = 0.08f;
-        this.ShadowBias = 0.0020f;
-        this.ShadowStrength = 0.84f;
-        this.Exposure = 1.0f;
-        this.EnableShadows = true;
-        this.FlipYForVulkanViewProj = true;
-    }
-
-    // 计算 Practical Log-Linear 3 级联切分深度与 Texel-Snapped 防闪烁正交光空间矩阵（与 VulkanCsmLighting3D 数学同构）。
-    public void ComputeCascadeSplitsAndMatrices(
-        float camPosX, float camPosY, float camPosZ,
-        float camFwdX, float camFwdY, float camFwdZ,
-        float fovYRad, float aspect, float nearPlane, float farPlane,
-        float lambda, int cascadeTileSize) {
-        this.CamPosX = camPosX; this.CamPosY = camPosY; this.CamPosZ = camPosZ;
-        PixelTransfer3D.ComputeCascadeSplitsAndMatrices(
-            this.LightDirX, this.LightDirY, this.LightDirZ,
-            camPosX, camPosY, camPosZ,
-            camFwdX, camFwdY, camFwdZ,
-            fovYRad, aspect, nearPlane, farPlane,
-            lambda, cascadeTileSize,
-            ref this.CascadeVp0ColMajor, ref this.CascadeVp1ColMajor, ref this.CascadeVp2ColMajor,
-            out this.CamForwardX, out this.CamForwardY, out this.CamForwardZ,
-            out this.Split0, out this.Split1, out this.Split2);
-    }
-}
-
 public sealed class D3D12CsmPipeline3D {
     public const int VertexStrideBytes = 48;
     public const int InstanceStrideBytes = 80;

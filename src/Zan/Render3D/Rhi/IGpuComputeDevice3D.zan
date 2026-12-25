@@ -11,15 +11,6 @@ using Zan.Render3D.Quality;
 
 namespace Zan.Render3D.Rhi;
 
-public static class GpuBufferUsage3D {
-    public const int Storage = 1;
-    public const int Uniform = 2;
-    public const int Indirect = 4;
-    public const int Upload = 8;
-    public const int Readback = 16;
-    public const int DeviceLocal = 32;
-}
-
 public interface IGpuComputeDevice3D : IDisposable {
     GpuBackendKind3D BackendKind { get; }
     GpuCapabilities3D Capabilities { get; }

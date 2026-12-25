@@ -14,24 +14,6 @@ using Zan.Render3D.Rhi.Vulkan.Shaders;
 
 namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
 
-public sealed class VulkanPostConfig3D {
-    public float BloomThreshold;
-    public float BloomIntensity;
-    public float BloomSpread;
-    public float FxaaStrength;
-    public float VignetteStrength;
-    public float Exposure;
-
-    public VulkanPostConfig3D() {
-        this.BloomThreshold = 0.72f;
-        this.BloomIntensity = 0.85f;
-        this.BloomSpread = 2.0f;
-        this.FxaaStrength = 1.0f;
-        this.VignetteStrength = 0.25f;
-        this.Exposure = 1.0f;
-    }
-}
-
 public sealed class VulkanPostProcess3D {
     private const uint VkFormatR8G8B8A8Unorm = 37u;
 

@@ -14,28 +14,6 @@ using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 
-public sealed class D3D12PostConfig3D {
-    public float BloomThreshold;
-    public float BloomIntensity;
-    public float Exposure;
-    public float VignetteStrength;
-    public float FxaaStrength;
-    public bool EnableBloom;
-    public bool EnableFxaa;
-    public bool EnableAces;
-
-    public D3D12PostConfig3D() {
-        this.BloomThreshold = 0.72f;
-        this.BloomIntensity = 0.85f;
-        this.Exposure = 1.0f;
-        this.VignetteStrength = 0.25f;
-        this.FxaaStrength = 0.75f;
-        this.EnableBloom = true;
-        this.EnableFxaa = true;
-        this.EnableAces = true;
-    }
-}
-
 public sealed class D3D12PostProcess3D {
     private const uint DxgiFormatR8G8B8A8Unorm = 28u;
     private const uint StateRenderTarget = 0x4u;

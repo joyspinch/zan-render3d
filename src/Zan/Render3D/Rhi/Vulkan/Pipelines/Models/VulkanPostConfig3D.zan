@@ -1,0 +1,33 @@
+// VulkanPostProcess3D.zan: 纯 Zan 原生 Vulkan 1.4 硬件后处理计算管线（零 C 胶水、零 OpenGL）。
+//
+// 单次提交 4 步全 GPU Compute 流水线（8x8 Workgroup）：
+//   1. Pass A：半分辨率 4-tap 下采样 + 感知亮度软阈值 Bloom 高光提取（bloomA）；
+//   2. Pass B1/B2：9-tap 可分离高斯模糊水平+垂直乒乓滤波（bloomA <-> bloomB）；
+//   3. Pass C：1080p/4K 亮度感知 FXAA 3.11 边缘抗锯齿 + Bloom 辉光叠加 + 曝光 + 径向暗角合成（outputImg）；
+//   4. 零拷贝衔接：支持直连 VulkanRasterPipeline3D / VulkanInstancedShadowPipeline3D，输出直出 VulkanSwapchain3D 或 ReadbackRgba8。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.Vulkan.Shaders;
+
+namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+public sealed class VulkanPostConfig3D {
+    public float BloomThreshold;
+    public float BloomIntensity;
+    public float BloomSpread;
+    public float FxaaStrength;
+    public float VignetteStrength;
+    public float Exposure;
+
+    public VulkanPostConfig3D() {
+        this.BloomThreshold = 0.72f;
+        this.BloomIntensity = 0.85f;
+        this.BloomSpread = 2.0f;
+        this.FxaaStrength = 1.0f;
+        this.VignetteStrength = 0.25f;
+        this.Exposure = 1.0f;
+    }
+}

@@ -1,0 +1,40 @@
+// VulkanSsrTaa3D.zan: 纯 Zan 原生 Vulkan 1.4 硬件屏幕空间反射（Compute SSR）+ 乒乓历史帧时间抗锯齿（Compute TAA）。
+//
+// 零 C 胶水、零 OpenGL：
+//   - Pass 1 (Compute SSR)：零拷贝直采 VulkanDeferredPipeline3D 的 3-MRT G-Buffer（Albedo+Rough, Normal+Metal, WorldPos+GeoFlag）
+//     与当前光照帧，执行世界空间反射光线步进 + 线性相机距离厚度判定 + 边缘淡出 + Schlick 菲涅尔衰减混合；
+//   - Pass 2 (Compute TAA)：基于 WorldPos + PrevViewProj 的精确重投影 + 展开 3x3 邻域 RGB AABB 裁剪防鬼影 + 双历史帧乒乓混合；
+//   - 内置 Halton(2,3) 亚像素抖动生成器（ComputeHaltonJitter / BuildJitteredViewProj），支持三帧并发环、零拷贝衔接
+//     VulkanPostProcess3D（Bloom+FXAA+Vignette）与 VulkanSwapchain3D。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.Vulkan.Shaders;
+
+namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+public sealed class VulkanSsrTaaConfig3D {
+    public bool EnableSsr;
+    public int SsrMaxSteps;
+    public float SsrStepSize;
+    public float SsrThickness;
+    public float SsrStrength;
+    public float SsrMaxRoughness;
+    public bool EnableTaa;
+    public float TaaAlpha;
+    public float TaaClampExpand;
+
+    public VulkanSsrTaaConfig3D() {
+        this.EnableSsr = true;
+        this.SsrMaxSteps = 32;
+        this.SsrStepSize = 0.25f;
+        this.SsrThickness = 0.55f;
+        this.SsrStrength = 0.88f;
+        this.SsrMaxRoughness = 0.65f;
+        this.EnableTaa = true;
+        this.TaaAlpha = 0.14f;
+        this.TaaClampExpand = 0.015f;
+    }
+}

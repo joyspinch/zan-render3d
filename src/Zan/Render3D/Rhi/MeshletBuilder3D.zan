@@ -5,65 +5,6 @@ using System.Collections.Generic;
 
 namespace Zan.Render3D.Rhi;
 
-public sealed class MeshletDesc3D {
-    public const int GpuStrideBytes = 64;
-
-    public uint VertexOffset;
-    public uint TriangleOffset;
-    public uint VertexCount;
-    public uint TriangleCount;
-
-    public float BoundCenterX;
-    public float BoundCenterY;
-    public float BoundCenterZ;
-    public float BoundRadius;
-
-    public float ConeApexX;
-    public float ConeApexY;
-    public float ConeApexZ;
-    public float ConeCutoff;
-
-    public float ConeAxisX;
-    public float ConeAxisY;
-    public float ConeAxisZ;
-    public uint Flags;
-}
-
-public sealed class MeshletData3D {
-    public List<MeshletDesc3D> Meshlets;
-    public uint[] UniqueVertexIndices;
-    public byte[] LocalPrimitiveIndices;
-    public int SourceVertexCount;
-    public int SourceTriangleCount;
-
-    public int MeshletCount { get { return this.Meshlets != null ? this.Meshlets.Count : 0; } }
-
-    public void PackToNative(nint dstPtr) {
-        if (dstPtr == (nint)0 || this.Meshlets == null) { return; }
-        int cnt = this.Meshlets.Count;
-        for (int i = 0; i < cnt; i = i + 1) {
-            MeshletDesc3D m = this.Meshlets[i];
-            nint p = dstPtr + (nint)((long)i * (long)MeshletDesc3D.GpuStrideBytes);
-            NativeMemory.Write<uint>(p + (nint)0, m.VertexOffset);
-            NativeMemory.Write<uint>(p + (nint)4, m.TriangleOffset);
-            NativeMemory.Write<uint>(p + (nint)8, m.VertexCount);
-            NativeMemory.Write<uint>(p + (nint)12, m.TriangleCount);
-            NativeMemory.Write<float>(p + (nint)16, m.BoundCenterX);
-            NativeMemory.Write<float>(p + (nint)20, m.BoundCenterY);
-            NativeMemory.Write<float>(p + (nint)24, m.BoundCenterZ);
-            NativeMemory.Write<float>(p + (nint)28, m.BoundRadius);
-            NativeMemory.Write<float>(p + (nint)32, m.ConeApexX);
-            NativeMemory.Write<float>(p + (nint)36, m.ConeApexY);
-            NativeMemory.Write<float>(p + (nint)40, m.ConeApexZ);
-            NativeMemory.Write<float>(p + (nint)44, m.ConeCutoff);
-            NativeMemory.Write<float>(p + (nint)48, m.ConeAxisX);
-            NativeMemory.Write<float>(p + (nint)52, m.ConeAxisY);
-            NativeMemory.Write<float>(p + (nint)56, m.ConeAxisZ);
-            NativeMemory.Write<uint>(p + (nint)60, m.Flags);
-        }
-    }
-}
-
 public static class MeshletBuilder3D {
     public const int DefaultMaxVertices = 64;
     public const int DefaultMaxTriangles = 124;

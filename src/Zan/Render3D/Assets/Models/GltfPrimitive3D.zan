@@ -1,0 +1,36 @@
+// GltfLoader3D.zan: 纯 Zan 零 C 胶水 glTF 2.0 / GLB 场景与骨骼资产加载器。
+//
+// 完整支持 Khronos glTF 2.0 / GLB 二进制容器（零第三方依赖，直接产出 Zan.Render3D 渲染管线原生布局）：
+//   - 解析 GLB 2.0 头（magic="glTF", version=2）与 JSON / BIN 块；
+//   - 解析 BufferView / Accessor（支持 interleaved byteStride、BYTE/UBYTE/SHORT/USHORT/UINT/FLOAT 与归一化属性）；
+//   - 解析 PBR 金属粗糙材质（baseColorFactor, metallicFactor, roughnessFactor, emissiveFactor, doubleSided）；
+//   - 解析层级场景图节点（matrix 或 TRS 四元数自动合成 Local/World 列主序矩阵）；
+//   - 解析骨骼蒙皮（JOINTS_0, WEIGHTS_0, inverseBindMatrices），直接产出：
+//       * 48B 静态顶点缓冲（直通 UniversalRenderer3D / UniversalMasterRenderer3D）；
+//       * 96B 骨骼蒙皮顶点缓冲 + 骨骼世界调色板（直通 UniversalSkinnedRenderer3D）；
+//       * 自动法线补全与 Gram-Schmidt 切线生成。
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Zan.Render3D.Assets;
+
+public sealed class GltfPrimitive3D {
+    public nint Vertices48B;
+    public nint SkinnedVertices96B;
+    public nint IndicesU32;
+    public int VertexCount;
+    public int IndexCount;
+    public int MaterialIndex;
+    public bool HasSkinning;
+
+    public void Dispose() {
+        if (this.IndicesU32 != (nint)0) { NativeMemory.Free(this.IndicesU32); this.IndicesU32 = (nint)0; }
+        if (this.SkinnedVertices96B != (nint)0) { NativeMemory.Free(this.SkinnedVertices96B); this.SkinnedVertices96B = (nint)0; }
+        if (this.Vertices48B != (nint)0) { NativeMemory.Free(this.Vertices48B); this.Vertices48B = (nint)0; }
+        this.VertexCount = 0; this.IndexCount = 0;
+    }
+}

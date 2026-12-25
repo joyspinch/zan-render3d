@@ -11,24 +11,6 @@ using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Rhi.Vulkan;
 
-public enum VulkanHardwareTier3D {
-    LowEndOrSoftware = 0,
-    IntegratedOrMobile = 1,
-    MidRangeDesktop = 2,
-    HighEndDesktop = 3
-}
-
-public enum VulkanRenderPath3D {
-    DeferredTiled1024 = 0,
-    ForwardCsm3Cascade = 1
-}
-public enum VulkanQualityPreset3D {
-    Low = 0,
-    Medium = 1,
-    High = 2,
-    Ultra = 3
-}
-
 public sealed class VulkanDeviceProfile3D {
     public VulkanHardwareTier3D HardwareTier;
     public VulkanQualityPreset3D RecommendedPreset;

@@ -11,13 +11,6 @@ using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Rhi.Vulkan;
 
-public enum VulkanDevicePreference3D {
-    AutoBest = 0,
-    DiscreteOnly = 1,
-    IntegratedPreferred = 2,
-    CpuOrAny = 3
-}
-
 internal sealed class VkBufferEntry {
     public long Handle;
     public ulong Buffer;
@@ -383,7 +376,6 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
         VkBufferEntry e = this.ResolveBuffer(bufferHandle);
         return e != null ? e.MappedPtr : (nint)0;
     }
-
 
     // 创建可用于顶点/索引缓冲的 Vulkan 显存缓冲（同时兼容 Upload/DeviceLocal/Transfer）
     public long CreateGeometryBuffer(long sizeBytes, bool isIndexBuffer, bool hostVisible) {

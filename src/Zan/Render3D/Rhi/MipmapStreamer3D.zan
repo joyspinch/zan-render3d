@@ -11,24 +11,6 @@ using System.Collections.Generic;
 
 namespace Zan.Render3D.Rhi;
 
-public sealed class StreamedTextureEntry3D {
-    public int TextureId;
-    public string Name;
-    public GpuTextureData3D SourceData;
-    public int FullMipCount;
-    public int TailMipStart;        // 常驻低清尾 Mip 起始级（绝不被驱逐）
-    public int ResidentTopMip;      // 当前 GPU 已就绪的最高清晰度 Mip（0 = 全清）
-    public int DesiredTopMip;       // 本帧相机期望的最高清晰度 Mip
-    public long ResidentBytes;      // 当前驻留显存字节数
-    public long LastUsedFrame;      // 最近被场景引用的帧号（用于 LRU 驱逐）
-
-    // 在途异步 DMA 上传状态
-    public bool HasPendingUpload;
-    public int PendingTargetMip;
-    public ulong PendingFenceValue;
-    public long PendingAddedBytes;
-}
-
 public sealed class MipmapStreamer3D {
     private long vramBudgetBytes;
     private long totalResidentBytes;

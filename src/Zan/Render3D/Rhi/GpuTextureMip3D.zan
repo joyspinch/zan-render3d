@@ -1,0 +1,16 @@
+// GpuTextureData3D.zan: 跨平台硬件压缩纹理描述（RGBA8 / BC1 / BC3 / BC5 / BC7）、标准 DDS（含 DX10 头与多级 Mip）
+// 纯 Zan 零依赖解析/打包器，以及 RGBA8 全 Mip 金字塔生成器。
+
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Render3D.Rhi;
+
+public sealed class GpuTextureMip3D {
+    public int Width;
+    public int Height;
+    public int RowBytes;
+    public int RowCount;
+    public int ByteSize;
+    public int DataOffset;
+}

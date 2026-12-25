@@ -13,20 +13,6 @@ using Zan.Render3D.Rhi.Vulkan.Shaders;
 
 namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
 
-public sealed class VulkanSvgfConfig3D {
-    public float TemporalAlpha;
-    public float PhiColor;
-    public int AtrousIterations;
-    public bool ResetHistory;
-
-    public VulkanSvgfConfig3D() {
-        this.TemporalAlpha = 0.12f;
-        this.PhiColor = 4.0f;
-        this.AtrousIterations = 3;
-        this.ResetHistory = false;
-    }
-}
-
 public sealed class VulkanSvgfDenoiser3D {
     private const uint VkFormatRgba8Unorm = 37u;
     private const uint VkFormatRgba16Sfloat = 97u;

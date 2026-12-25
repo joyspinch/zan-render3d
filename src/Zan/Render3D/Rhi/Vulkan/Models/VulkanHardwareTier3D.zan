@@ -1,0 +1,19 @@
+// VulkanDeviceProfile3D.zan: 跨设备/跨厂商 Vulkan 硬件分级画像与自适应降级配置器。
+//
+// 面向真实异构硬件（NVIDIA/AMD 独显、Intel/AMD 轻薄本核显、Apple Silicon MoltenVK、
+// Android/OHOS Adreno/Mali 移动端 TBDR、低显存旧卡与 CPU 软光栅/Lavapipe/SwiftShader）：
+//   - 基于真实探测到的设备类型、VRAM 大小、纹理尺寸上限、MRT 附件数、Compute 共享内存与工作组上限，
+//     自动判定硬件档位并给出安全不崩溃的渲染预算（CSM 瓦片尺寸自动钳位 <= maxTex2D/3，
+//     移动端 TBDR 或不支持 RGBA16F MRT / 256 线程工作组的设备自动切换 ForwardCsm3Cascade）。
+
+using System;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Vulkan;
+
+public enum VulkanHardwareTier3D {
+    LowEndOrSoftware = 0,
+    IntegratedOrMobile = 1,
+    MidRangeDesktop = 2,
+    HighEndDesktop = 3
+}

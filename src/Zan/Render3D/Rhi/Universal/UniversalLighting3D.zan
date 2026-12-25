@@ -1,0 +1,152 @@
+// UniversalRenderer3D.zan: 纯 Zan 跨平台、跨厂商、跨后端统一 3D PBR 渲染前端（零 C 胶水）。
+//
+// 自动适配所有设备与平台（单套 48B 顶点 / 索引 / 2D RGBA8 纹理 / 多物体批次 / PBR 光照 API）：
+//   - Apple Silicon (macOS / iOS arm64)：Native Metal -> MoltenVK Vulkan -> CPU 多核 SoftRaster3D
+//   - Windows (x64 / arm64)：Native Vulkan -> Native Direct3D 12 (HW / WARP) -> CPU 多核 SoftRaster3D
+//   - Linux / Android / OHOS：Native Vulkan -> CPU 多核 SoftRaster3D
+//   - WASM32 / 无头服务器 / 无 GPU 虚拟机：D3D12 WARP (Windows) 或 CPU 多核 SIMD SoftRaster3D
+//
+// 调用方既可 InitializeAuto(w, h) 自动选择当前机器最优后端，也可 InitializeBackend(...)
+// 显式指定任意后端与特定物理 GPU/适配器索引，获得完全一致的纹理采样、深度遮挡与 RGBA8 读回语义。
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using Zan.Render3D.Abstractions;
+using Zan.Render3D.Quality;
+using Zan.Render3D.Rhi;
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.D3D12;
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Metal.Pipelines;
+#endif
+#if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.OpenGl;
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.Vulkan;
+#endif
+using Zan.Render3D.Software;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+namespace Zan.Render3D.Rhi.Universal;
+
+public sealed class UniversalLighting3D {
+    public float[] ViewProjColMajor; // 16 floats (列主序，默认 Vulkan/D3D [0,1] 深度)
+    public float[] ModelColMajor;    // 16 floats (列主序)
+    public float LightDirX; public float LightDirY; public float LightDirZ;
+    public float CamPosX;   public float CamPosY;   public float CamPosZ;
+    public float LightR;    public float LightG;    public float LightB;
+    public float Roughness;
+    public float Metallic;
+    public float Ambient;
+    public float Exposure;
+    public float AlbedoR;   public float AlbedoG;   public float AlbedoB;
+    public float HemiSkyR;    public float HemiSkyG;    public float HemiSkyB;
+    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
+    public bool HemiEnabled;
+    public float WeatherStrength;
+    public bool ShadowsEnabled;
+    public float ShadowStrength;
+    public float ShadowHalfExtent;
+    public float ShadowCenterX; public float ShadowCenterY; public float ShadowCenterZ;
+    public bool FlipYForVulkanViewProj; // true: 输入矩阵为 Vulkan 翻转 Y 投影（D3D12/Metal/SoftRaster 自动对齐）
+
+    public UniversalLighting3D() {
+        this.ViewProjColMajor = new float[] {
+            1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1
+        };
+        this.ModelColMajor = new float[] {
+            1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1
+        };
+        this.LightDirX = 0.25f; this.LightDirY = 0.45f; this.LightDirZ = 0.85f;
+        this.CamPosX = 0.0f;    this.CamPosY = 0.0f;    this.CamPosZ = 6.0f;
+        this.LightR = 1.35f;    this.LightG = 1.32f;    this.LightB = 1.28f;
+        this.Roughness = 0.35f;
+        this.Metallic = 0.20f;
+        this.Ambient = 0.22f;
+        this.Exposure = 1.0f;
+        this.AlbedoR = 1.0f;    this.AlbedoG = 1.0f;    this.AlbedoB = 1.0f;
+        this.HemiSkyR = 0.28f;    this.HemiSkyG = 0.34f;    this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.WeatherStrength = 0.0f;
+        this.ShadowsEnabled = false;
+        this.ShadowStrength = 0.72f;
+        this.ShadowHalfExtent = 28.0f;
+        this.ShadowCenterX = 0.0f; this.ShadowCenterY = 0.0f; this.ShadowCenterZ = 0.0f;
+        this.FlipYForVulkanViewProj = true;
+    }
+
+    // 构造标准右手系 [0,1] 深度透视 ViewProj 列主序矩阵（可直接送入 Vulkan / D3D12 / Metal / SoftRaster3D）。
+    public static float[] BuildPerspectiveLookAtColMajor(
+        float eyeX, float eyeY, float eyeZ,
+        float tgtX, float tgtY, float tgtZ,
+        float fovYRad, float aspect, float zNear, float zFar, bool vulkanFlipY) {
+
+        float fx = tgtX - eyeX; float fy = tgtY - eyeY; float fz = tgtZ - eyeZ;
+        float fl = (float)Math.Sqrt((double)(fx * fx + fy * fy + fz * fz));
+        if (fl < 1e-6f) { fl = 1.0f; }
+        fx = fx / fl; fy = fy / fl; fz = fz / fl;
+
+        float rx = -fz; float ry = 0.0f; float rz = fx;
+        float rl = (float)Math.Sqrt((double)(rx * rx + rz * rz));
+        if (rl < 1e-6f) { rx = 1.0f; rz = 0.0f; rl = 1.0f; }
+        rx = rx / rl; rz = rz / rl;
+
+        float ux = ry * fz - rz * fy;
+        float uy = rz * fx - rx * fz;
+        float uz = rx * fy - ry * fx;
+
+        float[] v = new float[16];
+        v[0] = rx;  v[4] = ry;  v[8]  = rz;  v[12] = -(rx * eyeX + ry * eyeY + rz * eyeZ);
+        v[1] = ux;  v[5] = uy;  v[9]  = uz;  v[13] = -(ux * eyeX + uy * eyeY + uz * eyeZ);
+        v[2] = -fx; v[6] = -fy; v[10] = -fz; v[14] = (fx * eyeX + fy * eyeY + fz * eyeZ);
+        v[3] = 0.0f; v[7] = 0.0f; v[11] = 0.0f; v[15] = 1.0f;
+
+        float f = 1.0f / (float)Math.Tan((double)(fovYRad * 0.5f));
+        float[] p = new float[16];
+        p[0] = f / (aspect > 0.001f ? aspect : 1.0f);
+        p[5] = vulkanFlipY ? -f : f;
+        p[10] = zFar / (zNear - zFar);
+        p[11] = -1.0f;
+        p[14] = (zFar * zNear) / (zNear - zFar);
+
+        return MatMulColMajor(p, v);
+    }
+
+    public static float[] BuildTranslationColMajor(float tx, float ty, float tz) {
+        return new float[] {
+            1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  tx, ty, tz, 1
+        };
+    }
+
+    public static float[] MatMulColMajor(float[] a, float[] b) {
+        float[] r = new float[16];
+        MatMulColMajorInto(a, b, r);
+        return r;
+    }
+
+    // 写入调用方复用的 16 元结果数组（热路径免逐帧逐物体 new float[16]）。r 不得与 a/b 同一数组。
+    public static void MatMulColMajorInto(float[] a, float[] b, float[] r) {
+        if (a == null || b == null || r == null || a.Length < 16 || b.Length < 16 || r.Length < 16) {
+            throw new ArgumentException("MatMulColMajorInto requires three 4x4 matrices");
+        }
+        // 每列四行并行。保留标量版本的累加次序，避免融合乘加改变边缘像素。
+        Vector128 c0 = Vector128.Load(a, 0);
+        Vector128 c1 = Vector128.Load(a, 4);
+        Vector128 c2 = Vector128.Load(a, 8);
+        Vector128 c3 = Vector128.Load(a, 12);
+        for (int i = 0; i < 16; i += 4) {
+            Vector128 v = Vector128.AddFloat(Vector128.Create(0.0f), Vector128.Multiply(c0, Vector128.Create(b[i])));
+            v = Vector128.AddFloat(v, Vector128.Multiply(c1, Vector128.Create(b[i + 1])));
+            v = Vector128.AddFloat(v, Vector128.Multiply(c2, Vector128.Create(b[i + 2])));
+            v = Vector128.AddFloat(v, Vector128.Multiply(c3, Vector128.Create(b[i + 3])));
+            Vector128.Store(r, i, v);
+        }
+    }
+}

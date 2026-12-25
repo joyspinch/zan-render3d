@@ -1,0 +1,39 @@
+// OpenGlRasterPipeline3D.zan: 纯 Zan 零 C 胶水原生 OpenGL 3.3 Core / GLSL 330 PBR 离屏 FBO 与多物体合批管线。
+//
+// 1:1 对齐 MetalRasterPipeline3D / D3D12RasterPipeline3D：
+//   - 统一 48B 顶点布局（pos3f + nrm3f + uv2f + col4f）+ UInt32 索引；
+//   - 支持 2D RGBA8 Albedo / Normal / ORM 三通道纹理采样、Cotangent TBN 法线扰动、坡度风化与半球 Sky/Ground IBL；
+//   - 支持 2-Pass 1024x1024 硬件深度方向阴影贴图与 9-tap PCF 软阴影（关闭阴影时零额外开销）；
+//   - 内置 Vulkan/D3D12 [0,1] 深度与 +Y 坐标系自动对齐（cp.z = cp.z * 2 - cp.w），像素回读坐标 100% 一致；
+//   - 支持 glBlitFramebuffer + SwapBuffers 零 CPU 拷贝直出绑定窗口。
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+namespace Zan.Render3D.Rhi.OpenGl;
+
+public sealed class OpenGlDrawItem3D {
+    public long MeshHandle;
+    public long TextureHandle;
+    public long NormalTextureHandle;
+    public long OrmTextureHandle;
+    public float[] ModelColMajor;
+    public float AlbedoR; public float AlbedoG; public float AlbedoB;
+    public float Roughness;
+    public float Metallic;
+    public float NormalScale;
+    public float AoStrength;
+    public float AlphaCutoff;
+
+    public OpenGlDrawItem3D() {
+        this.AlbedoR = 1.0f; this.AlbedoG = 1.0f; this.AlbedoB = 1.0f;
+        this.Roughness = -1.0f;
+        this.Metallic = -1.0f;
+        this.NormalScale = 1.0f;
+        this.AoStrength = 1.0f;
+        this.AlphaCutoff = 0.0f;
+    }
+}

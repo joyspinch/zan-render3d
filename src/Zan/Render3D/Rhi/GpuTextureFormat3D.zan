@@ -1,0 +1,15 @@
+// GpuTextureData3D.zan: 跨平台硬件压缩纹理描述（RGBA8 / BC1 / BC3 / BC5 / BC7）、标准 DDS（含 DX10 头与多级 Mip）
+// 纯 Zan 零依赖解析/打包器，以及 RGBA8 全 Mip 金字塔生成器。
+
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Render3D.Rhi;
+
+public enum GpuTextureFormat3D {
+    Rgba8Unorm = 0, // 32 bpp (4 B/px)
+    Bc1Unorm   = 1, // DXT1: 4 bpp (8 B / 4x4 block, 8:1 压缩)
+    Bc3Unorm   = 2, // DXT5: 8 bpp (16 B / 4x4 block, 4:1 压缩)
+    Bc5Unorm   = 3, // RGTC2/ATI2: 8 bpp (16 B / 4x4 block, 4:1 双通道法线贴图)
+    Bc7Unorm   = 4  // BPTC: 8 bpp (16 B / 4x4 block, 4:1 高质量 PBR 色彩/材质)
+}

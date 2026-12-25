@@ -1,0 +1,23 @@
+// RenderGraph3D.zan: 跨后端声明式渲染图编译器（RHI-Agnostic Declarative RenderGraph / FrameGraph）。
+//
+// 核心能力（对标 Frostbite FrameGraph / UE5 RDG）：
+//   1. 声明式资源与 Pass 依赖图（DAG）：支持瞬态纹理/缓冲与外部导入资源，自动检测环依赖；
+//   2. 死 Pass 裁剪（Dead-Pass Elimination）：从最终输出与外部副作用 Pass 反向可达性分析，零成本剔除无用 Pass 与显存；
+//   3. 拓扑排序（Kahn + 声明序保序）与瞬态资源生命周期区间 [FirstPass, LastPass] 精确推导；
+//   4. 贪心区间显存别名打包（Interval Bin-Packing，64 KiB 对齐，自动区分 Non-RT/DS、RT/DS 与 Buffer 三个 Tier-1 兼容堆）；
+//   5. 自动状态追踪与批量屏障合并（Transition / UAV / Aliasing 屏障按 Pass 合并，零冗余同态转换）；
+//   6. 自动 Graphics <-> AsyncCompute 跨队列拆分与硬件同步点（RgSyncPoint3D）生成。
+
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace Zan.Render3D.Rhi;
+
+public enum RgTextureFormat3D {
+    Rgba8Unorm     = 0, // 4 B/px
+    Rgba16Float    = 1, // 8 B/px
+    R32Float       = 2, // 4 B/px
+    D32Float       = 3, // 4 B/px (depth)
+    R11G11B10Float = 4  // 4 B/px
+}

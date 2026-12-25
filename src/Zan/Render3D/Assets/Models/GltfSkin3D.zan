@@ -1,0 +1,64 @@
+// GltfLoader3D.zan: 纯 Zan 零 C 胶水 glTF 2.0 / GLB 场景与骨骼资产加载器。
+//
+// 完整支持 Khronos glTF 2.0 / GLB 二进制容器（零第三方依赖，直接产出 Zan.Render3D 渲染管线原生布局）：
+//   - 解析 GLB 2.0 头（magic="glTF", version=2）与 JSON / BIN 块；
+//   - 解析 BufferView / Accessor（支持 interleaved byteStride、BYTE/UBYTE/SHORT/USHORT/UINT/FLOAT 与归一化属性）；
+//   - 解析 PBR 金属粗糙材质（baseColorFactor, metallicFactor, roughnessFactor, emissiveFactor, doubleSided）；
+//   - 解析层级场景图节点（matrix 或 TRS 四元数自动合成 Local/World 列主序矩阵）；
+//   - 解析骨骼蒙皮（JOINTS_0, WEIGHTS_0, inverseBindMatrices），直接产出：
+//       * 48B 静态顶点缓冲（直通 UniversalRenderer3D / UniversalMasterRenderer3D）；
+//       * 96B 骨骼蒙皮顶点缓冲 + 骨骼世界调色板（直通 UniversalSkinnedRenderer3D）；
+//       * 自动法线补全与 Gram-Schmidt 切线生成。
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Zan.Render3D.Assets;
+
+public sealed class GltfSkin3D {
+    public string Name;
+    public int[] JointNodeIndices;
+    public float[] InverseBindMatrices; // 16 * JointCount col-major floats
+    private float[] ibmScratch;
+
+    public GltfSkin3D() {
+        this.Name = "";
+        this.JointNodeIndices = new int[0];
+        this.InverseBindMatrices = new float[0];
+        this.ibmScratch = new float[16];
+    }
+
+    public int JointCount { get { return this.JointNodeIndices != null ? this.JointNodeIndices.Length : 0; } }
+
+    // 零分配计算第 jointIndex 根骨骼的最终蒙皮矩阵并原位写入 dst[0..15]。
+    public void ComputeBoneMatrixInto(GltfScene3D scene, int jointIndex, float[] dst) {
+        if (dst == null || dst.Length < 16) { return; }
+        if (scene == null || this.JointNodeIndices == null || jointIndex < 0 || jointIndex >= this.JointNodeIndices.Length) {
+            GltfNode3D.WriteIdentityMat4(dst);
+            return;
+        }
+        int nodeIdx = this.JointNodeIndices[jointIndex];
+        if (nodeIdx >= 0 && nodeIdx < scene.Nodes.Count && scene.Nodes[nodeIdx].WorldMatrixColMajor != null) {
+            float[] world = scene.Nodes[nodeIdx].WorldMatrixColMajor;
+            if (this.InverseBindMatrices == null || this.InverseBindMatrices.Length < (jointIndex + 1) * 16) {
+                for (int i = 0; i < 16; i = i + 1) { dst[i] = world[i]; }
+                return;
+            }
+            int baseOff = jointIndex * 16;
+            for (int i = 0; i < 16; i = i + 1) { this.ibmScratch[i] = this.InverseBindMatrices[baseOff + i]; }
+            GltfLoader3D.MatMulColMajorInto(world, this.ibmScratch, dst);
+            return;
+        }
+        GltfNode3D.WriteIdentityMat4(dst);
+    }
+
+    // 计算第 jointIndex 根骨骼的最终蒙皮矩阵：WorldMatrix(jointNode) * InverseBindMatrix(jointIndex)（列主序 16 float）。
+    public float[] ComputeBoneMatrixColMajor(GltfScene3D scene, int jointIndex) {
+        float[] res = new float[16];
+        this.ComputeBoneMatrixInto(scene, jointIndex, res);
+        return res;
+    }
+}

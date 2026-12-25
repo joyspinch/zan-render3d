@@ -14,32 +14,6 @@ using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 
-public sealed class D3D12SsrTaaConfig3D {
-    public bool EnableSsr;
-    public int SsrMaxSteps;
-    public float SsrStepSize;
-    public float SsrThickness;
-    public float SsrStrength;
-    public float SsrMaxRoughness;
-    public bool EnableTaa;
-    public float TaaAlpha;
-    public float TaaClampExpand;
-    public bool FlipYForVulkanViewProj;
-
-    public D3D12SsrTaaConfig3D() {
-        this.EnableSsr = true;
-        this.SsrMaxSteps = 32;
-        this.SsrStepSize = 0.25f;
-        this.SsrThickness = 0.55f;
-        this.SsrStrength = 0.88f;
-        this.SsrMaxRoughness = 0.65f;
-        this.EnableTaa = true;
-        this.TaaAlpha = 0.14f;
-        this.TaaClampExpand = 0.015f;
-        this.FlipYForVulkanViewProj = true;
-    }
-}
-
 public sealed class D3D12SsrTaa3D {
     private const uint DxgiFormatR16G16B16A16Float = 10u;
     private const uint DxgiFormatR8G8B8A8Unorm = 28u;

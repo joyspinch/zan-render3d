@@ -15,68 +15,6 @@ using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 
-public sealed class D3D12RasterLighting3D {
-    public float[] ViewProjColMajor; // 16 floats
-    public float[] ModelColMajor;    // 16 floats
-    public float LightDirX; public float LightDirY; public float LightDirZ;
-    public float Roughness;
-    public float CamPosX; public float CamPosY; public float CamPosZ;
-    public float Metallic;
-    public float LightR; public float LightG; public float LightB;
-    public float Ambient;
-    public float Exposure;
-    public float AlbedoR; public float AlbedoG; public float AlbedoB;
-    public float NormalScale;
-    public float AoStrength;
-    public float AlphaCutoff;
-    public float HemiSkyR; public float HemiSkyG; public float HemiSkyB;
-    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
-    public bool HemiEnabled;
-    public float WeatherStrength;
-    public bool ShadowsEnabled;
-    public float ShadowStrength;
-    public float ShadowHalfExtent;
-    public float ShadowCenterX; public float ShadowCenterY; public float ShadowCenterZ;
-    public bool FlipYForVulkanViewProj; // true: 直接复用 Vulkan Y 翻转投影矩阵；false: 原生 D3D +Y 向上矩阵
-
-    public D3D12RasterLighting3D() {
-        this.ModelColMajor = new float[] {
-            1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1
-        };
-        this.LightDirX = 0.35f; this.LightDirY = 0.80f; this.LightDirZ = 0.48f;
-        this.Roughness = 0.42f;
-        this.CamPosX = 0.0f; this.CamPosY = 2.0f; this.CamPosZ = 6.0f;
-        this.Metallic = 0.12f;
-        this.LightR = 1.35f; this.LightG = 1.32f; this.LightB = 1.28f;
-        this.Ambient = 0.24f;
-        this.Exposure = 1.0f;
-        this.AlbedoR = 1.0f; this.AlbedoG = 1.0f; this.AlbedoB = 1.0f;
-        this.NormalScale = 1.0f;
-        this.AoStrength = 1.0f;
-        this.AlphaCutoff = 0.0f;
-        this.HemiSkyR = 0.28f; this.HemiSkyG = 0.34f; this.HemiSkyB = 0.44f;
-        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
-        this.HemiEnabled = false;
-        this.WeatherStrength = 0.0f;
-        this.ShadowsEnabled = false;
-        this.ShadowStrength = 0.72f;
-        this.ShadowHalfExtent = 28.0f;
-        this.ShadowCenterX = 0.0f; this.ShadowCenterY = 0.0f; this.ShadowCenterZ = 0.0f;
-        this.FlipYForVulkanViewProj = true;
-    }
-}
-
-public sealed class D3D12DrawItem3D {
-    public long VertexBuffer;
-    public int VertexCount;
-    public long IndexBuffer;
-    public int IndexCount;
-    public long TextureHandle;       // 0 = 内置 1x1 纯白纹理
-    public long NormalTextureHandle; // 0 = 内置 1x1 平坦法线 (128,128,255,255)
-    public long OrmTextureHandle;    // 0 = 内置 1x1 中性 ORM (1,1,1)
-    public D3D12RasterLighting3D Lighting;
-}
-
 internal sealed class D3D12TexEntry {
     public long Handle;
     public nint Resource;

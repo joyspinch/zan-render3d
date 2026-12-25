@@ -1,0 +1,67 @@
+// D3D12RasterPipeline3D.zan: 纯 Zan 原生 Direct3D 12 硬件 3D 多物体合批光栅化 + 2D SRV 纹理采样 + D32 深度 + 硬件方向软阴影 + GGX PBR 管线（零 C 胶水）。
+//
+// 全面覆盖 Windows 平台异构硬件：
+//   - 支持 NVIDIA / AMD 独显、Intel / AMD / Qualcomm 核显，以及无 GPU 环境的 Microsoft WARP 软件 D3D12；
+//   - 运行期通过 d3dcompiler_47.dll (D3DCompile) 编译 HLSL SM 5.0 双通道方向阴影(D32Float + 9-tap PCF) + Cook-Torrance GGX PBR + Cotangent TBN 法线 + 打包 ORM + 坡度风化 + 半球 IBL + ACES Filmic 着色器；
+//   - 统一 48B 顶点布局（Pos3 + Normal3 + UV2 + Color4，与 VulkanRasterPipeline3D / MetalRasterPipeline3D 完全一致）；
+//   - 支持 2D RGBA8 SRV 纹理创建（内置 1x1 纯白与 1x1 平坦法线默认纹理 + Shader-Visible 描述符堆 + 16x 各向异性采样器 + 硬件阴影比较采样器）与单帧多物体合批渲染。
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+namespace Zan.Render3D.Rhi.D3D12.Pipelines;
+
+public sealed class D3D12RasterLighting3D {
+    public float[] ViewProjColMajor; // 16 floats
+    public float[] ModelColMajor;    // 16 floats
+    public float LightDirX; public float LightDirY; public float LightDirZ;
+    public float Roughness;
+    public float CamPosX; public float CamPosY; public float CamPosZ;
+    public float Metallic;
+    public float LightR; public float LightG; public float LightB;
+    public float Ambient;
+    public float Exposure;
+    public float AlbedoR; public float AlbedoG; public float AlbedoB;
+    public float NormalScale;
+    public float AoStrength;
+    public float AlphaCutoff;
+    public float HemiSkyR; public float HemiSkyG; public float HemiSkyB;
+    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
+    public bool HemiEnabled;
+    public float WeatherStrength;
+    public bool ShadowsEnabled;
+    public float ShadowStrength;
+    public float ShadowHalfExtent;
+    public float ShadowCenterX; public float ShadowCenterY; public float ShadowCenterZ;
+    public bool FlipYForVulkanViewProj; // true: 直接复用 Vulkan Y 翻转投影矩阵；false: 原生 D3D +Y 向上矩阵
+
+    public D3D12RasterLighting3D() {
+        this.ModelColMajor = new float[] {
+            1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1
+        };
+        this.LightDirX = 0.35f; this.LightDirY = 0.80f; this.LightDirZ = 0.48f;
+        this.Roughness = 0.42f;
+        this.CamPosX = 0.0f; this.CamPosY = 2.0f; this.CamPosZ = 6.0f;
+        this.Metallic = 0.12f;
+        this.LightR = 1.35f; this.LightG = 1.32f; this.LightB = 1.28f;
+        this.Ambient = 0.24f;
+        this.Exposure = 1.0f;
+        this.AlbedoR = 1.0f; this.AlbedoG = 1.0f; this.AlbedoB = 1.0f;
+        this.NormalScale = 1.0f;
+        this.AoStrength = 1.0f;
+        this.AlphaCutoff = 0.0f;
+        this.HemiSkyR = 0.28f; this.HemiSkyG = 0.34f; this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.WeatherStrength = 0.0f;
+        this.ShadowsEnabled = false;
+        this.ShadowStrength = 0.72f;
+        this.ShadowHalfExtent = 28.0f;
+        this.ShadowCenterX = 0.0f; this.ShadowCenterY = 0.0f; this.ShadowCenterZ = 0.0f;
+        this.FlipYForVulkanViewProj = true;
+    }
+}

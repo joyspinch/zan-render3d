@@ -1,0 +1,74 @@
+// UniversalSkinnedRenderer3D.zan: 纯 Zan 跨平台 256 骨骼 4 权重 LBS 蒙皮 + TBN 法线贴图统一 PBR 渲染器（零 C 胶水）。
+//
+// 单套 96B 顶点 / 256 骨骼调色板 / Albedo+NormalMap API 自动适配全球所有硬件与平台：
+//   - Apple Silicon (macOS / iOS arm64)：MetalSkinnedPipeline3D -> VulkanSkinnedPipeline3D -> CPU LBS + SoftRaster3D
+//   - Windows (x64 / arm64)：VulkanSkinnedPipeline3D -> D3D12SkinnedPipeline3D (HW / WARP) -> CPU LBS + SoftRaster3D
+//   - Linux / Android / OHOS：VulkanSkinnedPipeline3D -> CPU LBS + SoftRaster3D
+//   - WASM32 / 无头服务器 / 无 GPU 虚拟机：在 CPU 端执行等价 4 权重线性混合蒙皮（LBS）后送入多核 SIMD SoftRaster3D，
+//     保证即便零 GPU 环境下骨骼角色动画位移与遮挡语义依然 100% 完整。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Quality;
+using Zan.Render3D.Rhi;
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.D3D12;
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Metal.Pipelines;
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.Vulkan;
+#endif
+using Zan.Render3D.Software;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+namespace Zan.Render3D.Rhi.Universal;
+
+public sealed class UniversalSkinnedMaterial3D {
+    public float[] ViewProjColMajor;
+    public float[] ModelColMajor;
+    public float LightDirX; public float LightDirY; public float LightDirZ;
+    public float CamPosX;   public float CamPosY;   public float CamPosZ;
+    public float LightR;    public float LightG;    public float LightB;
+    public float Roughness;
+    public float Metallic;
+    public float Ambient;
+    public bool EnableSkinning;
+    public float NormalStrength;
+    public bool UseAlbedoTexture;
+    public bool UseNormalTexture;
+    public bool UseOrmTexture;
+    public float AoStrength;
+    public float HemiSkyR;    public float HemiSkyG;    public float HemiSkyB;
+    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
+    public bool HemiEnabled;
+    public float RimStrength;
+    public float Exposure;
+    public bool FlipYForVulkanViewProj;
+
+    public UniversalSkinnedMaterial3D() {
+        this.ViewProjColMajor = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        this.ModelColMajor = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        this.LightDirX = 0.40f; this.LightDirY = 0.78f; this.LightDirZ = 0.48f;
+        this.CamPosX = 0.0f; this.CamPosY = 2.0f; this.CamPosZ = 6.0f;
+        this.LightR = 1.40f; this.LightG = 1.38f; this.LightB = 1.32f;
+        this.Roughness = 0.38f;
+        this.Metallic = 0.15f;
+        this.Ambient = 0.22f;
+        this.EnableSkinning = true;
+        this.NormalStrength = 1.0f;
+        this.UseAlbedoTexture = true;
+        this.UseNormalTexture = true;
+        this.UseOrmTexture = true;
+        this.AoStrength = 1.0f;
+        this.HemiSkyR = 0.28f;    this.HemiSkyG = 0.34f;    this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.RimStrength = 0.0f;
+        this.Exposure = 1.0f;
+        this.FlipYForVulkanViewProj = true;
+    }
+}

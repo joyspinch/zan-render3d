@@ -1,0 +1,30 @@
+// MipmapStreamer3D.zan: 跨后端虚拟纹理 / Mipmap 异步流式加载调度器（VRAM 预算管控 + 屏幕占比优先级 + LRU 降级驱逐）。
+//
+// 核心机制（对标 UE5 Texture Streaming / Frostbite Virtual Mip Streamer）：
+//   1. 常驻尾 Mip（Mip Tail，如 <= 64×64）毫秒级就绪，保证零贴图黑块；高分辨率顶部 Mip（Mip 0..k）按相机屏幕占比按需流式提升；
+//   2. 每帧严格受限于 VRAM 总预算（VramBudgetBytes）与每帧 DMA 带宽上限（MaxUploadBytesPerFrame），杜绝切图/跑图帧率毛刺；
+//   3. 预算吃紧时自动按 LRU + 距离优先级降级远处纹理的顶部 Mip 释放显存；
+//   4. 完全解耦底层拷贝引擎：可直连 D3D12AsyncCopyQueue3D / VulkanAsyncCopyQueue3D 实现真硬件 DMA 异步流式上传。
+
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Render3D.Rhi;
+
+public sealed class StreamedTextureEntry3D {
+    public int TextureId;
+    public string Name;
+    public GpuTextureData3D SourceData;
+    public int FullMipCount;
+    public int TailMipStart;        // 常驻低清尾 Mip 起始级（绝不被驱逐）
+    public int ResidentTopMip;      // 当前 GPU 已就绪的最高清晰度 Mip（0 = 全清）
+    public int DesiredTopMip;       // 本帧相机期望的最高清晰度 Mip
+    public long ResidentBytes;      // 当前驻留显存字节数
+    public long LastUsedFrame;      // 最近被场景引用的帧号（用于 LRU 驱逐）
+
+    // 在途异步 DMA 上传状态
+    public bool HasPendingUpload;
+    public int PendingTargetMip;
+    public ulong PendingFenceValue;
+    public long PendingAddedBytes;
+}

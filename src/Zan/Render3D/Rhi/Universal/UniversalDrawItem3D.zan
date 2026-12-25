@@ -1,0 +1,63 @@
+// UniversalRenderer3D.zan: 纯 Zan 跨平台、跨厂商、跨后端统一 3D PBR 渲染前端（零 C 胶水）。
+//
+// 自动适配所有设备与平台（单套 48B 顶点 / 索引 / 2D RGBA8 纹理 / 多物体批次 / PBR 光照 API）：
+//   - Apple Silicon (macOS / iOS arm64)：Native Metal -> MoltenVK Vulkan -> CPU 多核 SoftRaster3D
+//   - Windows (x64 / arm64)：Native Vulkan -> Native Direct3D 12 (HW / WARP) -> CPU 多核 SoftRaster3D
+//   - Linux / Android / OHOS：Native Vulkan -> CPU 多核 SoftRaster3D
+//   - WASM32 / 无头服务器 / 无 GPU 虚拟机：D3D12 WARP (Windows) 或 CPU 多核 SIMD SoftRaster3D
+//
+// 调用方既可 InitializeAuto(w, h) 自动选择当前机器最优后端，也可 InitializeBackend(...)
+// 显式指定任意后端与特定物理 GPU/适配器索引，获得完全一致的纹理采样、深度遮挡与 RGBA8 读回语义。
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using Zan.Render3D.Abstractions;
+using Zan.Render3D.Quality;
+using Zan.Render3D.Rhi;
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.D3D12;
+#endif
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.Metal;
+using Zan.Render3D.Rhi.Metal.Pipelines;
+#endif
+#if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.OpenGl;
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+using Zan.Render3D.Rhi.Vulkan;
+#endif
+using Zan.Render3D.Software;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+namespace Zan.Render3D.Rhi.Universal;
+
+public sealed class UniversalDrawItem3D {
+    public long MeshHandle;
+    public float[] ModelColMajor;     // 16 floats，可为 null（默认使用帧级 ModelColMajor）
+    public long TextureHandle;        // 0 = 纯白默认纹理
+    public long NormalTextureHandle;  // 0 = 平坦法线
+    public long OrmTextureHandle;     // 0 = 中性 ORM
+    public float AlbedoR;
+    public float AlbedoG;
+    public float AlbedoB;
+    public float Roughness;
+    public float Metallic;
+    public float NormalScale;
+    public float AoStrength;
+    public float AlphaCutoff;
+
+    public UniversalDrawItem3D() {
+        this.AlbedoR = 1.0f;
+        this.AlbedoG = 1.0f;
+        this.AlbedoB = 1.0f;
+        this.Roughness = -1.0f; // <0 表示沿用帧级 Roughness
+        this.Metallic = -1.0f;  // <0 表示沿用帧级 Metallic
+        this.NormalScale = 1.0f;
+        this.AoStrength = 1.0f;
+        this.AlphaCutoff = 0.0f;
+    }
+}

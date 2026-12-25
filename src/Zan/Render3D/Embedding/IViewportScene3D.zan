@@ -10,20 +10,3 @@ public interface IViewportScene3D {
     void RenderSoftware(SoftRaster3D target);
 }
 
-// 支持输出原生显式 RHI 纹理（MTLTexture / ID3D12Resource / GLuint）的 3D 场景扩展契约：
-// Viewport3DHost 优先走此零拷贝路径，不触发 EnsureGlForEmbedding 降级，亦无 CPU 像素往返。
-public interface IUniversalViewportScene3D {
-    bool RenderExternalTexture(
-        int preferredBackendKind,
-        nint preferredDevice,
-        int width,
-        int height,
-        out int outBackendKind,
-        out nint outNativeDevice,
-        out nint outNativeTexture,
-        out int outTexWidth,
-        out int outTexHeight,
-        out uint outResourceState,
-        out bool outFlipY
-    );
-}

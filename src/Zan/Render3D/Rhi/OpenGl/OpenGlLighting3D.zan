@@ -1,0 +1,64 @@
+// OpenGlRasterPipeline3D.zan: 纯 Zan 零 C 胶水原生 OpenGL 3.3 Core / GLSL 330 PBR 离屏 FBO 与多物体合批管线。
+//
+// 1:1 对齐 MetalRasterPipeline3D / D3D12RasterPipeline3D：
+//   - 统一 48B 顶点布局（pos3f + nrm3f + uv2f + col4f）+ UInt32 索引；
+//   - 支持 2D RGBA8 Albedo / Normal / ORM 三通道纹理采样、Cotangent TBN 法线扰动、坡度风化与半球 Sky/Ground IBL；
+//   - 支持 2-Pass 1024x1024 硬件深度方向阴影贴图与 9-tap PCF 软阴影（关闭阴影时零额外开销）；
+//   - 内置 Vulkan/D3D12 [0,1] 深度与 +Y 坐标系自动对齐（cp.z = cp.z * 2 - cp.w），像素回读坐标 100% 一致；
+//   - 支持 glBlitFramebuffer + SwapBuffers 零 CPU 拷贝直出绑定窗口。
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+namespace Zan.Render3D.Rhi.OpenGl;
+
+public sealed class OpenGlLighting3D {
+    public float[] ViewProjColMajor;
+    public float[] ModelColMajor;
+    public float LightDirX; public float LightDirY; public float LightDirZ;
+    public float CamPosX;   public float CamPosY;   public float CamPosZ;
+    public float LightR;    public float LightG;    public float LightB;
+    public float Ambient;
+    public float Roughness;
+    public float Metallic;
+    public float Exposure;
+    public float AlbedoR;   public float AlbedoG;   public float AlbedoB;
+    public float NormalScale;
+    public float AoStrength;
+    public float AlphaCutoff;
+    public float HemiSkyR;    public float HemiSkyG;    public float HemiSkyB;
+    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
+    public bool HemiEnabled;
+    public float WeatherStrength;
+    public bool ShadowsEnabled;
+    public float ShadowStrength;
+    public float ShadowHalfExtent;
+    public float ShadowCenterX; public float ShadowCenterY; public float ShadowCenterZ;
+    public bool FlipYForVulkanViewProj;
+
+    public OpenGlLighting3D() {
+        this.ViewProjColMajor = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        this.ModelColMajor    = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        this.LightDirX = 0.35f; this.LightDirY = 0.80f; this.LightDirZ = 0.45f;
+        this.CamPosX = 0.0f; this.CamPosY = 0.0f; this.CamPosZ = 5.0f;
+        this.LightR = 1.25f; this.LightG = 1.25f; this.LightB = 1.20f;
+        this.Ambient = 0.22f; this.Roughness = 0.42f; this.Metallic = 0.08f;
+        this.Exposure = 1.0f;
+        this.AlbedoR = 1.0f; this.AlbedoG = 1.0f; this.AlbedoB = 1.0f;
+        this.NormalScale = 1.0f;
+        this.AoStrength = 1.0f;
+        this.AlphaCutoff = 0.0f;
+        this.HemiSkyR = 0.28f;    this.HemiSkyG = 0.34f;    this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.WeatherStrength = 0.0f;
+        this.ShadowsEnabled = false;
+        this.ShadowStrength = 0.72f;
+        this.ShadowHalfExtent = 28.0f;
+        this.ShadowCenterX = 0.0f; this.ShadowCenterY = 0.0f; this.ShadowCenterZ = 0.0f;
+        this.FlipYForVulkanViewProj = true;
+    }
+}

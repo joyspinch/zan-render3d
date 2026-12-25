@@ -1,0 +1,41 @@
+// D3D12SsrTaa3D.zan: 纯 Zan 原生 Direct3D 12 硬件计算屏幕空间反射（Compute SSR）+ 乒乓历史帧时间抗锯齿（Compute TAA）。
+//
+// 对齐 VulkanSsrTaa3D，零 C 胶水，全面覆盖 NVIDIA / AMD / Intel / Qualcomm / Microsoft WARP：
+//   - Pass 1 (CSSsr)：零拷贝直采 D3D12DeferredPipeline3D 的 3-MRT G-Buffer（Albedo+Metal, WorldNormal+Rough, WorldPos+GeoFlag）
+//     与当前光照帧，执行世界空间反射光线步进 + 线性相机距离厚度判定 + 屏幕边缘淡出 + Schlick 菲涅尔反射混合；
+//   - Pass 2 (CSTaa)：基于 WorldPos + PrevViewProj 精确重投影 + 3×3 邻域 RGB AABB 防鬼影裁剪 + 双历史帧乒乓混合；
+//   - 内置 Halton(2,3) 亚像素抖动矩阵生成器（ComputeHaltonJitter / BuildJitteredViewProj），输出可零拷贝串联 D3D12PostProcess3D。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+namespace Zan.Render3D.Rhi.D3D12.Pipelines;
+
+public sealed class D3D12SsrTaaConfig3D {
+    public bool EnableSsr;
+    public int SsrMaxSteps;
+    public float SsrStepSize;
+    public float SsrThickness;
+    public float SsrStrength;
+    public float SsrMaxRoughness;
+    public bool EnableTaa;
+    public float TaaAlpha;
+    public float TaaClampExpand;
+    public bool FlipYForVulkanViewProj;
+
+    public D3D12SsrTaaConfig3D() {
+        this.EnableSsr = true;
+        this.SsrMaxSteps = 32;
+        this.SsrStepSize = 0.25f;
+        this.SsrThickness = 0.55f;
+        this.SsrStrength = 0.88f;
+        this.SsrMaxRoughness = 0.65f;
+        this.EnableTaa = true;
+        this.TaaAlpha = 0.14f;
+        this.TaaClampExpand = 0.015f;
+        this.FlipYForVulkanViewProj = true;
+    }
+}

@@ -17,52 +17,6 @@ using Zan.Render3D.Rhi.Metal;
 
 namespace Zan.Render3D.Rhi.Metal.Pipelines;
 
-public sealed class MetalSkinnedMaterial3D {
-    public float[] ViewProjColMajor; // 16 floats
-    public float[] ModelColMajor;    // 16 floats
-    public float LightDirX; public float LightDirY; public float LightDirZ;
-    public float Roughness;
-    public float CamPosX;   public float CamPosY;   public float CamPosZ;
-    public float Metallic;
-    public float LightR;    public float LightG;    public float LightB;
-    public float Ambient;
-    public bool EnableSkinning;
-    public float NormalStrength;
-    public bool UseAlbedoTexture;
-    public bool UseNormalTexture;
-    public bool UseOrmTexture;
-    public float AoStrength;
-    public float HemiSkyR;    public float HemiSkyG;    public float HemiSkyB;
-    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
-    public bool HemiEnabled;
-    public float RimStrength;
-    public float Exposure;
-    public bool FlipYForVulkanViewProj;
-
-    public MetalSkinnedMaterial3D() {
-        this.ViewProjColMajor = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
-        this.ModelColMajor = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
-        this.LightDirX = 0.40f; this.LightDirY = 0.78f; this.LightDirZ = 0.48f;
-        this.Roughness = 0.38f;
-        this.CamPosX = 0.0f; this.CamPosY = 2.0f; this.CamPosZ = 6.0f;
-        this.Metallic = 0.15f;
-        this.LightR = 1.40f; this.LightG = 1.38f; this.LightB = 1.32f;
-        this.Ambient = 0.22f;
-        this.EnableSkinning = true;
-        this.NormalStrength = 1.0f;
-        this.UseAlbedoTexture = true;
-        this.UseNormalTexture = true;
-        this.UseOrmTexture = true;
-        this.AoStrength = 1.0f;
-        this.HemiSkyR = 0.28f;    this.HemiSkyG = 0.34f;    this.HemiSkyB = 0.44f;
-        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
-        this.HemiEnabled = false;
-        this.RimStrength = 0.0f;
-        this.Exposure = 1.0f;
-        this.FlipYForVulkanViewProj = true;
-    }
-}
-
 public sealed class MetalSkinnedPipeline3D : IDisposable {
     public const int VertexStrideBytes = 96;
     public const int MaxBones = 256;

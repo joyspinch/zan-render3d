@@ -12,28 +12,6 @@ using Zan.Render3D.Rhi.D3D12;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 
-public sealed class D3D12ParticleSimConfig3D {
-    public float DeltaTime;
-    public float GravityY;
-    public float Drag;
-    public float VortexStrength;
-    public float GroundY;
-    public float Restitution;
-    public float EmitX; public float EmitY; public float EmitZ;
-    public int ActiveCount;
-
-    public D3D12ParticleSimConfig3D() {
-        this.DeltaTime = 0.0166667f;
-        this.GravityY = -9.81f;
-        this.Drag = 0.15f;
-        this.VortexStrength = 1.2f;
-        this.GroundY = 0.0f;
-        this.Restitution = 0.55f;
-        this.EmitX = 0.0f; this.EmitY = 2.0f; this.EmitZ = 0.0f;
-        this.ActiveCount = 0;
-    }
-}
-
 public sealed class D3D12ParticleSystem3D {
     public const int ParticleStrideBytes = 48; // posAge(16B) + velLife(16B) + colSize(16B)
     public const int MaxParticles = 262144;

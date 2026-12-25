@@ -19,36 +19,6 @@ using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 
-public sealed class D3D12DeferredScene3D {
-    public float[] ViewProjColMajor; // 16 floats
-    public float LightDirX; public float LightDirY; public float LightDirZ;
-    public float SunIntensity;
-    public float CamPosX;   public float CamPosY;   public float CamPosZ;
-    public float Roughness;
-    public float SunR;      public float SunG;      public float SunB;
-    public float Metallic;
-    public float Ambient;
-    public float IblStrength;
-    public float Exposure;
-    public int PointLightCount;
-    public bool FlipYForVulkanViewProj;
-
-    public D3D12DeferredScene3D() {
-        this.ViewProjColMajor = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
-        this.LightDirX = 0.35f; this.LightDirY = 0.80f; this.LightDirZ = 0.45f;
-        this.SunIntensity = 1.0f;
-        this.CamPosX = 0.0f; this.CamPosY = 10.0f; this.CamPosZ = 14.0f;
-        this.Roughness = 0.40f;
-        this.SunR = 1.15f; this.SunG = 1.12f; this.SunB = 1.05f;
-        this.Metallic = 0.10f;
-        this.Ambient = 0.14f;
-        this.IblStrength = 0.85f;
-        this.Exposure = 1.0f;
-        this.PointLightCount = 0;
-        this.FlipYForVulkanViewProj = true;
-    }
-}
-
 public sealed class D3D12DeferredPipeline3D {
     public const int VertexStrideBytes = 48;
     public const int InstanceStrideBytes = 80; // mat4 world(64B) + vec4 baseColor(16B)

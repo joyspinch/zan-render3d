@@ -1,0 +1,69 @@
+// MetalRasterPipeline3D.zan: 纯 Zan Apple Metal 原生 3D 多物体合批光栅化 + 2D 纹理采样 + D32 深度 + GGX PBR 管线（零 C 胶水）。
+//
+// 全面覆盖 Apple Silicon (macOS / iOS arm64) 硬件：
+//   - 运行期通过 MTLDevice.newLibraryWithSource:options:error: 编译 MSL 2.x 纹理采样 Cook-Torrance GGX PBR + ACES Filmic 着色器；
+//   - 统一 48B 紧密顶点布局（packed_float3 pos + packed_float3 nrm + packed_float2 uv + packed_float4 col）；
+//   - 支持 2D RGBA8 MTLTexture 创建与采样（内置 1x1 纯白默认纹理 + MSL constexpr linear sampler）以及单帧多物体合批渲染；
+//   - 非 Apple 平台编译期安全降级返回 false，保证全平台源码可编译。
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+using Zan.Render3D.Rhi.Metal;
+
+namespace Zan.Render3D.Rhi.Metal.Pipelines;
+
+public sealed class MetalRasterLighting3D {
+    public float[] ViewProjColMajor; // 16 floats
+    public float[] ModelColMajor;    // 16 floats
+    public float LightDirX; public float LightDirY; public float LightDirZ;
+    public float Roughness;
+    public float CamPosX; public float CamPosY; public float CamPosZ;
+    public float Metallic;
+    public float LightR; public float LightG; public float LightB;
+    public float Ambient;
+    public float Exposure;
+    public float AlbedoR; public float AlbedoG; public float AlbedoB;
+    public float NormalScale;
+    public float AoStrength;
+    public float AlphaCutoff;
+    public float HemiSkyR; public float HemiSkyG; public float HemiSkyB;
+    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
+    public bool HemiEnabled;
+    public float WeatherStrength;
+    public bool ShadowsEnabled;
+    public float ShadowStrength;
+    public float ShadowHalfExtent;
+    public float ShadowCenterX; public float ShadowCenterY; public float ShadowCenterZ;
+    public bool FlipYForVulkanViewProj; // true: 直接复用 Vulkan Y 翻转投影矩阵；false: 原生 Metal +Y 向上矩阵
+
+    public MetalRasterLighting3D() {
+        this.ModelColMajor = new float[] {
+            1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1
+        };
+        this.LightDirX = 0.35f; this.LightDirY = 0.80f; this.LightDirZ = 0.48f;
+        this.Roughness = 0.42f;
+        this.CamPosX = 0.0f; this.CamPosY = 2.0f; this.CamPosZ = 6.0f;
+        this.Metallic = 0.12f;
+        this.LightR = 1.35f; this.LightG = 1.32f; this.LightB = 1.28f;
+        this.Ambient = 0.24f;
+        this.Exposure = 1.0f;
+        this.AlbedoR = 1.0f; this.AlbedoG = 1.0f; this.AlbedoB = 1.0f;
+        this.NormalScale = 1.0f;
+        this.AoStrength = 1.0f;
+        this.AlphaCutoff = 0.0f;
+        this.HemiSkyR = 0.28f; this.HemiSkyG = 0.34f; this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.WeatherStrength = 0.0f;
+        this.ShadowsEnabled = false;
+        this.ShadowStrength = 0.72f;
+        this.ShadowHalfExtent = 28.0f;
+        this.ShadowCenterX = 0.0f; this.ShadowCenterY = 0.0f; this.ShadowCenterZ = 0.0f;
+        this.FlipYForVulkanViewProj = true;
+    }
+}

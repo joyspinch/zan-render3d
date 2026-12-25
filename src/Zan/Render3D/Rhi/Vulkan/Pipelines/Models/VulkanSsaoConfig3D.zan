@@ -1,0 +1,37 @@
+// VulkanSsao3D.zan: 纯 Zan 原生 Vulkan 1.4 硬件计算 SSAO + 深度保边双边滤波管线（零 C 胶水、零 OpenGL）。
+//
+// 单次提交 4 步全 GPU Compute 闭环（8x8 Workgroup）：
+//   1. Pass 1：直采主通道 D32_SFLOAT 硬件深度缓冲，执行半分辨率 IGN 对称螺旋 8-tap SSAO；
+//   2. Pass 2a/2b：7-tap 深度感知可分离双边滤波（水平 + 垂直），平滑噪声且不越过几何轮廓漏黑；
+//   3. Pass 3：全分辨率双线性上采样 AO 乘算合成到 outImg；
+//   4. 零拷贝衔接：可直连 VulkanRasterPipeline3D / VulkanInstancedShadowPipeline3D，输出可直接串联 VulkanPostProcess3D 或 VulkanSwapchain3D。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Vulkan;
+using Zan.Render3D.Rhi.Vulkan.Shaders;
+
+namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+public sealed class VulkanSsaoConfig3D {
+    public float NearPlane;
+    public float FarPlane;
+    public float WorldRadius;
+    public float Bias;
+    public float Intensity;
+    public float MaxRange;
+    public float EdgeSharpness;
+    public float Strength;
+
+    public VulkanSsaoConfig3D() {
+        this.NearPlane = 0.1f;
+        this.FarPlane = 100.0f;
+        this.WorldRadius = 0.85f;
+        this.Bias = 0.04f;
+        this.Intensity = 2.6f;
+        this.MaxRange = 2.4f;
+        this.EdgeSharpness = 1.2f;
+        this.Strength = 0.85f;
+    }
+}

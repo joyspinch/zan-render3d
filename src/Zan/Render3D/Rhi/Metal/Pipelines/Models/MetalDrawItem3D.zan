@@ -1,0 +1,29 @@
+// MetalRasterPipeline3D.zan: 纯 Zan Apple Metal 原生 3D 多物体合批光栅化 + 2D 纹理采样 + D32 深度 + GGX PBR 管线（零 C 胶水）。
+//
+// 全面覆盖 Apple Silicon (macOS / iOS arm64) 硬件：
+//   - 运行期通过 MTLDevice.newLibraryWithSource:options:error: 编译 MSL 2.x 纹理采样 Cook-Torrance GGX PBR + ACES Filmic 着色器；
+//   - 统一 48B 紧密顶点布局（packed_float3 pos + packed_float3 nrm + packed_float2 uv + packed_float4 col）；
+//   - 支持 2D RGBA8 MTLTexture 创建与采样（内置 1x1 纯白默认纹理 + MSL constexpr linear sampler）以及单帧多物体合批渲染；
+//   - 非 Apple 平台编译期安全降级返回 false，保证全平台源码可编译。
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+using Zan.Render3D.Rhi.Metal;
+
+namespace Zan.Render3D.Rhi.Metal.Pipelines;
+
+public sealed class MetalDrawItem3D {
+    public long VertexBuffer;
+    public int VertexCount;
+    public long IndexBuffer;
+    public int IndexCount;
+    public long TextureHandle;       // 0 = 内置 1x1 纯白纹理
+    public long NormalTextureHandle; // 0 = 内置 1x1 平坦法线 (128,128,255,255)
+    public long OrmTextureHandle;    // 0 = 内置 1x1 中性 ORM (1,1,1)
+    public MetalRasterLighting3D Lighting;
+}

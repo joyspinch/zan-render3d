@@ -1,0 +1,71 @@
+// MetalInstancedShadowPipeline3D.zan: 纯 Zan Apple Metal 原生硬件实例化 + 2048² 3×3 PCF 软阴影 + GGX PBR 管线（零 C 胶水）。
+//
+// 对齐 VulkanInstancedShadowPipeline3D 与 D3D12InstancedShadowPipeline3D：
+//   - 统一 48B 顶点布局与 80B 实例布局（float4x4 world + float4 baseColor，至多 65,536 实例单次 GPU Draw）；
+//   - Pass 1：2048² MTLPixelFormatDepth32Float 阴影深度通道（setDepthBias:slopeScale:clamp: 硬件防阴影痤疮 + 静态场景/光源脏缓存复用）；
+//   - Pass 2：MTLStorageModePrivate AFBC 无损压缩目标 + depth2d<float> 硬件比较采样器 3×3 sample_compare 软阴影 + Cook-Torrance GGX PBR + ACES Filmic；
+//   - 在 Apple Silicon (macOS / iOS arm64) 全速原生运行，非 Apple 平台编译期安全降级并开放 MSL 源码契约检验。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12.Pipelines;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+using Zan.Render3D.Rhi.Metal;
+
+namespace Zan.Render3D.Rhi.Metal.Pipelines;
+
+public sealed class MetalShadowScene3D {
+    public float[] ViewProjColMajor;      // 16 floats
+    public float[] LightViewProjColMajor; // 16 floats
+    public float LightDirX; public float LightDirY; public float LightDirZ;
+    public float ShadowBias;
+    public float CamPosX;   public float CamPosY;   public float CamPosZ;
+    public float ShadowStrength;
+    public float LightR;    public float LightG;    public float LightB;
+    public float Ambient;
+    public float Roughness;
+    public float Metallic;
+    public float Exposure;
+    public float AlphaCutoff;
+    public float NormalStrength;
+    public float AoStrength;
+    public bool UseNormalTexture;
+    public bool UseOrmTexture;
+    public float HemiSkyR;    public float HemiSkyG;    public float HemiSkyB;
+    public float HemiGroundR; public float HemiGroundG; public float HemiGroundB;
+    public bool HemiEnabled;
+    public float WindTime;
+    public float WindStrength;
+    public float FogR;        public float FogG;        public float FogB;
+    public float FogDensity;
+    public bool FlipYForVulkanViewProj;
+
+    public MetalShadowScene3D() {
+        this.ViewProjColMajor = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        this.LightViewProjColMajor = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        this.LightDirX = 0.45f; this.LightDirY = 0.78f; this.LightDirZ = 0.43f;
+        this.ShadowBias = 0.0025f;
+        this.CamPosX = 0.0f; this.CamPosY = 12.0f; this.CamPosZ = 22.0f;
+        this.ShadowStrength = 0.72f;
+        this.LightR = 1.40f; this.LightG = 1.36f; this.LightB = 1.30f;
+        this.Ambient = 0.24f;
+        this.Roughness = 0.42f;
+        this.Metallic = 0.12f;
+        this.Exposure = 1.0f;
+        this.AlphaCutoff = 0.0f;
+        this.NormalStrength = 1.0f;
+        this.AoStrength = 1.0f;
+        this.UseNormalTexture = true;
+        this.UseOrmTexture = true;
+        this.HemiSkyR = 0.28f;    this.HemiSkyG = 0.34f;    this.HemiSkyB = 0.44f;
+        this.HemiGroundR = 0.16f; this.HemiGroundG = 0.14f; this.HemiGroundB = 0.12f;
+        this.HemiEnabled = false;
+        this.WindTime = 0.0f;
+        this.WindStrength = 0.0f;
+        this.FogR = 0.62f;        this.FogG = 0.70f;        this.FogB = 0.78f;
+        this.FogDensity = 0.0f;
+        this.FlipYForVulkanViewProj = true;
+    }
+}

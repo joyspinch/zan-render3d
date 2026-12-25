@@ -1,0 +1,32 @@
+// D3D12SvgfDenoiser3D.zan: 原生 Direct3D 12 实时光线追踪 SVGF 时空方差引导降噪器（零 C 胶水）。
+//
+// 实现 Schied et al. (HPG 2017) Spatiotemporal Variance-Guided Filtering (SVGF) 完整三阶段 GPU Compute 闭环：
+//   1. Pass 1 (CSTemporalAccum): YCoCg 3×3 邻域方差裁剪（防拖影）+ 指数时间累积 + 亮度一/二阶矩 (m1, m2) 与逐像素方差估计；
+//   2. Pass 2 (CSAtrousWavelet × 3 遍, step = 1, 2, 4): 5×5 À-Trous 小波滤波 + 方差引导亮度保边 + 可选 G-Buffer 法线/深度保边 + 方差协同传播；
+//   3. Pass 3 (CSFinalize): 输出无噪 RGBA8 图像并翻转时间历史乒乓槽（零热路径堆分配，DXBC 字节码缓存）。
+// 支持直连 D3D12RayTracing3D（DXR 1.1 / Compute 1-SPP 光追），也支持外部法线/深度引导或主机噪声图像实测。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12;
+
+namespace Zan.Render3D.Rhi.D3D12.Pipelines;
+
+public sealed class D3D12SvgfConfig3D {
+    public float TemporalAlpha;   // 时间融合下限（0.05..0.25，越小越平滑，默认 0.12）
+    public float PhiColor;        // 亮度方差保边权重（默认 4.0）
+    public float PhiNormal;       // 法线保边锐度指数（默认 64.0）
+    public float PhiDepth;        // 深度保边权重（默认 1.0）
+    public int AtrousIterations;  // À-Trous 迭代遍数（1..5，默认 3 → step 1,2,4）
+    public bool ResetHistory;     // 切镜/首帧清空时间历史
+
+    public D3D12SvgfConfig3D() {
+        this.TemporalAlpha = 0.12f;
+        this.PhiColor = 4.0f;
+        this.PhiNormal = 64.0f;
+        this.PhiDepth = 1.0f;
+        this.AtrousIterations = 3;
+        this.ResetHistory = false;
+    }
+}

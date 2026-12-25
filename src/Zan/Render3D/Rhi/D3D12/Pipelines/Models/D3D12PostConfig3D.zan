@@ -1,0 +1,37 @@
+// D3D12PostProcess3D.zan: 纯 Zan 原生 Direct3D 12 4-Pass Compute 后处理管线（Bloom + 9-Tap 可分离高斯模糊 + FXAA + ACES + 暗角，零 C 胶水）。
+//
+// 对齐 VulkanPostProcess3D，全面覆盖 NVIDIA / AMD / Intel / Qualcomm / Microsoft WARP：
+//   - Pass 1 (CSBrightPass)：2×2 下采样提取高光并软阈值过渡到半分辨率 Bloom Ping UAV；
+//   - Pass 2/3 (CSBlurH / CSBlurV)：半分辨率 9-Tap 可分离高斯模糊（Ping -> Pong -> Ping）；
+//   - Pass 4 (CSCompositeFxaa)：FXAA 亮度边缘抗锯齿 + 辉光叠加 + 曝光/暗角 + ACES Filmic 写入全分辨率输出 UAV；
+//   - 零 CPU 回读直接衔接 D3D12RasterPipeline3D / D3D12InstancedShadowPipeline3D / D3D12SkinnedPipeline3D 与 D3D12Swapchain3D。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+namespace Zan.Render3D.Rhi.D3D12.Pipelines;
+
+public sealed class D3D12PostConfig3D {
+    public float BloomThreshold;
+    public float BloomIntensity;
+    public float Exposure;
+    public float VignetteStrength;
+    public float FxaaStrength;
+    public bool EnableBloom;
+    public bool EnableFxaa;
+    public bool EnableAces;
+
+    public D3D12PostConfig3D() {
+        this.BloomThreshold = 0.72f;
+        this.BloomIntensity = 0.85f;
+        this.Exposure = 1.0f;
+        this.VignetteStrength = 0.25f;
+        this.FxaaStrength = 0.75f;
+        this.EnableBloom = true;
+        this.EnableFxaa = true;
+        this.EnableAces = true;
+    }
+}

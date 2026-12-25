@@ -14,28 +14,6 @@ using Zan.Render3D.Rhi.Vulkan.Shaders;
 
 namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
 
-public sealed class VulkanSsaoConfig3D {
-    public float NearPlane;
-    public float FarPlane;
-    public float WorldRadius;
-    public float Bias;
-    public float Intensity;
-    public float MaxRange;
-    public float EdgeSharpness;
-    public float Strength;
-
-    public VulkanSsaoConfig3D() {
-        this.NearPlane = 0.1f;
-        this.FarPlane = 100.0f;
-        this.WorldRadius = 0.85f;
-        this.Bias = 0.04f;
-        this.Intensity = 2.6f;
-        this.MaxRange = 2.4f;
-        this.EdgeSharpness = 1.2f;
-        this.Strength = 0.85f;
-    }
-}
-
 public sealed class VulkanSsao3D {
     private const uint VkFormatR8G8B8A8Unorm = 37u;
 

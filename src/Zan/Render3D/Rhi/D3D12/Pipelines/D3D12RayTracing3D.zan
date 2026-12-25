@@ -15,28 +15,6 @@ using Zan.Render3D.Rhi.D3D12;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 
-public sealed class D3D12RayTracingScene3D {
-    public float CamPosX; public float CamPosY; public float CamPosZ;
-    public float CamTargetX; public float CamTargetY; public float CamTargetZ;
-    public float FovYRad;
-    public float LightDirX; public float LightDirY; public float LightDirZ;
-    public float LightAngularRadius; // 0 = 硬阴影，>0 = 面光源多采样软阴影（例如 0.08 rad）
-    public int ShadowSampleCount;    // 1 = 硬阴影，4..16 = 软阴影
-    public float ReflectionStrength; // 地面/金属反射强度 [0, 1]
-    public float Exposure;
-
-    public D3D12RayTracingScene3D() {
-        this.CamPosX = 0.0f; this.CamPosY = 2.2f; this.CamPosZ = 5.5f;
-        this.CamTargetX = 0.0f; this.CamTargetY = 0.6f; this.CamTargetZ = 0.0f;
-        this.FovYRad = 0.85f;
-        this.LightDirX = 0.55f; this.LightDirY = 0.72f; this.LightDirZ = 0.42f;
-        this.LightAngularRadius = 0.08f;
-        this.ShadowSampleCount = 8;
-        this.ReflectionStrength = 0.65f;
-        this.Exposure = 1.0f;
-    }
-}
-
 public sealed class D3D12RayTracing3D {
     public const int TierNotSupported = 0;
     public const int Tier1_0 = 10;

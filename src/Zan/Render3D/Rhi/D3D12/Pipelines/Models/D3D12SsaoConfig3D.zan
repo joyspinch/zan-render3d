@@ -1,0 +1,38 @@
+// D3D12Ssao3D.zan: 纯 Zan 原生 Direct3D 12 硬件计算 SSAO + 深度保边双边滤波管线（零 C 胶水）。
+//
+// 对齐 VulkanSsao3D，全面覆盖 NVIDIA / AMD / Intel / Qualcomm / Microsoft WARP：
+//   单次命令列表提交完成 4-Pass 全 GPU Compute 闭环（8×8 线程组）：
+//   1. Pass 1 (CSSsaoHalf)：直采主通道 R32_TYPELESS / R32_FLOAT 硬件深度，半分辨率 IGN 旋转 8-Tap 对称螺旋屏幕空间遮蔽；
+//   2. Pass 2a/2b (CSBilateralH / CSBilateralV)：7-Tap 深度保边可分离双边滤波，消除噪点且不跨越几何轮廓漏黑；
+//   3. Pass 3 (CSApplySsao)：全分辨率双线性上采样 AO 并乘算合成至 outTex；
+//   4. 零拷贝衔接：可直连 D3D12CsmPipeline3D / D3D12InstancedShadowPipeline3D / D3D12DeferredPipeline3D，输出可直连 D3D12PostProcess3D。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.D3D12;
+using Zan.Render3D.Rhi.Vulkan.Pipelines;
+
+namespace Zan.Render3D.Rhi.D3D12.Pipelines;
+
+public sealed class D3D12SsaoConfig3D {
+    public float NearPlane;
+    public float FarPlane;
+    public float WorldRadius;
+    public float Bias;
+    public float Intensity;
+    public float MaxRange;
+    public float EdgeSharpness;
+    public float Strength;
+
+    public D3D12SsaoConfig3D() {
+        this.NearPlane = 0.2f;
+        this.FarPlane = 80.0f;
+        this.WorldRadius = 0.85f;
+        this.Bias = 0.04f;
+        this.Intensity = 2.6f;
+        this.MaxRange = 2.4f;
+        this.EdgeSharpness = 1.2f;
+        this.Strength = 0.85f;
+    }
+}

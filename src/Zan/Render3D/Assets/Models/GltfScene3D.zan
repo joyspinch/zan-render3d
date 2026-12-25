@@ -1,0 +1,83 @@
+// GltfLoader3D.zan: 纯 Zan 零 C 胶水 glTF 2.0 / GLB 场景与骨骼资产加载器。
+//
+// 完整支持 Khronos glTF 2.0 / GLB 二进制容器（零第三方依赖，直接产出 Zan.Render3D 渲染管线原生布局）：
+//   - 解析 GLB 2.0 头（magic="glTF", version=2）与 JSON / BIN 块；
+//   - 解析 BufferView / Accessor（支持 interleaved byteStride、BYTE/UBYTE/SHORT/USHORT/UINT/FLOAT 与归一化属性）；
+//   - 解析 PBR 金属粗糙材质（baseColorFactor, metallicFactor, roughnessFactor, emissiveFactor, doubleSided）；
+//   - 解析层级场景图节点（matrix 或 TRS 四元数自动合成 Local/World 列主序矩阵）；
+//   - 解析骨骼蒙皮（JOINTS_0, WEIGHTS_0, inverseBindMatrices），直接产出：
+//       * 48B 静态顶点缓冲（直通 UniversalRenderer3D / UniversalMasterRenderer3D）；
+//       * 96B 骨骼蒙皮顶点缓冲 + 骨骼世界调色板（直通 UniversalSkinnedRenderer3D）；
+//       * 自动法线补全与 Gram-Schmidt 切线生成。
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Zan.Render3D.Assets;
+
+public sealed class GltfScene3D {
+    public List<GltfMaterial3D> Materials;
+    public List<GltfMesh3D> Meshes;
+    public List<GltfNode3D> Nodes;
+    public List<GltfSkin3D> Skins;
+    public List<GltfImage3D> Images;
+    public List<GltfTexture3D> Textures;
+    public List<GltfAnimation3D> Animations;
+    public List<int> RootNodeIndices;
+    private const int MaxNodeDepth = 128;
+    private float[] rootIdentity;
+
+    public GltfScene3D() {
+        this.Materials = new List<GltfMaterial3D>();
+        this.Meshes = new List<GltfMesh3D>();
+        this.Nodes = new List<GltfNode3D>();
+        this.Skins = new List<GltfSkin3D>();
+        this.Images = new List<GltfImage3D>();
+        this.Textures = new List<GltfTexture3D>();
+        this.Animations = new List<GltfAnimation3D>();
+        this.RootNodeIndices = new List<int>();
+        this.rootIdentity = GltfNode3D.IdentityMat4();
+    }
+
+    public GltfImage3D ResolveTextureImage(int textureIndex) {
+        if (this.Textures == null || this.Images == null || textureIndex < 0 || textureIndex >= this.Textures.Count) { return null; }
+        int imgIdx = this.Textures[textureIndex].ImageIndex;
+        if (imgIdx < 0 || imgIdx >= this.Images.Count) { return null; }
+        return this.Images[imgIdx];
+    }
+
+    // 递归原位更新所有节点的 WorldMatrixColMajor（零帧内数组分配）。
+    public void UpdateWorldTransforms() {
+        for (int i = 0; i < this.Nodes.Count; i = i + 1) {
+            if (this.Nodes[i].ParentIndex < 0) {
+                this.PropagateNode(i, this.rootIdentity, 0);
+            }
+        }
+    }
+
+    private void PropagateNode(int idx, float[] parentWorld, int depth) {
+        if (depth > MaxNodeDepth || idx < 0 || idx >= this.Nodes.Count) { return; }
+        GltfNode3D n = this.Nodes[idx];
+        if (n.WorldMatrixColMajor == null || n.WorldMatrixColMajor.Length < 16) {
+            n.WorldMatrixColMajor = new float[16];
+        }
+        GltfLoader3D.MatMulColMajorInto(parentWorld, n.LocalMatrixColMajor, n.WorldMatrixColMajor);
+        for (int i = 0; i < n.Children.Count; i = i + 1) {
+            this.PropagateNode(n.Children[i], n.WorldMatrixColMajor, depth + 1);
+        }
+    }
+
+    public void Dispose() {
+        if (this.Meshes != null) {
+            for (int i = 0; i < this.Meshes.Count; i = i + 1) { this.Meshes[i].Dispose(); }
+            this.Meshes.Clear();
+        }
+        if (this.Images != null) {
+            for (int i = 0; i < this.Images.Count; i = i + 1) { this.Images[i].Dispose(); }
+            this.Images.Clear();
+        }
+    }
+}

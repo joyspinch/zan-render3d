@@ -1,0 +1,19 @@
+// VulkanDevice3D.zan: 纯 Zan 原生 Vulkan 1.2 显式 GPU 设备、显存分配、CommandBuffer 传输与 SPIR-V Compute 后端。
+//
+// 实现 IGpuComputeDevice3D 统一契约，并额外提供 RunSpirvCompute1D 在物理 GPU 上直接编译并派发 SPIR-V 计算着色器。
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Quality;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Vulkan;
+
+public enum VulkanDevicePreference3D {
+    AutoBest = 0,
+    DiscreteOnly = 1,
+    IntegratedPreferred = 2,
+    CpuOrAny = 3
+}
