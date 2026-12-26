@@ -37,6 +37,7 @@ public sealed class MetalSsrTaa3D : IDisposable {
     private nint psoSsr;
     private nint psoTaa;
     private nint ssrTex;
+    private bool ssrAliased;
     private nint histTex0;
     private nint histTex1;
     private nint lastOutputTex;
@@ -267,6 +268,10 @@ public sealed class MetalSsrTaa3D : IDisposable {
     }
 
     public bool Initialize(int targetWidth, int targetHeight) {
+        return this.InitializeWithTransientHeap(targetWidth, targetHeight, null);
+    }
+
+    public bool InitializeWithTransientHeap(int targetWidth, int targetHeight, MetalTransientHeap3D sharedHeap) {
 #if (MACOS || IOS) && ARM64
         if (this.mtl == null || !this.mtl.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
         if (!LoadSelectors()) { return false; }
@@ -285,7 +290,12 @@ public sealed class MetalSsrTaa3D : IDisposable {
             this.psoSsr = this.CreateComputePso(dev, this.library, "CSSsr");
             this.psoTaa = this.CreateComputePso(dev, this.library, "CSTaa");
 
-            this.ssrTex = CreatePrivateRwTex(dev, this.width, this.height);
+            if (sharedHeap != null && sharedHeap.IsReady) {
+                ulong rwUsage = MetalTransientHeap3D.MtlTexUsageShaderRead | MetalTransientHeap3D.MtlTexUsageShaderWrite;
+                this.ssrTex = sharedHeap.CreateAliasedTex2D(this.width, this.height, MetalTransientHeap3D.MtlPixelFormatRgba8Unorm, rwUsage, 0UL);
+                this.ssrAliased = this.ssrTex != (nint)0;
+            }
+            if (this.ssrTex == (nint)0) { this.ssrTex = CreatePrivateRwTex(dev, this.width, this.height); this.ssrAliased = false; }
             this.histTex0 = CreatePrivateRwTex(dev, this.width, this.height);
             this.histTex1 = CreatePrivateRwTex(dev, this.width, this.height);
         } finally {
@@ -495,7 +505,8 @@ public sealed class MetalSsrTaa3D : IDisposable {
 #if (MACOS || IOS) && ARM64
         if (this.histTex1 != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.histTex1, selRelease); this.histTex1 = (nint)0; }
         if (this.histTex0 != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.histTex0, selRelease); this.histTex0 = (nint)0; }
-        if (this.ssrTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.ssrTex, selRelease); this.ssrTex = (nint)0; }
+        if (this.ssrTex != (nint)0) { if (!this.ssrAliased) { NativeMemory.InvokeVoid(fnSend, this.ssrTex, selRelease); } this.ssrTex = (nint)0; }
+        this.ssrAliased = false;
         if (this.psoTaa != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoTaa, selRelease); this.psoTaa = (nint)0; }
         if (this.psoSsr != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoSsr, selRelease); this.psoSsr = (nint)0; }
         if (this.library != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.library, selRelease); this.library = (nint)0; }

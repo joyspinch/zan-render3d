@@ -662,31 +662,50 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         return false;
     }
 
+    private static long UploadStaticGpuBuffer(IGpuComputeDevice3D dev, nint dataPtr, long sizeBytes) {
+        if (dev == null || dataPtr == (nint)0 || sizeBytes <= 0L) { return 0L; }
+        long dstBuf = dev.CreateBuffer(sizeBytes, GpuBufferUsage3D.DeviceLocal);
+        if (dstBuf != 0L) {
+            long stageBuf = dev.CreateBuffer(sizeBytes, GpuBufferUsage3D.Upload);
+            if (stageBuf != 0L) {
+                bool ok = dev.UploadBuffer(stageBuf, dataPtr, sizeBytes, 0L)
+                    && dev.CopyBuffer(stageBuf, 0L, dstBuf, 0L, sizeBytes);
+                dev.DestroyBuffer(stageBuf);
+                if (ok) { return dstBuf; }
+            }
+            dev.DestroyBuffer(dstBuf);
+        }
+        long fallbackBuf = dev.CreateBuffer(sizeBytes, GpuBufferUsage3D.Upload);
+        if (fallbackBuf == 0L) { return 0L; }
+        if (!dev.UploadBuffer(fallbackBuf, dataPtr, sizeBytes, 0L)) {
+            dev.DestroyBuffer(fallbackBuf);
+            return 0L;
+        }
+        return fallbackBuf;
+    }
+
     public bool UploadMesh(nint verts48B, int vertexCount, nint indicesU32, int indexCount) {
         if (!this.ready || verts48B == (nint)0 || indicesU32 == (nint)0 || vertexCount <= 0 || indexCount <= 0) { return false; }
         this.FreeMeshBuffers();
         long vBytes = (long)vertexCount * 48L; long iBytes = (long)indexCount * 4L;
         this.vertCount = vertexCount; this.idxCount = indexCount;
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null) {
-            this.gpuVb = this.vkDev.CreateBuffer(vBytes, GpuBufferUsage3D.Upload);
-            this.gpuIb = this.vkDev.CreateBuffer(iBytes, GpuBufferUsage3D.Upload);
-            return this.gpuVb != 0L && this.gpuIb != 0L
-                && this.vkDev.UploadBuffer(this.gpuVb, verts48B, vBytes, 0L)
-                && this.vkDev.UploadBuffer(this.gpuIb, indicesU32, iBytes, 0L);
+            this.gpuVb = UploadStaticGpuBuffer(this.vkDev, verts48B, vBytes);
+            this.gpuIb = this.gpuVb != 0L ? UploadStaticGpuBuffer(this.vkDev, indicesU32, iBytes) : 0L;
+            if (this.gpuVb == 0L || this.gpuIb == 0L) { this.FreeMeshBuffers(); return false; }
+            return true;
         }
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null) {
-            this.gpuVb = this.d3dDev.CreateBuffer(vBytes, GpuBufferUsage3D.Upload);
-            this.gpuIb = this.d3dDev.CreateBuffer(iBytes, GpuBufferUsage3D.Upload);
-            return this.gpuVb != 0L && this.gpuIb != 0L
-                && this.d3dDev.UploadBuffer(this.gpuVb, verts48B, vBytes, 0L)
-                && this.d3dDev.UploadBuffer(this.gpuIb, indicesU32, iBytes, 0L);
+            this.gpuVb = UploadStaticGpuBuffer(this.d3dDev, verts48B, vBytes);
+            this.gpuIb = this.gpuVb != 0L ? UploadStaticGpuBuffer(this.d3dDev, indicesU32, iBytes) : 0L;
+            if (this.gpuVb == 0L || this.gpuIb == 0L) { this.FreeMeshBuffers(); return false; }
+            return true;
         }
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null) {
-            this.gpuVb = this.mtlDev.CreateBuffer(vBytes, GpuBufferUsage3D.Upload);
-            this.gpuIb = this.mtlDev.CreateBuffer(iBytes, GpuBufferUsage3D.Upload);
-            return this.gpuVb != 0L && this.gpuIb != 0L
-                && this.mtlDev.UploadBuffer(this.gpuVb, verts48B, vBytes, 0L)
-                && this.mtlDev.UploadBuffer(this.gpuIb, indicesU32, iBytes, 0L);
+            this.gpuVb = UploadStaticGpuBuffer(this.mtlDev, verts48B, vBytes);
+            this.gpuIb = this.gpuVb != 0L ? UploadStaticGpuBuffer(this.mtlDev, indicesU32, iBytes) : 0L;
+            if (this.gpuVb == 0L || this.gpuIb == 0L) { this.FreeMeshBuffers(); return false; }
+            return true;
         }
         if (this.activeBackend == GpuBackendKind3D.Software) {
             this.cpuVerts = NativeMemory.Alloc(vBytes); this.cpuIndices = NativeMemory.Alloc(iBytes);
@@ -719,7 +738,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.vkSsao != null) { return true; }
         if (this.vkDev == null || !this.vkDev.SupportsStorageRgba8) { this.ssaoReady = false; return false; }
         VulkanSsao3D s = new VulkanSsao3D(this.vkDev);
-        if (!s.Initialize(this.width, this.height)) { s.Dispose(); this.ssaoReady = false; return false; }
+        if (!s.InitializeWithTransientHeap(this.width, this.height, this.EnsureVkTransientHeap(0UL, false))) { s.Dispose(); this.ssaoReady = false; return false; }
         this.vkSsao = s; return true;
 #else
         return false;
@@ -731,7 +750,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.vkSsrTaa != null) { return true; }
         if (this.vkDev == null || !this.vkDev.SupportsStorageRgba8 || !this.EnsureVkDeferred()) { this.ssrTaaReady = false; return false; }
         VulkanSsrTaa3D s = new VulkanSsrTaa3D(this.vkDev);
-        if (!s.Initialize(this.width, this.height)) { s.Dispose(); this.ssrTaaReady = false; return false; }
+        if (!s.InitializeWithTransientHeap(this.width, this.height, this.EnsureVkTransientHeap(0UL, false))) { s.Dispose(); this.ssrTaaReady = false; return false; }
         this.vkSsrTaa = s; return true;
 #else
         return false;
@@ -743,7 +762,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.vkPost != null) { return true; }
         if (this.vkDev == null || !this.vkDev.SupportsStorageRgba8) { this.postProcessReady = false; return false; }
         VulkanPostProcess3D p = new VulkanPostProcess3D(this.vkDev);
-        if (!p.Initialize(this.width, this.height)) { p.Dispose(); this.postProcessReady = false; return false; }
+        if (!p.InitializeWithTransientHeap(this.width, this.height, this.EnsureVkTransientHeap(0UL, false))) { p.Dispose(); this.postProcessReady = false; return false; }
         this.vkPost = p; return true;
 #else
         return false;
@@ -794,7 +813,15 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.vkTransientHeap != null && this.vkTransientHeap.IsReady) { return this.vkTransientHeap; }
         if (this.vkDev == null || !this.vkDev.IsReady) { return null; }
         VulkanTransientHeap3D th = new VulkanTransientHeap3D(this.vkDev);
-        ulong need = sizeBytes > 0UL ? sizeBytes : VulkanTransientHeap3D.EstimateTex2DBytes(this.width, this.height, VulkanTransientHeap3D.VkFormatR8G8B8A8Unorm);
+        ulong need = sizeBytes;
+        if (need == 0UL) {
+            int hw = this.width / 2 > 1 ? this.width / 2 : 1;
+            int hh = this.height / 2 > 1 ? this.height / 2 : 1;
+            ulong fullSz = VulkanTransientHeap3D.EstimateTex2DBytes(this.width, this.height, VulkanTransientHeap3D.VkFormatR8G8B8A8Unorm);
+            ulong halfSz = VulkanTransientHeap3D.EstimateTex2DBytes(hw, hh, VulkanTransientHeap3D.VkFormatR8G8B8A8Unorm);
+            ulong twoHalf = ((halfSz + 65535UL) & ~65535UL) + halfSz;
+            need = fullSz > twoHalf ? fullSz : twoHalf;
+        }
         if (need == 0UL || !th.Initialize(need, forRenderTargetOrDepth)) { th.Dispose(); return null; }
         this.vkTransientHeap = th;
         return th;
@@ -808,7 +835,15 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.mtlTransientHeap != null && this.mtlTransientHeap.IsReady) { return this.mtlTransientHeap; }
         if (this.mtlDev == null || !this.mtlDev.IsReady) { return null; }
         MetalTransientHeap3D th = new MetalTransientHeap3D(this.mtlDev);
-        ulong need = sizeBytes > 0UL ? sizeBytes : MetalTransientHeap3D.EstimateTex2DBytes(this.width, this.height, MetalTransientHeap3D.MtlPixelFormatRgba8Unorm);
+        ulong need = sizeBytes;
+        if (need == 0UL) {
+            int hw = this.width / 2 > 1 ? this.width / 2 : 1;
+            int hh = this.height / 2 > 1 ? this.height / 2 : 1;
+            ulong fullSz = MetalTransientHeap3D.EstimateTex2DBytes(this.width, this.height, MetalTransientHeap3D.MtlPixelFormatRgba8Unorm);
+            ulong halfSz = MetalTransientHeap3D.EstimateTex2DBytes(hw, hh, MetalTransientHeap3D.MtlPixelFormatRgba8Unorm);
+            ulong twoHalf = ((halfSz + 65535UL) & ~65535UL) + halfSz;
+            need = fullSz > twoHalf ? fullSz : twoHalf;
+        }
         if (need == 0UL || !th.Initialize(need, forRenderTargetOrDepth)) { th.Dispose(); return null; }
         this.mtlTransientHeap = th;
         return th;
@@ -903,7 +938,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.mtlSsao != null) { return true; }
         if (this.mtlDev == null) { this.ssaoReady = false; return false; }
         MetalSsao3D s = new MetalSsao3D(this.mtlDev);
-        if (!s.Initialize(this.width, this.height)) { s.Dispose(); this.ssaoReady = false; return false; }
+        if (!s.InitializeWithTransientHeap(this.width, this.height, this.EnsureMtlTransientHeap(0UL, false))) { s.Dispose(); this.ssaoReady = false; return false; }
         this.mtlSsao = s; return true;
 #else
         return false;
@@ -915,7 +950,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.mtlSsrTaa != null) { return true; }
         if (this.mtlDev == null || !this.EnsureMtlDeferred()) { this.ssrTaaReady = false; return false; }
         MetalSsrTaa3D s = new MetalSsrTaa3D(this.mtlDev);
-        if (!s.Initialize(this.width, this.height)) { s.Dispose(); this.ssrTaaReady = false; return false; }
+        if (!s.InitializeWithTransientHeap(this.width, this.height, this.EnsureMtlTransientHeap(0UL, false))) { s.Dispose(); this.ssrTaaReady = false; return false; }
         this.mtlSsrTaa = s; return true;
 #else
         return false;
@@ -927,7 +962,7 @@ public sealed class UniversalMasterRenderer3D : IDisposable {
         if (this.mtlPost != null) { return true; }
         if (this.mtlDev == null) { this.postProcessReady = false; return false; }
         MetalPostProcess3D p = new MetalPostProcess3D(this.mtlDev);
-        if (!p.Initialize(this.width, this.height)) { p.Dispose(); this.postProcessReady = false; return false; }
+        if (!p.InitializeWithTransientHeap(this.width, this.height, this.EnsureMtlTransientHeap(0UL, false))) { p.Dispose(); this.postProcessReady = false; return false; }
         this.mtlPost = p; return true;
 #else
         return false;

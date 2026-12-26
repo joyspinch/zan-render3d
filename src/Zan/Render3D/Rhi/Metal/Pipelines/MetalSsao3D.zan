@@ -41,6 +41,8 @@ public sealed class MetalSsao3D : IDisposable {
     private nint psoApply;
     private nint aoATex;
     private nint aoBTex;
+    private bool aoAAliased;
+    private bool aoBAliased;
     private nint outputTex;
     private const int CbRing = 3;
     private long cbBuf;
@@ -247,6 +249,10 @@ public sealed class MetalSsao3D : IDisposable {
     }
 
     public bool Initialize(int targetWidth, int targetHeight) {
+        return this.InitializeWithTransientHeap(targetWidth, targetHeight, null);
+    }
+
+    public bool InitializeWithTransientHeap(int targetWidth, int targetHeight, MetalTransientHeap3D sharedHeap) {
 #if (MACOS || IOS) && ARM64
         if (this.mtl == null || !this.mtl.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
         if (!LoadSelectors()) { return false; }
@@ -268,8 +274,17 @@ public sealed class MetalSsao3D : IDisposable {
             this.psoBilateral = this.CreateComputePso(dev, this.library, "CSBilateral");
             this.psoApply = this.CreateComputePso(dev, this.library, "CSApplySsao");
 
-            this.aoATex = CreatePrivateRwTex(dev, this.halfW, this.halfH);
-            this.aoBTex = CreatePrivateRwTex(dev, this.halfW, this.halfH);
+            if (sharedHeap != null && sharedHeap.IsReady) {
+                ulong halfSz = MetalTransientHeap3D.EstimateTex2DBytes(this.halfW, this.halfH, MetalTransientHeap3D.MtlPixelFormatRgba8Unorm);
+                ulong offB = MetalTransientHeap3D.Align64K(halfSz);
+                ulong rwUsage = MetalTransientHeap3D.MtlTexUsageShaderRead | MetalTransientHeap3D.MtlTexUsageShaderWrite;
+                this.aoATex = sharedHeap.CreateAliasedTex2D(this.halfW, this.halfH, MetalTransientHeap3D.MtlPixelFormatRgba8Unorm, rwUsage, 0UL);
+                this.aoAAliased = this.aoATex != (nint)0;
+                this.aoBTex = sharedHeap.CreateAliasedTex2D(this.halfW, this.halfH, MetalTransientHeap3D.MtlPixelFormatRgba8Unorm, rwUsage, offB);
+                this.aoBAliased = this.aoBTex != (nint)0;
+            }
+            if (this.aoATex == (nint)0) { this.aoATex = CreatePrivateRwTex(dev, this.halfW, this.halfH); this.aoAAliased = false; }
+            if (this.aoBTex == (nint)0) { this.aoBTex = CreatePrivateRwTex(dev, this.halfW, this.halfH); this.aoBAliased = false; }
             this.outputTex = CreatePrivateRwTex(dev, this.width, this.height);
         } finally {
             if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
@@ -476,8 +491,9 @@ public sealed class MetalSsao3D : IDisposable {
         }
 #if (MACOS || IOS) && ARM64
         if (this.outputTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.outputTex, selRelease); this.outputTex = (nint)0; }
-        if (this.aoBTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.aoBTex, selRelease); this.aoBTex = (nint)0; }
-        if (this.aoATex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.aoATex, selRelease); this.aoATex = (nint)0; }
+        if (this.aoBTex != (nint)0) { if (!this.aoBAliased) { NativeMemory.InvokeVoid(fnSend, this.aoBTex, selRelease); } this.aoBTex = (nint)0; }
+        if (this.aoATex != (nint)0) { if (!this.aoAAliased) { NativeMemory.InvokeVoid(fnSend, this.aoATex, selRelease); } this.aoATex = (nint)0; }
+        this.aoAAliased = false; this.aoBAliased = false;
         if (this.psoApply != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoApply, selRelease); this.psoApply = (nint)0; }
         if (this.psoBilateral != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoBilateral, selRelease); this.psoBilateral = (nint)0; }
         if (this.psoSsao != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoSsao, selRelease); this.psoSsao = (nint)0; }

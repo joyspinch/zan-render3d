@@ -26,8 +26,8 @@ public sealed class VulkanSsao3D {
 
     private ulong nearestSampler;
     private ulong linearSampler;
-    private ulong aoRawImg; private ulong aoRawMem; private ulong aoRawView;
-    private ulong aoTmpImg; private ulong aoTmpMem; private ulong aoTmpView;
+    private ulong aoRawImg; private ulong aoRawMem; private ulong aoRawView; private bool aoRawAliased;
+    private ulong aoTmpImg; private ulong aoTmpMem; private ulong aoTmpView; private bool aoTmpAliased;
     private ulong outImg;   private ulong outMem;   private ulong outView;
     private long readbackBuf;
     private nint frameScratch; // 576B: pcSsao@0(48), pcBlurH@48(48), pcBlurV@96(48), pcApply@144(48), bar@192(72), dsArr@264(8), copyRegion@272(56), bars@336(216=3*72)
@@ -62,6 +62,10 @@ public sealed class VulkanSsao3D {
     internal ulong RawOutputView { get { return this.outView; } }
 
     public bool Initialize(int targetWidth, int targetHeight) {
+        return this.InitializeWithTransientHeap(targetWidth, targetHeight, null);
+    }
+
+    public bool InitializeWithTransientHeap(int targetWidth, int targetHeight, VulkanTransientHeap3D sharedHeap) {
         if (this.vk == null || !this.vk.IsReady || !this.vk.HasComputeImageProcs
             || this.vk.FnCreateSampler == (nint)0 || this.vk.FnCmdPushConstants == (nint)0
             || this.vk.FnCmdCopyImageToBuffer == (nint)0 || targetWidth <= 0 || targetHeight <= 0) {
@@ -75,9 +79,28 @@ public sealed class VulkanSsao3D {
 
         this.nearestSampler = this.vk.CreateSampler(0u, 0u, 2u, 1.0f, false, 1.0f, 0u);
         this.linearSampler  = this.vk.CreateSampler(1u, 1u, 2u, 1.0f, false, 1.0f, 0u);
+        bool aoRawOk = false;
+        bool aoTmpOk = false;
+        if (sharedHeap != null && sharedHeap.IsReady) {
+            ulong halfSz; ulong halfAl;
+            if (sharedHeap.QueryTex2DAllocationInfo(this.halfW, this.halfH, VkFormatR8G8B8A8Unorm, 0x0Cu, out halfSz, out halfAl)) {
+                ulong offB = VulkanTransientHeap3D.Align64K(halfSz);
+                ulong imgA = sharedHeap.CreateAliasedTex2D(this.halfW, this.halfH, VkFormatR8G8B8A8Unorm, 0x0Cu, 0UL);
+                if (imgA != 0UL) {
+                    ulong viewA = this.vk.CreateImageView2D(imgA, VkFormatR8G8B8A8Unorm, 1u, 0u, 1u);
+                    if (viewA != 0UL) { this.aoRawImg = imgA; this.aoRawMem = 0UL; this.aoRawView = viewA; this.aoRawAliased = true; aoRawOk = true; }
+                }
+                ulong imgB = sharedHeap.CreateAliasedTex2D(this.halfW, this.halfH, VkFormatR8G8B8A8Unorm, 0x0Cu, offB);
+                if (imgB != 0UL) {
+                    ulong viewB = this.vk.CreateImageView2D(imgB, VkFormatR8G8B8A8Unorm, 1u, 0u, 1u);
+                    if (viewB != 0UL) { this.aoTmpImg = imgB; this.aoTmpMem = 0UL; this.aoTmpView = viewB; this.aoTmpAliased = true; aoTmpOk = true; }
+                }
+            }
+        }
+        if (!aoRawOk) { aoRawOk = this.vk.CreateImage2D(this.halfW, this.halfH, VkFormatR8G8B8A8Unorm, 0x0Cu, 1u, out this.aoRawImg, out this.aoRawMem, out this.aoRawView); }
+        if (!aoTmpOk) { aoTmpOk = this.vk.CreateImage2D(this.halfW, this.halfH, VkFormatR8G8B8A8Unorm, 0x0Cu, 1u, out this.aoTmpImg, out this.aoTmpMem, out this.aoTmpView); }
         if (this.nearestSampler == 0UL || this.linearSampler == 0UL
-            || !this.vk.CreateImage2D(this.halfW, this.halfH, VkFormatR8G8B8A8Unorm, 0x0Cu, 1u, out this.aoRawImg, out this.aoRawMem, out this.aoRawView)
-            || !this.vk.CreateImage2D(this.halfW, this.halfH, VkFormatR8G8B8A8Unorm, 0x0Cu, 1u, out this.aoTmpImg, out this.aoTmpMem, out this.aoTmpView)
+            || !aoRawOk || !aoTmpOk
             || !this.vk.CreateImage2D(this.width, this.height, VkFormatR8G8B8A8Unorm, 0x0Du, 1u, out this.outImg,   out this.outMem,   out this.outView)
             || !this.CreateDescriptorsAndPipelines()) {
             this.Dispose();
@@ -296,8 +319,10 @@ public sealed class VulkanSsao3D {
             this.vk.DestroySampler(ref this.linearSampler);
             this.vk.DestroySampler(ref this.nearestSampler);
             this.vk.DestroyImageTriple(ref this.outImg,   ref this.outMem,   ref this.outView);
-            this.vk.DestroyImageTriple(ref this.aoTmpImg, ref this.aoTmpMem, ref this.aoTmpView);
-            this.vk.DestroyImageTriple(ref this.aoRawImg, ref this.aoRawMem, ref this.aoRawView);
+            if (this.aoTmpAliased) { this.vk.DestroyImageView(ref this.aoTmpView); this.aoTmpImg = 0UL; this.aoTmpMem = 0UL; this.aoTmpAliased = false; }
+            else { this.vk.DestroyImageTriple(ref this.aoTmpImg, ref this.aoTmpMem, ref this.aoTmpView); }
+            if (this.aoRawAliased) { this.vk.DestroyImageView(ref this.aoRawView); this.aoRawImg = 0UL; this.aoRawMem = 0UL; this.aoRawAliased = false; }
+            else { this.vk.DestroyImageTriple(ref this.aoRawImg, ref this.aoRawMem, ref this.aoRawView); }
             this.lastColorView = 0UL;
             this.lastDepthView = 0UL;
         }

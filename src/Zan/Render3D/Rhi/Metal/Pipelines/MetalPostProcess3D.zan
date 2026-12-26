@@ -46,6 +46,8 @@ public sealed class MetalPostProcess3D : IDisposable {
     private nint psoComposite;
     private nint bloomATex;
     private nint bloomBTex;
+    private bool bloomAAliased;
+    private bool bloomBAliased;
     private nint outputTex;
     private const int CbRing = 3;
     private long cbBuf;
@@ -264,6 +266,10 @@ public sealed class MetalPostProcess3D : IDisposable {
     }
 
     public bool Initialize(int targetWidth, int targetHeight) {
+        return this.InitializeWithTransientHeap(targetWidth, targetHeight, null);
+    }
+
+    public bool InitializeWithTransientHeap(int targetWidth, int targetHeight, MetalTransientHeap3D sharedHeap) {
 #if (MACOS || IOS) && ARM64
         if (this.mtl == null || !this.mtl.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
         if (!LoadSelectors()) { return false; }
@@ -286,8 +292,17 @@ public sealed class MetalPostProcess3D : IDisposable {
             this.psoBlurV = this.CreateComputePso(dev, this.library, "CSBlurV");
             this.psoComposite = this.CreateComputePso(dev, this.library, "CSCompositeFxaa");
 
-            this.bloomATex = CreatePrivateRwTex(dev, this.halfW, this.halfH);
-            this.bloomBTex = CreatePrivateRwTex(dev, this.halfW, this.halfH);
+            if (sharedHeap != null && sharedHeap.IsReady) {
+                ulong halfSz = MetalTransientHeap3D.EstimateTex2DBytes(this.halfW, this.halfH, MetalTransientHeap3D.MtlPixelFormatRgba8Unorm);
+                ulong offB = MetalTransientHeap3D.Align64K(halfSz);
+                ulong rwUsage = MetalTransientHeap3D.MtlTexUsageShaderRead | MetalTransientHeap3D.MtlTexUsageShaderWrite;
+                this.bloomATex = sharedHeap.CreateAliasedTex2D(this.halfW, this.halfH, MetalTransientHeap3D.MtlPixelFormatRgba8Unorm, rwUsage, 0UL);
+                this.bloomAAliased = this.bloomATex != (nint)0;
+                this.bloomBTex = sharedHeap.CreateAliasedTex2D(this.halfW, this.halfH, MetalTransientHeap3D.MtlPixelFormatRgba8Unorm, rwUsage, offB);
+                this.bloomBAliased = this.bloomBTex != (nint)0;
+            }
+            if (this.bloomATex == (nint)0) { this.bloomATex = CreatePrivateRwTex(dev, this.halfW, this.halfH); this.bloomAAliased = false; }
+            if (this.bloomBTex == (nint)0) { this.bloomBTex = CreatePrivateRwTex(dev, this.halfW, this.halfH); this.bloomBAliased = false; }
             this.outputTex = CreatePrivateRwTex(dev, this.width, this.height);
         } finally {
             if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
@@ -485,8 +500,9 @@ public sealed class MetalPostProcess3D : IDisposable {
         }
 #if (MACOS || IOS) && ARM64
         if (this.outputTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.outputTex, selRelease); this.outputTex = (nint)0; }
-        if (this.bloomBTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.bloomBTex, selRelease); this.bloomBTex = (nint)0; }
-        if (this.bloomATex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.bloomATex, selRelease); this.bloomATex = (nint)0; }
+        if (this.bloomBTex != (nint)0) { if (!this.bloomBAliased) { NativeMemory.InvokeVoid(fnSend, this.bloomBTex, selRelease); } this.bloomBTex = (nint)0; }
+        if (this.bloomATex != (nint)0) { if (!this.bloomAAliased) { NativeMemory.InvokeVoid(fnSend, this.bloomATex, selRelease); } this.bloomATex = (nint)0; }
+        this.bloomAAliased = false; this.bloomBAliased = false;
         if (this.psoComposite != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoComposite, selRelease); this.psoComposite = (nint)0; }
         if (this.psoBlurV != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoBlurV, selRelease); this.psoBlurV = (nint)0; }
         if (this.psoBlurH != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.psoBlurH, selRelease); this.psoBlurH = (nint)0; }
