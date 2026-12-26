@@ -609,7 +609,8 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
         bool ok = false;
         try {
-        nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+        bool batched = this.mtl.IsBatchRecording;
+        nint cb = batched ? this.mtl.ActiveBatchCommandBuffer : NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
         if (cb != (nint)0) {
             // Pass 1: Shadow Depth Pass（静态场景与光源下直接复用已落盘的 shadowDepthTex，省去 50% 几何与深度光栅负载）
             if (!reuseShadow) {
@@ -661,10 +662,12 @@ public sealed class MetalInstancedShadowPipeline3D : IDisposable {
                 NativeMemory.InvokeVoid(fnSend, ltEnc, selSetFragTex, this.ormTex, 3UL);
                 NativeMemory.InvokeVoid(fnSend, ltEnc, selDrawIndexedInst, 3UL, (ulong)indexCount, 1UL, ibObj, 0UL, (ulong)instanceCount);
                 NativeMemory.InvokeVoid(fnSend, ltEnc, selEndEncoding);
-                NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                if (!batched) {
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    this.mtl.NoteSubmitted(cb);
+                }
                 NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
                 this.cbFence[slot] = cb;
-                this.mtl.NoteSubmitted(cb);
                 this.cbIdx = (slot + 1) % CbRing;
                 if (!reuseShadow) {
                     this.lastShadowVb = vertexBuf;

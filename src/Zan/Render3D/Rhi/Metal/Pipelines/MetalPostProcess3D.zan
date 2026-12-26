@@ -47,10 +47,12 @@ public sealed class MetalPostProcess3D : IDisposable {
     private nint bloomATex;
     private nint bloomBTex;
     private nint outputTex;
+    private const int CbRing = 3;
     private long cbBuf;
     private long readbackBuf;
     private nint sizeBuf;
-    private nint lastFence;
+    private nint[] cbFence;
+    private int cbIdx;
 
 #if (MACOS || IOS) && ARM64
     private static bool selsLoaded;
@@ -175,6 +177,7 @@ public sealed class MetalPostProcess3D : IDisposable {
 
     public MetalPostProcess3D(MetalDevice3D device) {
         this.mtl = device;
+        this.cbFence = new nint[CbRing];
     }
 
     public bool IsReady { get { return this.ready; } }
@@ -290,7 +293,7 @@ public sealed class MetalPostProcess3D : IDisposable {
             if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
         }
 
-        this.cbBuf = this.mtl.CreateBuffer(256L, GpuBufferUsage3D.Upload);
+        this.cbBuf = this.mtl.CreateBuffer(256L * (long)CbRing, GpuBufferUsage3D.Upload);
         this.sizeBuf = NativeMemory.Alloc(72);
         if (this.psoBright == (nint)0 || this.psoBlurH == (nint)0 || this.psoBlurV == (nint)0 || this.psoComposite == (nint)0
             || this.bloomATex == (nint)0 || this.bloomBTex == (nint)0 || this.outputTex == (nint)0
@@ -327,9 +330,13 @@ public sealed class MetalPostProcess3D : IDisposable {
         nint cbObj = this.mtl.GetBufferObj(this.cbBuf);
         if (cbObj == (nint)0) { return false; }
 
-        this.WaitLastFence();
-        nint p = this.mtl.MappedPointerUnsynced(this.cbBuf);
-        if (p == (nint)0) { return false; }
+        int slot = this.cbIdx;
+        this.cbIdx = (this.cbIdx + 1) % CbRing;
+        this.WaitSlot(slot);
+        ulong cbOff = (ulong)((long)slot * 256L);
+        nint baseP = this.mtl.MappedPointerUnsynced(this.cbBuf);
+        if (baseP == (nint)0) { return false; }
+        nint p = baseP + (nint)((long)slot * 256L);
         NativeMemory.Fill(p, 0, 64);
         NativeMemory.At<float>(p, 0L) = (float)this.width;
         NativeMemory.At<float>(p, 1L) = (float)this.height;
@@ -348,31 +355,32 @@ public sealed class MetalPostProcess3D : IDisposable {
         nint fullGrid = this.sizeBuf + (nint)24;
         nint tg8x8 = this.sizeBuf + (nint)48;
 
+        bool batched = this.mtl.IsBatchRecording;
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
         bool ok = false;
         try {
-            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            nint cb = batched ? this.mtl.ActiveBatchCommandBuffer : NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
             if (cb != (nint)0) {
                 nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
                 if (enc != (nint)0) {
                     if (cfg.EnableBloom) {
                         // Pass 1: Bright-Pass (Full -> Half bloomATex)
                         NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoBright);
-                        NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, cbOff, 0UL);
                         NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, inputTexObj, 0UL);
                         NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.bloomATex, 1UL);
                         NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, halfGrid, tg8x8);
 
                         // Pass 2: 9-Tap Horizontal Gaussian Blur (bloomATex -> bloomBTex)
                         NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoBlurH);
-                        NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, cbOff, 0UL);
                         NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.bloomATex, 0UL);
                         NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.bloomBTex, 1UL);
                         NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, halfGrid, tg8x8);
 
                         // Pass 3: 9-Tap Vertical Gaussian Blur (bloomBTex -> bloomATex)
                         NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoBlurV);
-                        NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, cbOff, 0UL);
                         NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.bloomBTex, 0UL);
                         NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.bloomATex, 1UL);
                         NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, halfGrid, tg8x8);
@@ -380,17 +388,19 @@ public sealed class MetalPostProcess3D : IDisposable {
 
                     // Pass 4: FXAA + Bloom Composite + Exposure + Vignette + ACES (Full -> outputTex)
                     NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.psoComposite);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, cbOff, 0UL);
                     NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, inputTexObj, 0UL);
                     NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.bloomATex, 1UL);
                     NativeMemory.InvokeVoid(fnSend, enc, selSetTexture, this.outputTex, 2UL);
                     NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, fullGrid, tg8x8);
 
                     NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
-                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    if (!batched) {
+                        NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                        this.mtl.NoteSubmitted(cb);
+                    }
                     NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
-                    this.lastFence = cb;
-                    this.mtl.NoteSubmitted(cb);
+                    this.cbFence[slot] = cb;
                     ok = true;
                 }
             }
@@ -403,20 +413,25 @@ public sealed class MetalPostProcess3D : IDisposable {
 #endif
     }
 
-    private void WaitLastFence() {
+    private void WaitSlot(int slot) {
 #if (MACOS || IOS) && ARM64
-        nint f = this.lastFence;
+        if (this.cbFence == null || slot < 0 || slot >= CbRing) { return; }
+        nint f = this.cbFence[slot];
         if (f == (nint)0) { return; }
-        this.lastFence = (nint)0;
+        this.cbFence[slot] = (nint)0;
         NativeMemory.InvokeVoid(fnSend, f, selWaitCompleted);
         NativeMemory.InvokeVoid(fnSend, f, selRelease);
 #endif
     }
 
+    private void WaitAllSlots() {
+        for (int i = 0; i < CbRing; i = i + 1) { this.WaitSlot(i); }
+    }
+
     public bool ReadbackRgba8(nint dstRgbaPtr) {
 #if (MACOS || IOS) && ARM64
         if (!this.ready || dstRgbaPtr == (nint)0 || this.outputTex == (nint)0) { return false; }
-        this.WaitLastFence();
+        this.WaitAllSlots();
         long rbBytes = (long)this.width * (long)this.height * 4L;
         if (this.readbackBuf == 0L) {
             this.readbackBuf = this.mtl.CreateBuffer(rbBytes, GpuBufferUsage3D.Readback);
@@ -462,7 +477,7 @@ public sealed class MetalPostProcess3D : IDisposable {
     }
 
     public void Dispose() {
-        this.WaitLastFence();
+        this.WaitAllSlots();
         if (this.sizeBuf != (nint)0) { NativeMemory.Free(this.sizeBuf); this.sizeBuf = (nint)0; }
         if (this.mtl != null && this.mtl.IsReady) {
             if (this.readbackBuf != 0L) { this.mtl.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }

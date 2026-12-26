@@ -312,7 +312,61 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D, IDisposable {
     // 渲染管线提交帧后不再逐帧 waitUntilCompleted（CPU 与 GPU 串行），只在 CPU 要读写共享显存
     // （UploadBuffer/ReadbackBuffer）或销毁设备前才等；命令缓冲默认强引用所用资源，释放对象无需等待。
     private nint pendingCb;
+    private bool batchRecording;
+    private nint batchCb;
     internal nint LastSubmittedCommandBuffer { get { return this.pendingCb; } }
+    public bool IsBatchRecording { get { return this.batchRecording; } }
+    internal nint ActiveBatchCommandBuffer { get { return this.batchCb; } }
+
+    // 开启单帧统一 MTLCommandBuffer 录制：跨 Shadow/Deferred/SSAO/SSR+TAA/PostProcess 合批为单次提交。
+    public bool BeginFrameBatch() {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.batchRecording) { return false; }
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint cb = (nint)0;
+        try {
+            cb = NativeMemory.Invoke<nint>(fnSend, this.cmdQueue, selCommandBuffer);
+            if (cb != (nint)0) { NativeMemory.Invoke<nint>(fnSend, cb, selRetain); }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        if (cb == (nint)0) { return false; }
+        this.batchCb = cb;
+        this.batchRecording = true;
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    // 结束单帧统一 MTLCommandBuffer 录制并异步提交（不阻塞 CPU），由各管线 3-Frame Ring 负责按槽同步。
+    public bool EndFrameBatch() {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || !this.batchRecording) { return false; }
+        nint cb = this.batchCb;
+        this.batchCb = (nint)0;
+        this.batchRecording = false;
+        if (cb == (nint)0) { return false; }
+        NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+        this.NoteSubmitted(cb);
+        NativeMemory.InvokeVoid(fnSend, cb, selRelease);
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    // 异常或提前失败时中止当前单帧批录制，释放未提交的 MTLCommandBuffer。
+    public void AbortFrameBatch() {
+#if (MACOS || IOS) && ARM64
+        if (!this.batchRecording) { return; }
+        this.batchRecording = false;
+        if (this.batchCb != (nint)0) {
+            NativeMemory.InvokeVoid(fnSend, this.batchCb, selRelease);
+            this.batchCb = (nint)0;
+        }
+#endif
+    }
 
     internal void NoteSubmitted(nint cb) {
 #if (MACOS || IOS) && ARM64
@@ -344,6 +398,7 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D, IDisposable {
 
     public void Dispose() {
 #if (MACOS || IOS) && ARM64
+        this.AbortFrameBatch();
         this.WaitIdle();
         if (this.buffers != null) {
             foreach (long k in this.buffers) {
