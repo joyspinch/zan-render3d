@@ -26,7 +26,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     public const int VertexStrideBytes = 48; // pos(12) + normal(12) + uv(8) + color(16)
     public const long InstanceStrideBytes = 112L; // uModel(64) + uAlbedoRough(16) + uMetalExpNormAo(16) + uExtra(16)
     private const long FrameUniformBytes = 224L; // uViewProj(64) + uLightViewProj(64) + uLightDirFlip(16) + uCamPosWeather(16) + uLightColAmb(16) + uHemiSkyOn(16) + uHemiGround(16) + uShadowParams(16)
-    private const int ShadowMapSize = 1024;
+    private const int ShadowMapSize = 2048;
     // 保留旧常量以兼容调用方。此值只决定初始容量，RenderFrame 可按需扩容。
     public const int MaxDrawsPerFrame = RasterInstanceBuffer3D.InitialCapacity;
     private const int FastTexCap = 1024;
@@ -41,6 +41,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     private nint shadowPso;
     private nint depthStencilState;
     private nint colorTex;
+    private nint msaaColorTex;
     private nint depthTex;
     private nint shadowTex;
     private nint passDesc;
@@ -94,14 +95,20 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     private static nint selSetDepthWrite;
     private static nint selNewDss;
     private static nint selTex2DDesc;
+    private static nint selSetTexType;
+    private static nint selSetSampleCount;
+    private static nint selSetRasterSampleCount;
     private static nint selSetUsage;
     private static nint selSetStorageMode;
     private static nint selNewTex;
     private static nint selReplaceRegion;
     private static nint selRenderPassDesc;
     private static nint selSetTexture;
+    private static nint selSetResolveTexture;
     private static nint selSetLoadAction;
     private static nint selSetStoreAction;
+    private static nint selBlitEncoder;
+    private static nint selGenMipmaps;
     private static nint selSetClearColor;
     private static nint selDepthAtt;
     private static nint selSetClearDepth;
@@ -189,14 +196,20 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         selSetDepthWrite = RegSel("setDepthWriteEnabled:");
         selNewDss = RegSel("newDepthStencilStateWithDescriptor:");
         selTex2DDesc = RegSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
+        selSetTexType = RegSel("setTextureType:");
+        selSetSampleCount = RegSel("setSampleCount:");
+        selSetRasterSampleCount = RegSel("setRasterSampleCount:");
         selSetUsage = RegSel("setUsage:");
         selSetStorageMode = RegSel("setStorageMode:");
         selNewTex = RegSel("newTextureWithDescriptor:");
         selReplaceRegion = RegSel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:");
         selRenderPassDesc = RegSel("renderPassDescriptor");
         selSetTexture = RegSel("setTexture:");
+        selSetResolveTexture = RegSel("setResolveTexture:");
         selSetLoadAction = RegSel("setLoadAction:");
         selSetStoreAction = RegSel("setStoreAction:");
+        selBlitEncoder = RegSel("blitCommandEncoder");
+        selGenMipmaps = RegSel("generateMipmapsForTexture:");
         selSetClearColor = RegSel("setClearColor:");
         selDepthAtt = RegSel("depthAttachment");
         selSetClearDepth = RegSel("setClearDepth:");
@@ -321,7 +334,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "                       texture2d<float> uNormalTex [[texture(1)]],\n"
              + "                       texture2d<float> uOrmTex [[texture(2)]],\n"
              + "                       depth2d<float> uShadowTex [[texture(3)]]) {\n"
-             + "  constexpr sampler uLinearSamp(mag_filter::linear, min_filter::linear, address::repeat);\n"
+             + "  constexpr sampler uLinearSamp(mag_filter::linear, min_filter::linear, mip_filter::linear, max_anisotropy(8), address::repeat);\n"
              + "  constexpr sampler uShadowSamp(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::less_equal);\n"
              + "  float3 N = normalize(i.wNrm);\n"
              + "  float normScale = i.normAoWeather.x;\n"
@@ -460,6 +473,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
             nint ca0 = NativeMemory.Invoke<nint>(fnSend, caArr, selObjAtIdx, 0UL);
             NativeMemory.InvokeVoid(fnSend, ca0, selSetPixelFmt, 70UL);
             NativeMemory.InvokeVoid(fnSend, rpd, selSetDepthFmt, 252UL);
+            NativeMemory.InvokeVoid(fnSend, rpd, selSetRasterSampleCount, 4UL);
             nint psoErr = (nint)0;
             nint psoObj = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, rpd, ref psoErr);
             if (psoObj == (nint)0) { return false; }
@@ -487,7 +501,16 @@ public sealed class MetalRasterPipeline3D : IDisposable {
             NativeMemory.InvokeVoid(fnSend, ctd, selSetStorageMode, 0UL);
             this.colorTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, ctd);
 
+            nint mtd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 70UL, (ulong)this.width, (ulong)this.height, 0);
+            NativeMemory.InvokeVoid(fnSend, mtd, selSetTexType, 4UL);
+            NativeMemory.InvokeVoid(fnSend, mtd, selSetSampleCount, 4UL);
+            NativeMemory.InvokeVoid(fnSend, mtd, selSetUsage, 4UL);
+            NativeMemory.InvokeVoid(fnSend, mtd, selSetStorageMode, 2UL);
+            this.msaaColorTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, mtd);
+
             nint dtd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 252UL, (ulong)this.width, (ulong)this.height, 0);
+            NativeMemory.InvokeVoid(fnSend, dtd, selSetTexType, 4UL);
+            NativeMemory.InvokeVoid(fnSend, dtd, selSetSampleCount, 4UL);
             NativeMemory.InvokeVoid(fnSend, dtd, selSetUsage, 4UL);
             NativeMemory.InvokeVoid(fnSend, dtd, selSetStorageMode, 2UL);
             this.depthTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, dtd);
@@ -498,11 +521,12 @@ public sealed class MetalRasterPipeline3D : IDisposable {
             this.shadowTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, std);
 
             this.passDesc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsPassDesc, selAlloc), selInit);
-            if (this.passDesc != (nint)0 && this.colorTex != (nint)0 && this.depthTex != (nint)0) {
+            if (this.passDesc != (nint)0 && this.colorTex != (nint)0 && this.msaaColorTex != (nint)0 && this.depthTex != (nint)0) {
                 this.passCa0 = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, this.passDesc, selColorAtts), selObjAtIdx, 0UL);
-                NativeMemory.InvokeVoid(fnSend, this.passCa0, selSetTexture, this.colorTex);
+                NativeMemory.InvokeVoid(fnSend, this.passCa0, selSetTexture, this.msaaColorTex);
+                NativeMemory.InvokeVoid(fnSend, this.passCa0, selSetResolveTexture, this.colorTex);
                 NativeMemory.InvokeVoid(fnSend, this.passCa0, selSetLoadAction, 2UL);
-                NativeMemory.InvokeVoid(fnSend, this.passCa0, selSetStoreAction, 1UL);
+                NativeMemory.InvokeVoid(fnSend, this.passCa0, selSetStoreAction, 2UL);
 
                 this.passDa = NativeMemory.Invoke<nint>(fnSend, this.passDesc, selDepthAtt);
                 NativeMemory.InvokeVoid(fnSend, this.passDa, selSetTexture, this.depthTex);
@@ -570,7 +594,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
         nint tex = (nint)0;
         try {
-            nint td = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 70UL, (ulong)texWidth, (ulong)texHeight, 0);
+            int wantMip = (texWidth > 1 || texHeight > 1) ? 1 : 0;
+            nint td = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 70UL, (ulong)texWidth, (ulong)texHeight, wantMip);
             NativeMemory.InvokeVoid(fnSend, td, selSetUsage, 1UL);       // ShaderRead
             NativeMemory.InvokeVoid(fnSend, td, selSetStorageMode, 0UL); // Shared
             tex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, td);
@@ -589,6 +614,23 @@ public sealed class MetalRasterPipeline3D : IDisposable {
             NativeMemory.Write<ulong>(region + (nint)32, (ulong)texHeight);
             NativeMemory.Write<ulong>(region + (nint)40, 1UL);
             NativeMemory.InvokeVoid(fnSend, tex, selReplaceRegion, region, 0UL, rgbaPtr, (ulong)(texWidth * 4));
+            if (texWidth > 1 || texHeight > 1) {
+                nint mPool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+                try {
+                    nint mcb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+                    if (mcb != (nint)0) {
+                        nint benc = NativeMemory.Invoke<nint>(fnSend, mcb, selBlitEncoder);
+                        if (benc != (nint)0) {
+                            NativeMemory.InvokeVoid(fnSend, benc, selGenMipmaps, tex);
+                            NativeMemory.InvokeVoid(fnSend, benc, selEndEncoding);
+                            NativeMemory.InvokeVoid(fnSend, mcb, selCommit);
+                            this.mtl.NoteSubmitted(mcb);
+                        }
+                    }
+                } finally {
+                    if (mPool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, mPool); }
+                }
+            }
 
             MetalTexEntry te = new MetalTexEntry();
             te.Handle = this.nextTexHandle;
@@ -1020,6 +1062,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         this.passCa0 = (nint)0;
         this.passDa = (nint)0;
         if (this.depthTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.depthTex, selRelease); this.depthTex = (nint)0; }
+        if (this.msaaColorTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.msaaColorTex, selRelease); this.msaaColorTex = (nint)0; }
         if (this.colorTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.colorTex, selRelease); this.colorTex = (nint)0; }
         if (this.depthStencilState != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.depthStencilState, selRelease); this.depthStencilState = (nint)0; }
         if (this.pso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.pso, selRelease); this.pso = (nint)0; }
