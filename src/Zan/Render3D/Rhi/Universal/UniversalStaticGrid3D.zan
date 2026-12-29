@@ -1,0 +1,316 @@
+// UniversalStaticGrid3D.zan: 跨平台 3D 静态/半静态保留批次世界空间网格打包与 6 平面视锥剔除器。
+//
+// 核心原理（与 2.5D Gpu2DStaticGrid 思想同构，全面扩展至 3D）：
+//   1. 构建期（一次性 O(N) 计数排序）：按 112B RetainedInstance 的世界空间中心 (X, Z) 落入 32x32 网格（1024 格），
+//      原地重排 GPU 映射实例缓冲，并为每个非空网格精确累积包含网格局部包围盒与实例 4x4 变换的紧凑 3D 世界 AABB；
+//   2. 渲染期（每帧 < 4 us）：对最多 1024 个活跃格执行 6 平面视锥 AABB 剔除，并将相邻可见格自动合并为极少数连续实例段
+//      [RunStarts[r], RunCounts[r])，直接驱动 Metal / D3D12 / Vulkan 硬件实例化偏移绘制（0 逐物体循环、0 内存拷贝）。
+
+using System;
+using System.Runtime.InteropServices;
+
+namespace Zan.Render3D.Rhi.Universal;
+
+internal sealed class UniversalStaticGrid3D {
+    private const int GridDim = 32;
+    private const int CellCap = GridDim * GridDim; // 1024
+    private const long Stride = 112L;
+
+    public bool IsPacked;
+    public int TotalCount;
+    public int ActiveCellCount;
+
+    // 紧凑活跃格数组（按 Start 升序排列，便于直接做连续段合并）
+    private int[] actStart;
+    private int[] actCount;
+    private float[] actCx;
+    private float[] actCy;
+    private float[] actCz;
+    private float[] actEx;
+    private float[] actEy;
+    private float[] actEz;
+
+    // 非仿射或无局部包围盒实例的保底恒可见尾段
+    private int alwaysStart;
+    private int alwaysCount;
+
+    // 每帧剔除输出（零分配复用）
+    public int[] RunStarts;
+    public int[] RunCounts;
+    public int RunCount;
+
+    public UniversalStaticGrid3D() {
+        this.RunStarts = new int[CellCap + 2];
+        this.RunCounts = new int[CellCap + 2];
+    }
+
+    [AlwaysInline]
+    private static float AbsF(float v) { return v < 0.0f ? -v : v; }
+
+    public bool Pack(nint mappedPtr, int count,
+                     bool hasMeshBounds, float mcx, float mcy, float mcz, float mex, float mey, float mez) {
+        this.IsPacked = false;
+        this.TotalCount = 0;
+        this.ActiveCellCount = 0;
+        this.alwaysStart = 0;
+        this.alwaysCount = 0;
+        this.RunCount = 0;
+
+        if (mappedPtr == (nint)0 || count <= 0) { return false; }
+
+        int[] cellIds = new int[count];
+        float minX = 1e30f; float maxX = -1e30f;
+        float minZ = 1e30f; float maxZ = -1e30f;
+        int validCount = 0;
+
+        // Pass 1: 计算每个实例的世界中心并确定 XZ 边界
+        for (int i = 0; i < count; i = i + 1) {
+            nint p = mappedPtr + (nint)((long)i * Stride);
+            float m3 = NativeMemory.At<float>(p, 3L);
+            float m7 = NativeMemory.At<float>(p, 7L);
+            float m11 = NativeMemory.At<float>(p, 11L);
+            float m15 = NativeMemory.At<float>(p, 15L);
+            if (!hasMeshBounds || m3 != 0.0f || m7 != 0.0f || m11 != 0.0f || m15 != 1.0f) {
+                cellIds[i] = -1;
+                continue;
+            }
+            float m0 = NativeMemory.At<float>(p, 0L);
+            float m4 = NativeMemory.At<float>(p, 4L);
+            float m8 = NativeMemory.At<float>(p, 8L);
+            float m12 = NativeMemory.At<float>(p, 12L);
+            float m2 = NativeMemory.At<float>(p, 2L);
+            float m6 = NativeMemory.At<float>(p, 6L);
+            float m10 = NativeMemory.At<float>(p, 10L);
+            float m14 = NativeMemory.At<float>(p, 14L);
+            float wx = m0 * mcx + m4 * mcy + m8 * mcz + m12;
+            float wz = m2 * mcx + m6 * mcy + m10 * mcz + m14;
+            if (!(AbsF(wx) <= 1e15f && AbsF(wz) <= 1e15f)) {
+                cellIds[i] = -1;
+                continue;
+            }
+            cellIds[i] = 0;
+            if (wx < minX) { minX = wx; }
+            if (wx > maxX) { maxX = wx; }
+            if (wz < minZ) { minZ = wz; }
+            if (wz > maxZ) { maxZ = wz; }
+            validCount = validCount + 1;
+        }
+
+        if (validCount == 0) {
+            this.TotalCount = count;
+            this.alwaysStart = 0;
+            this.alwaysCount = count;
+            this.IsPacked = true;
+            return true;
+        }
+
+        float spanX = maxX - minX;
+        float spanZ = maxZ - minZ;
+        float invSpanX = spanX > 1e-4f ? ((float)GridDim / spanX) : 0.0f;
+        float invSpanZ = spanZ > 1e-4f ? ((float)GridDim / spanZ) : 0.0f;
+
+        int[] counts = new int[CellCap];
+        int fallbackCount = 0;
+
+        // Pass 2: 分配格索引并计数
+        for (int i = 0; i < count; i = i + 1) {
+            if (cellIds[i] < 0) {
+                fallbackCount = fallbackCount + 1;
+                continue;
+            }
+            nint p = mappedPtr + (nint)((long)i * Stride);
+            float wx = NativeMemory.At<float>(p, 0L) * mcx + NativeMemory.At<float>(p, 4L) * mcy
+                     + NativeMemory.At<float>(p, 8L) * mcz + NativeMemory.At<float>(p, 12L);
+            float wz = NativeMemory.At<float>(p, 2L) * mcx + NativeMemory.At<float>(p, 6L) * mcy
+                     + NativeMemory.At<float>(p, 10L) * mcz + NativeMemory.At<float>(p, 14L);
+            int gx = (int)((wx - minX) * invSpanX);
+            int gz = (int)((wz - minZ) * invSpanZ);
+            if (gx < 0) { gx = 0; } else if (gx >= GridDim) { gx = GridDim - 1; }
+            if (gz < 0) { gz = 0; } else if (gz >= GridDim) { gz = GridDim - 1; }
+            int c = gz * GridDim + gx;
+            cellIds[i] = c;
+            counts[c] = counts[c] + 1;
+        }
+
+        int[] starts = new int[CellCap];
+        int[] cursors = new int[CellCap];
+        int running = 0;
+        int nonEmpty = 0;
+        for (int c = 0; c < CellCap; c = c + 1) {
+            starts[c] = running;
+            cursors[c] = running;
+            if (counts[c] > 0) {
+                running = running + counts[c];
+                nonEmpty = nonEmpty + 1;
+            }
+        }
+        int fallbackStart = running;
+        int fallbackCursor = running;
+
+        float[] cMinX = new float[CellCap]; float[] cMaxX = new float[CellCap];
+        float[] cMinY = new float[CellCap]; float[] cMaxY = new float[CellCap];
+        float[] cMinZ = new float[CellCap]; float[] cMaxZ = new float[CellCap];
+        for (int c = 0; c < CellCap; c = c + 1) {
+            cMinX[c] = 1e30f; cMaxX[c] = -1e30f;
+            cMinY[c] = 1e30f; cMaxY[c] = -1e30f;
+            cMinZ[c] = 1e30f; cMaxZ[c] = -1e30f;
+        }
+
+        long totalBytes = (long)count * Stride;
+        nint tmp = NativeMemory.Alloc(totalBytes);
+        if (tmp == (nint)0) { return false; }
+
+        try {
+            // Pass 3: 按格顺序散布拷贝 112B 实例，并计算每格精确 3D 世界 AABB
+            for (int i = 0; i < count; i = i + 1) {
+                nint src = mappedPtr + (nint)((long)i * Stride);
+                int c = cellIds[i];
+                int dstIdx;
+                if (c < 0) {
+                    dstIdx = fallbackCursor;
+                    fallbackCursor = fallbackCursor + 1;
+                } else {
+                    dstIdx = cursors[c];
+                    cursors[c] = dstIdx + 1;
+
+                    float m0 = NativeMemory.At<float>(src, 0L);
+                    float m1 = NativeMemory.At<float>(src, 1L);
+                    float m2 = NativeMemory.At<float>(src, 2L);
+                    float m4 = NativeMemory.At<float>(src, 4L);
+                    float m5 = NativeMemory.At<float>(src, 5L);
+                    float m6 = NativeMemory.At<float>(src, 6L);
+                    float m8 = NativeMemory.At<float>(src, 8L);
+                    float m9 = NativeMemory.At<float>(src, 9L);
+                    float m10 = NativeMemory.At<float>(src, 10L);
+                    float m12 = NativeMemory.At<float>(src, 12L);
+                    float m13 = NativeMemory.At<float>(src, 13L);
+                    float m14 = NativeMemory.At<float>(src, 14L);
+
+                    float wx = m0 * mcx + m4 * mcy + m8 * mcz + m12;
+                    float wy = m1 * mcx + m5 * mcy + m9 * mcz + m13;
+                    float wz = m2 * mcx + m6 * mcy + m10 * mcz + m14;
+                    float hx = AbsF(m0) * mex + AbsF(m4) * mey + AbsF(m8) * mez;
+                    float hy = AbsF(m1) * mex + AbsF(m5) * mey + AbsF(m9) * mez;
+                    float hz = AbsF(m2) * mex + AbsF(m6) * mey + AbsF(m10) * mez;
+
+                    if (wx - hx < cMinX[c]) { cMinX[c] = wx - hx; }
+                    if (wx + hx > cMaxX[c]) { cMaxX[c] = wx + hx; }
+                    if (wy - hy < cMinY[c]) { cMinY[c] = wy - hy; }
+                    if (wy + hy > cMaxY[c]) { cMaxY[c] = wy + hy; }
+                    if (wz - hz < cMinZ[c]) { cMinZ[c] = wz - hz; }
+                    if (wz + hz > cMaxZ[c]) { cMaxZ[c] = wz + hz; }
+                }
+                NativeMemory.Copy(tmp + (nint)((long)dstIdx * Stride), src, Stride);
+            }
+
+            // Pass 4: 一次性回写重排后的实例缓冲
+            NativeMemory.Copy(mappedPtr, tmp, totalBytes);
+        } finally {
+            NativeMemory.Free(tmp);
+        }
+
+        // 压缩非空活跃格
+        this.actStart = new int[nonEmpty];
+        this.actCount = new int[nonEmpty];
+        this.actCx = new float[nonEmpty];
+        this.actCy = new float[nonEmpty];
+        this.actCz = new float[nonEmpty];
+        this.actEx = new float[nonEmpty];
+        this.actEy = new float[nonEmpty];
+        this.actEz = new float[nonEmpty];
+
+        int k = 0;
+        for (int c = 0; c < CellCap; c = c + 1) {
+            if (counts[c] <= 0) { continue; }
+            this.actStart[k] = starts[c];
+            this.actCount[k] = counts[c];
+            this.actCx[k] = (cMinX[c] + cMaxX[c]) * 0.5f;
+            this.actCy[k] = (cMinY[c] + cMaxY[c]) * 0.5f;
+            this.actCz[k] = (cMinZ[c] + cMaxZ[c]) * 0.5f;
+            this.actEx[k] = (cMaxX[c] - cMinX[c]) * 0.5f;
+            this.actEy[k] = (cMaxY[c] - cMinY[c]) * 0.5f;
+            this.actEz[k] = (cMaxZ[c] - cMinZ[c]) * 0.5f;
+            k = k + 1;
+        }
+
+        this.TotalCount = count;
+        this.ActiveCellCount = nonEmpty;
+        this.alwaysStart = fallbackStart;
+        this.alwaysCount = fallbackCount;
+        this.IsPacked = true;
+        return true;
+    }
+
+    // 6 平面视锥剔除 + 相邻可见格连续段合并。
+    public void Cull(float[] planes, out int visibleInstances, out int culledInstances) {
+        this.RunCount = 0;
+        visibleInstances = 0;
+        culledInstances = 0;
+        if (!this.IsPacked || this.TotalCount <= 0) { return; }
+
+        if (planes == null || planes.Length < 24) {
+            this.RunStarts[0] = 0;
+            this.RunCounts[0] = this.TotalCount;
+            this.RunCount = 1;
+            visibleInstances = this.TotalCount;
+            return;
+        }
+
+        float p0a = planes[0];  float p0b = planes[1];  float p0c = planes[2];  float p0d = planes[3];
+        float p1a = planes[4];  float p1b = planes[5];  float p1c = planes[6];  float p1d = planes[7];
+        float p2a = planes[8];  float p2b = planes[9];  float p2c = planes[10]; float p2d = planes[11];
+        float p3a = planes[12]; float p3b = planes[13]; float p3c = planes[14]; float p3d = planes[15];
+        float p4a = planes[16]; float p4b = planes[17]; float p4c = planes[18]; float p4d = planes[19];
+        float p5a = planes[20]; float p5b = planes[21]; float p5c = planes[22]; float p5d = planes[23];
+
+        float a0a = AbsF(p0a); float a0b = AbsF(p0b); float a0c = AbsF(p0c);
+        float a1a = AbsF(p1a); float a1b = AbsF(p1b); float a1c = AbsF(p1c);
+        float a2a = AbsF(p2a); float a2b = AbsF(p2b); float a2c = AbsF(p2c);
+        float a3a = AbsF(p3a); float a3b = AbsF(p3b); float a3c = AbsF(p3c);
+        float a4a = AbsF(p4a); float a4b = AbsF(p4b); float a4c = AbsF(p4c);
+        float a5a = AbsF(p5a); float a5b = AbsF(p5b); float a5c = AbsF(p5c);
+
+        int n = this.ActiveCellCount;
+        int runs = 0;
+        int vis = 0;
+        int culled = 0;
+
+        for (int i = 0; i < n; i = i + 1) {
+            float cx = this.actCx[i]; float cy = this.actCy[i]; float cz = this.actCz[i];
+            float ex = this.actEx[i]; float ey = this.actEy[i]; float ez = this.actEz[i];
+
+            if (p0a * cx + p0b * cy + p0c * cz + p0d + (a0a * ex + a0b * ey + a0c * ez) < 0.0f) { culled = culled + this.actCount[i]; continue; }
+            if (p1a * cx + p1b * cy + p1c * cz + p1d + (a1a * ex + a1b * ey + a1c * ez) < 0.0f) { culled = culled + this.actCount[i]; continue; }
+            if (p2a * cx + p2b * cy + p2c * cz + p2d + (a2a * ex + a2b * ey + a2c * ez) < 0.0f) { culled = culled + this.actCount[i]; continue; }
+            if (p3a * cx + p3b * cy + p3c * cz + p3d + (a3a * ex + a3b * ey + a3c * ez) < 0.0f) { culled = culled + this.actCount[i]; continue; }
+            if (p4a * cx + p4b * cy + p4c * cz + p4d + (a4a * ex + a4b * ey + a4c * ez) < 0.0f) { culled = culled + this.actCount[i]; continue; }
+            if (p5a * cx + p5b * cy + p5c * cz + p5d + (a5a * ex + a5b * ey + a5c * ez) < 0.0f) { culled = culled + this.actCount[i]; continue; }
+
+            int st = this.actStart[i];
+            int cnt = this.actCount[i];
+            vis = vis + cnt;
+            if (runs > 0 && this.RunStarts[runs - 1] + this.RunCounts[runs - 1] == st) {
+                this.RunCounts[runs - 1] = this.RunCounts[runs - 1] + cnt;
+            } else {
+                this.RunStarts[runs] = st;
+                this.RunCounts[runs] = cnt;
+                runs = runs + 1;
+            }
+        }
+
+        if (this.alwaysCount > 0) {
+            vis = vis + this.alwaysCount;
+            if (runs > 0 && this.RunStarts[runs - 1] + this.RunCounts[runs - 1] == this.alwaysStart) {
+                this.RunCounts[runs - 1] = this.RunCounts[runs - 1] + this.alwaysCount;
+            } else {
+                this.RunStarts[runs] = this.alwaysStart;
+                this.RunCounts[runs] = this.alwaysCount;
+                runs = runs + 1;
+            }
+        }
+
+        this.RunCount = runs;
+        visibleInstances = vis;
+        culledInstances = culled;
+    }
+}

@@ -1259,8 +1259,9 @@ public sealed class MetalRasterPipeline3D : IDisposable {
 #endif
     }
 
-    // 持久化 GPU 实例批次直出：每批直接绑定常驻显存 MTLBuffer，每帧 0 逐物体循环、0 内存拷贝、0 ARC 计数。
-    internal bool RenderRetainedBatches(int batchCount, long[] instBufs, int[] instCounts,
+    // 持久化 GPU 实例批次直出：每批直接绑定常驻显存 MTLBuffer（支持空间网格裁剪后的 instOffsets 偏移段直出），
+    // 同缓冲连续段仅走 setVertexBufferOffset，每帧 0 逐物体循环、0 内存拷贝、0 ARC 计数。
+    internal bool RenderRetainedBatches(int batchCount, long[] instBufs, int[] instOffsets, int[] instCounts,
                                         long[] vbs, long[] ibs, int[] idxCounts,
                                         long[] texs, long[] norms, long[] orms, bool[] shadowOk,
                                         MetalRasterLighting3D frameLighting,
@@ -1287,6 +1288,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                         NativeMemory.InvokeVoid(fnSend, senc, selSetCullMode, 0UL);
                         NativeMemory.InvokeVoid(fnSend, senc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
                         nint sLastVb = (nint)0;
+                        nint sLastInst = (nint)0;
                         for (int b = 0; b < batchCount; b = b + 1) {
                             if (!shadowOk[b] || instCounts[b] <= 0 || idxCounts[b] <= 0) { continue; }
                             nint vbObj = this.mtl.GetBufferObj(vbs[b]);
@@ -1297,7 +1299,13 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                                 NativeMemory.InvokeVoid(fnSend, senc, selSetVb, vbObj, 0UL, 0UL);
                                 sLastVb = vbObj;
                             }
-                            NativeMemory.InvokeVoid(fnSend, senc, selSetVb, instObj, 0UL, 1UL);
+                            ulong instByteOff = instOffsets != null ? (ulong)((long)instOffsets[b] * InstanceStrideBytes) : 0UL;
+                            if (instObj != sLastInst) {
+                                NativeMemory.InvokeVoid(fnSend, senc, selSetVb, instObj, instByteOff, 1UL);
+                                sLastInst = instObj;
+                            } else {
+                                NativeMemory.InvokeVoid(fnSend, senc, selSetVbOff, instByteOff, 1UL);
+                            }
                             NativeMemory.InvokeVoid(fnSend, senc, selDrawIndexed, 3UL, (ulong)idxCounts[b], 1UL, ibObj, 0UL, (ulong)instCounts[b]);
                         }
                         NativeMemory.InvokeVoid(fnSend, senc, selEndEncoding);
@@ -1319,6 +1327,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                     nint lastNormTex = (nint)0;
                     nint lastOrmTex = (nint)0;
                     nint lastVb = (nint)0;
+                    nint lastInst = (nint)0;
                     for (int b = 0; b < batchCount; b = b + 1) {
                         if (instCounts[b] <= 0 || idxCounts[b] <= 0) { continue; }
                         nint vbObj = this.mtl.GetBufferObj(vbs[b]);
@@ -1329,7 +1338,13 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                             NativeMemory.InvokeVoid(fnSend, enc, selSetVb, vbObj, 0UL, 0UL);
                             lastVb = vbObj;
                         }
-                        NativeMemory.InvokeVoid(fnSend, enc, selSetVb, instObj, 0UL, 1UL);
+                        ulong instByteOff = instOffsets != null ? (ulong)((long)instOffsets[b] * InstanceStrideBytes) : 0UL;
+                        if (instObj != lastInst) {
+                            NativeMemory.InvokeVoid(fnSend, enc, selSetVb, instObj, instByteOff, 1UL);
+                            lastInst = instObj;
+                        } else {
+                            NativeMemory.InvokeVoid(fnSend, enc, selSetVbOff, instByteOff, 1UL);
+                        }
                         nint texObj = this.ResolveTexObj(texs[b]);
                         if (texObj != (nint)0 && texObj != lastTex) {
                             NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, texObj, 0UL);

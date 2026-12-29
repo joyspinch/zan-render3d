@@ -24,7 +24,8 @@ internal sealed class D3D12TexEntry {
 
 public sealed class D3D12RasterPipeline3D : IDisposable {
     public const int VertexStrideBytes = 48; // pos(12) + normal(12) + uv(8) + color(16)
-    public const long InstanceStrideBytes = 320L; // 20 x float4 = 320B
+    public const long InstanceStrideBytes = 112L; // 7 x float4 = 112B (Model64 + AlbedoRough16 + MetalExpNormAo16 + Extra16)
+    private const long FrameCbBytes = 256L; // D3D12 CBV 256B 对齐，前 224B 存 FrameUniforms
     private const int ShadowMapSize = 1024;
     // 保留旧常量以兼容调用方。此值只决定初始容量，RenderFrame 可按需扩容。
     public const int MaxDrawsPerFrame = RasterInstanceBuffer3D.InitialCapacity;
@@ -67,8 +68,10 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
     private float[] lightVpScratch;
     private RasterInstanceBuffer3D firstInstances = new RasterInstanceBuffer3D();
     private List<RasterInstanceBuffer3D> extraInstances = new List<RasterInstanceBuffer3D>();
+    private RasterInstanceBuffer3D directInstSlot;
     private long batchSerial;
     private int extraUsed;
+    private long frameCbBuf;
     private long readbackBuf;
 
     private Dictionary<long, D3D12TexEntry> textures;
@@ -117,6 +120,8 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         if (!this.CreateRenderTargetsAndSrvHeap()) { this.Dispose(); return false; }
 
         if (!this.firstInstances.EnsureCapacity(this.d3d, MaxDrawsPerFrame, InstanceStrideBytes)) { this.Dispose(); return false; }
+        this.frameCbBuf = this.d3d.CreateBuffer(FrameCbBytes, GpuBufferUsage3D.Upload);
+        if (this.frameCbBuf == 0L) { this.Dispose(); return false; }
 
         this.texScratch = NativeMemory.Alloc(256L);
         if (this.texScratch == (nint)0) { this.Dispose(); return false; }
@@ -393,13 +398,14 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         nint rbRes = copyToReadback ? this.EnsureReadbackResource() : (nint)0;
         if (copyToReadback && rbRes == (nint)0) { return false; }
 
+        D3D12RasterLighting3D firstLit = null;
         D3D12RasterLighting3D shadowLit = null;
         if (drawCount > 0) {
             for (int i = 0; i < drawCount; i = i + 1) {
                 D3D12DrawItem3D it = items[i];
-                if (it != null && it.Lighting != null && it.Lighting.ShadowsEnabled) {
-                    shadowLit = it.Lighting;
-                    break;
+                if (it != null && it.Lighting != null) {
+                    if (firstLit == null) { firstLit = it.Lighting; }
+                    if (shadowLit == null && it.Lighting.ShadowsEnabled) { shadowLit = it.Lighting; }
                 }
             }
             if (this.lightVpScratch == null) { this.lightVpScratch = new float[16]; }
@@ -419,8 +425,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                 for (int i = 0; i < drawCount; i = i + 1) {
                     D3D12DrawItem3D it = items[i];
                     if (it != null && it.Lighting != null) {
-                        WriteInstance(cbData + (nint)((long)i * InstanceStrideBytes), it.Lighting,
-                                      shadowLit != null ? this.lightVpScratch : null);
+                        WriteInstance(cbData + (nint)((long)i * InstanceStrideBytes), it.Lighting);
                     }
                 }
                 if (staging) {
@@ -432,6 +437,8 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                 }
             }
         }
+        ulong frameCbGpu = 0UL;
+        if (!this.UploadFrameCbFromLighting(firstLit, shadowLit != null ? this.lightVpScratch : null, shadowLit != null, out frameCbGpu)) { return false; }
 
         if (this.frameScratch == (nint)0) {
             this.frameScratch = NativeMemory.Alloc(320L);
@@ -486,6 +493,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                 D3D12Helper.EmitTransition(cl, bar, this.shadowTex, StatePixelShaderResource, StateDepthWrite);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.shadowPso); // SetPipelineState
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 30), cl, this.rootSig); // SetGraphicsRootSignature
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 38), cl, 5u, frameCbGpu); // Param5: RootCBV b0
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 21), cl, 1u, shadowVp); // RSSetViewports
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 22), cl, 1u, shadowSc); // RSSetScissorRects
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 46), cl, 0u, (nint)0, 0, shadowDsvPtr); // OMSetRenderTargets
@@ -531,6 +539,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
             // Pass 2: 主 PBR + Cotangent TBN + ORM + 风化 + 9-tap PCF 软阴影 + 半球 IBL
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.pso); // SetPipelineState
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 30), cl, this.rootSig); // SetGraphicsRootSignature
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 38), cl, 5u, frameCbGpu); // Param5: RootCBV b0
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 28), cl, 1u, heapArr); // SetDescriptorHeaps
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 21), cl, 1u, vp); // RSSetViewports
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 22), cl, 1u, sc); // RSSetScissorRects
@@ -614,57 +623,288 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         return ok;
     }
 
+    private bool UploadFrameCbFromLighting(D3D12RasterLighting3D l, float[] lightVp16, bool shadowsOn, out ulong frameCbGpu) {
+        frameCbGpu = this.d3d.GetGpuVirtualAddress(this.frameCbBuf);
+        if (frameCbGpu == 0UL) { return false; }
+        nint p = this.d3d.MappedUploadPointer(this.frameCbBuf, FrameCbBytes);
+        bool staging = p == (nint)0;
+        if (staging) {
+            p = NativeMemory.Alloc(FrameCbBytes);
+            if (p == (nint)0) { return false; }
+        }
+        try {
+            NativeMemory.Fill(p, 0, FrameCbBytes);
+            if (l != null) {
+                if (l.ViewProjColMajor != null && l.ViewProjColMajor.Length >= 16) {
+                    NativeMemory.Copy(p, (nint)l.ViewProjColMajor, 64);
+                }
+                if (lightVp16 != null && lightVp16.Length >= 16) {
+                    NativeMemory.Copy(p + (nint)64, (nint)lightVp16, 64);
+                }
+                NativeMemory.At<float>(p, 32L) = l.LightDirX; NativeMemory.At<float>(p, 33L) = l.LightDirY;
+                NativeMemory.At<float>(p, 34L) = l.LightDirZ; NativeMemory.At<float>(p, 35L) = l.FlipYForVulkanViewProj ? 1.0f : 0.0f;
+                NativeMemory.At<float>(p, 36L) = l.CamPosX;   NativeMemory.At<float>(p, 37L) = l.CamPosY;
+                NativeMemory.At<float>(p, 38L) = l.CamPosZ;   NativeMemory.At<float>(p, 39L) = l.WeatherStrength;
+                NativeMemory.At<float>(p, 40L) = l.LightR;    NativeMemory.At<float>(p, 41L) = l.LightG;
+                NativeMemory.At<float>(p, 42L) = l.LightB;    NativeMemory.At<float>(p, 43L) = l.Ambient;
+                NativeMemory.At<float>(p, 44L) = l.HemiSkyR;  NativeMemory.At<float>(p, 45L) = l.HemiSkyG;
+                NativeMemory.At<float>(p, 46L) = l.HemiSkyB;  NativeMemory.At<float>(p, 47L) = l.HemiEnabled ? 1.0f : 0.0f;
+                NativeMemory.At<float>(p, 48L) = l.HemiGroundR; NativeMemory.At<float>(p, 49L) = l.HemiGroundG;
+                NativeMemory.At<float>(p, 50L) = l.HemiGroundB; NativeMemory.At<float>(p, 51L) = 0.0f;
+                NativeMemory.At<float>(p, 52L) = shadowsOn ? 1.0f : 0.0f;
+                NativeMemory.At<float>(p, 53L) = l.ShadowStrength;
+                NativeMemory.At<float>(p, 54L) = 1.0f / (float)ShadowMapSize;
+                NativeMemory.At<float>(p, 55L) = 0.0014f;
+            }
+            if (staging) { return this.d3d.UploadBuffer(this.frameCbBuf, p, FrameCbBytes, 0L); }
+            return true;
+        } finally {
+            if (staging && p != (nint)0) { NativeMemory.Free(p); }
+        }
+    }
+
+    private bool UploadFrameCbRaw(nint frameUniforms224, out ulong frameCbGpu) {
+        frameCbGpu = this.d3d.GetGpuVirtualAddress(this.frameCbBuf);
+        if (frameCbGpu == 0UL || frameUniforms224 == (nint)0) { return false; }
+        nint p = this.d3d.MappedUploadPointer(this.frameCbBuf, FrameCbBytes);
+        if (p != (nint)0) {
+            NativeMemory.Copy(p, frameUniforms224, 224L);
+            return true;
+        }
+        return this.d3d.UploadBuffer(this.frameCbBuf, frameUniforms224, 224L, 0L);
+    }
+
+    private bool EnsureFrameScratchInit() {
+        if (this.frameScratch == (nint)0) {
+            this.frameScratch = NativeMemory.Alloc(320L);
+            if (this.frameScratch == (nint)0) { return false; }
+            NativeMemory.Fill(this.frameScratch, 0, 320L);
+            NativeMemory.At<float>(this.frameScratch, 3L) = 1.0f;
+            nint vpInit = this.frameScratch + (nint)16;
+            NativeMemory.At<float>(vpInit, 2L) = (float)this.width;
+            NativeMemory.At<float>(vpInit, 3L) = (float)this.height;
+            NativeMemory.At<float>(vpInit, 5L) = 1.0f;
+            nint scInit = this.frameScratch + (nint)40;
+            NativeMemory.Write<int>(scInit + (nint)8, this.width);
+            NativeMemory.Write<int>(scInit + (nint)12, this.height);
+            NativeMemory.Write<ulong>(this.frameScratch + (nint)56, this.rtvCpuHandle);
+            NativeMemory.Write<ulong>(this.frameScratch + (nint)64, this.dsvCpuHandle);
+            NativeMemory.Write<nint>(this.frameScratch + (nint)72, this.srvHeap);
+            nint dstInit = this.frameScratch + (nint)112;
+            NativeMemory.Write<uint>(dstInit + (nint)8, 1u);
+            NativeMemory.Write<uint>(dstInit + (nint)24, DxgiFormatR8G8B8A8Unorm);
+            NativeMemory.Write<uint>(dstInit + (nint)28, (uint)this.width);
+            NativeMemory.Write<uint>(dstInit + (nint)32, (uint)this.height);
+            NativeMemory.Write<uint>(dstInit + (nint)36, 1u);
+            NativeMemory.Write<uint>(dstInit + (nint)40, (uint)this.readbackRowPitch);
+            NativeMemory.Write<nint>(this.frameScratch + (nint)160, this.colorTex);
+            D3D12Helper.WriteViewportAndScissor(this.frameScratch + (nint)240, this.frameScratch + (nint)264, 0, 0, ShadowMapSize, ShadowMapSize);
+            NativeMemory.Write<ulong>(this.frameScratch + (nint)280, this.shadowDsvCpuHandle);
+        }
+        return true;
+    }
+
+    // 零中间拷贝直写：申请并映射当前帧 UPLOAD 实例缓冲（112B/实例），返回写指针。
+    public nint BeginDirectInstanceWrite(int instanceCount) {
+        if (!this.ready || instanceCount <= 0) { return (nint)0; }
+        RasterInstanceBuffer3D slot = this.AcquireInstances();
+        if (!slot.EnsureCapacity(this.d3d, instanceCount, InstanceStrideBytes)) { return (nint)0; }
+        this.directInstSlot = slot;
+        return this.d3d.MappedUploadPointer(slot.Handle, (long)instanceCount * InstanceStrideBytes);
+    }
+
+    // 零中间拷贝直写合批提交（与 MetalRasterPipeline3D.CommitDirectBatches 1:1 对齐）。
+    public bool CommitDirectBatches(nint frameUniforms224, long[] vertexBufs, int[] vertexCounts,
+                                    long[] indexBufs, int[] indexCounts,
+                                    long[] texHandles, long[] normTexHandles, long[] ormTexHandles,
+                                    int[] instStarts, int[] instCounts, int batchCount,
+                                    float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
+        if (!this.ready || frameUniforms224 == (nint)0) { return false; }
+        RasterInstanceBuffer3D slot = this.directInstSlot != null ? this.directInstSlot : this.firstInstances;
+        long[] instBufs = new long[batchCount > 0 ? batchCount : 1];
+        for (int i = 0; i < batchCount; i = i + 1) { instBufs[i] = slot.Handle; }
+        return this.RenderRetainedBatches(frameUniforms224, instBufs, instStarts, vertexBufs, vertexCounts,
+                                          indexBufs, indexCounts, texHandles, normTexHandles, ormTexHandles,
+                                          instCounts, batchCount, clearR, clearG, clearB, copyToReadback, clearA);
+    }
+
+    // 零上传 Retained 静态批渲染（支持任意 instOffsets 子区间，1:1 对齐 Metal / Vulkan）。
+    public bool RenderRetainedBatches(nint frameUniforms224, long[] instBufs, int[] instOffsets,
+                                      long[] vertexBufs, int[] vertexCounts,
+                                      long[] indexBufs, int[] indexCounts,
+                                      long[] texHandles, long[] normTexHandles, long[] ormTexHandles,
+                                      int[] instCounts, int batchCount,
+                                      float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
+        if (!this.ready || frameUniforms224 == (nint)0) { return false; }
+        ulong frameCbGpu = 0UL;
+        if (!this.UploadFrameCbRaw(frameUniforms224, out frameCbGpu)) { return false; }
+        if (!this.EnsureFrameScratchInit()) { return false; }
+        nint rbRes = copyToReadback ? this.EnsureReadbackResource() : (nint)0;
+        if (copyToReadback && rbRes == (nint)0) { return false; }
+
+        nint clearCol = this.frameScratch;
+        NativeMemory.At<float>(clearCol, 0L) = clearR;
+        NativeMemory.At<float>(clearCol, 1L) = clearG;
+        NativeMemory.At<float>(clearCol, 2L) = clearB;
+        NativeMemory.At<float>(clearCol, 3L) = clearA;
+        nint vp = this.frameScratch + (nint)16;
+        nint sc = this.frameScratch + (nint)40;
+        nint rtvArr = this.frameScratch + (nint)56;
+        nint dsvPtr = this.frameScratch + (nint)64;
+        nint heapArr = this.frameScratch + (nint)72;
+        nint vbv = this.frameScratch + (nint)80;
+        nint ibv = this.frameScratch + (nint)96;
+        nint dstLoc = this.frameScratch + (nint)112;
+        NativeMemory.Write<nint>(dstLoc + (nint)0, rbRes);
+        nint srcLoc = this.frameScratch + (nint)160;
+        nint bar = this.frameScratch + (nint)208;
+        nint shadowVp = this.frameScratch + (nint)240;
+        nint shadowSc = this.frameScratch + (nint)264;
+        nint shadowDsvPtr = this.frameScratch + (nint)280;
+        bool runShadowPass = NativeMemory.At<float>(frameUniforms224, 52L) > 0.5f && batchCount > 0 && this.shadowPso != (nint)0 && this.shadowTex != (nint)0;
+
+        return this.d3d.ExecuteAndWaitInternal((nint cl) => {
+            if (runShadowPass) {
+                D3D12Helper.EmitTransition(cl, bar, this.shadowTex, StatePixelShaderResource, StateDepthWrite);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.shadowPso);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 30), cl, this.rootSig);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 38), cl, 5u, frameCbGpu);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 21), cl, 1u, shadowVp);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 22), cl, 1u, shadowSc);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 46), cl, 0u, (nint)0, 0, shadowDsvPtr);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 47), cl, this.shadowDsvCpuHandle, 1u, 1.0f, (byte)0, 0u, (nint)0);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 20), cl, 4u);
+                long sLastV = 0L; long sLastI = 0L; int sLastVc = 0; int sLastIc = 0;
+                for (int b = 0; b < batchCount; b = b + 1) {
+                    int cnt = instCounts[b]; int ic = indexCounts[b]; int vc = vertexCounts[b];
+                    if (cnt <= 0 || ic <= 0 || vc <= 0) { continue; }
+                    ulong instGpu = this.d3d.GetGpuVirtualAddress(instBufs[b]);
+                    if (instGpu == 0UL) { continue; }
+                    if (vertexBufs[b] != sLastV || indexBufs[b] != sLastI || vc != sLastVc || ic != sLastIc) {
+                        ulong vbGpu = this.d3d.GetGpuVirtualAddress(vertexBufs[b]);
+                        ulong ibGpu = this.d3d.GetGpuVirtualAddress(indexBufs[b]);
+                        if (vbGpu == 0UL || ibGpu == 0UL) { continue; }
+                        NativeMemory.Write<ulong>(vbv + (nint)0, vbGpu);
+                        NativeMemory.Write<uint>(vbv + (nint)8, (uint)(vc * VertexStrideBytes));
+                        NativeMemory.Write<uint>(vbv + (nint)12, (uint)VertexStrideBytes);
+                        NativeMemory.Write<ulong>(ibv + (nint)0, ibGpu);
+                        NativeMemory.Write<uint>(ibv + (nint)8, (uint)(ic * 4));
+                        NativeMemory.Write<uint>(ibv + (nint)12, 42u);
+                        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 44), cl, 0u, 1u, vbv);
+                        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 43), cl, ibv);
+                        sLastV = vertexBufs[b]; sLastI = indexBufs[b]; sLastVc = vc; sLastIc = ic;
+                    }
+                    ulong instOffBytes = instOffsets != null ? (ulong)((long)instOffsets[b] * InstanceStrideBytes) : 0UL;
+                    NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 40), cl, 0u, instGpu + instOffBytes);
+                    NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 13), cl, (uint)ic, (uint)cnt, 0u, 0, 0u);
+                }
+                D3D12Helper.EmitTransition(cl, bar, this.shadowTex, StateDepthWrite, StatePixelShaderResource);
+            }
+
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.pso);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 30), cl, this.rootSig);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 38), cl, 5u, frameCbGpu);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 28), cl, 1u, heapArr);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 21), cl, 1u, vp);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 22), cl, 1u, sc);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 46), cl, 1u, rtvArr, 0, dsvPtr);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 48), cl, this.rtvCpuHandle, clearCol, 0u, (nint)0);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 47), cl, this.dsvCpuHandle, 1u, 1.0f, (byte)0, 0u, (nint)0);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 20), cl, 4u);
+            if (this.shadowSrvGpu != 0UL) {
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 32), cl, 4u, this.shadowSrvGpu);
+            }
+
+            ulong lastSrv = 0UL; ulong lastNormSrv = 0UL; ulong lastOrmSrv = 0UL;
+            long lastTex = -1L; long lastNormTex = -1L; long lastOrmTex = -1L;
+            long lastV = 0L; long lastI = 0L; int lastVc = 0; int lastIc = 0;
+            for (int b = 0; b < batchCount; b = b + 1) {
+                int cnt = instCounts[b]; int ic = indexCounts[b]; int vc = vertexCounts[b];
+                if (cnt <= 0 || ic <= 0 || vc <= 0) { continue; }
+                ulong instGpu = this.d3d.GetGpuVirtualAddress(instBufs[b]);
+                if (instGpu == 0UL) { continue; }
+                if (vertexBufs[b] != lastV || indexBufs[b] != lastI || vc != lastVc || ic != lastIc) {
+                    ulong vbGpu = this.d3d.GetGpuVirtualAddress(vertexBufs[b]);
+                    ulong ibGpu = this.d3d.GetGpuVirtualAddress(indexBufs[b]);
+                    if (vbGpu == 0UL || ibGpu == 0UL) { continue; }
+                    NativeMemory.Write<ulong>(vbv + (nint)0, vbGpu);
+                    NativeMemory.Write<uint>(vbv + (nint)8, (uint)(vc * VertexStrideBytes));
+                    NativeMemory.Write<uint>(vbv + (nint)12, (uint)VertexStrideBytes);
+                    NativeMemory.Write<ulong>(ibv + (nint)0, ibGpu);
+                    NativeMemory.Write<uint>(ibv + (nint)8, (uint)(ic * 4));
+                    NativeMemory.Write<uint>(ibv + (nint)12, 42u);
+                    NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 44), cl, 0u, 1u, vbv);
+                    NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 43), cl, ibv);
+                    lastV = vertexBufs[b]; lastI = indexBufs[b]; lastVc = vc; lastIc = ic;
+                }
+                ulong instOffBytes = instOffsets != null ? (ulong)((long)instOffsets[b] * InstanceStrideBytes) : 0UL;
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 40), cl, 0u, instGpu + instOffBytes);
+                long th = texHandles[b];
+                ulong srvGpu = (lastSrv != 0UL && th == lastTex) ? lastSrv : this.ResolveSrvGpuHandle(th);
+                lastTex = th;
+                if (srvGpu != lastSrv) {
+                    NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 32), cl, 1u, srvGpu);
+                    lastSrv = srvGpu;
+                }
+                long nth = normTexHandles[b];
+                ulong normSrvGpu = (lastNormSrv != 0UL && nth == lastNormTex) ? lastNormSrv : this.ResolveNormalSrvGpuHandle(nth);
+                lastNormTex = nth;
+                if (normSrvGpu != lastNormSrv) {
+                    NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 32), cl, 2u, normSrvGpu);
+                    lastNormSrv = normSrvGpu;
+                }
+                long oth = ormTexHandles[b];
+                ulong ormSrvGpu = (lastOrmSrv != 0UL && oth == lastOrmTex) ? lastOrmSrv : this.ResolveSrvGpuHandle(oth);
+                lastOrmTex = oth;
+                if (ormSrvGpu != lastOrmSrv) {
+                    NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 32), cl, 3u, ormSrvGpu);
+                    lastOrmSrv = ormSrvGpu;
+                }
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 13), cl, (uint)ic, (uint)cnt, 0u, 0, 0u);
+            }
+
+            if (copyToReadback) {
+                D3D12Helper.EmitTransition(cl, bar, this.colorTex, StateRenderTarget, StateCopySource);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 16), cl, dstLoc, 0u, 0u, 0u, srcLoc, (nint)0);
+                D3D12Helper.EmitTransition(cl, bar, this.colorTex, StateCopySource, StateRenderTarget);
+            }
+        });
+    }
+
     // 从 256B 行对齐的硬件 Readback 缓冲解包为紧凑 W*H*4 RGBA8 像素。
     public bool ReadbackRgba8(nint dstRgbaPtr) {
         return this.ready && this.d3d.ReadbackRgba8(this.readbackBuf, dstRgbaPtr,
             this.width, this.height, this.readbackRowPitch);
     }
 
-    private static void WriteInstance(nint p, D3D12RasterLighting3D l, float[] lightVp16) {
-        if (l.ViewProjColMajor != null && l.ViewProjColMajor.Length >= 16) {
-            NativeMemory.Copy(p, (nint)l.ViewProjColMajor, 64);
-        } else { NativeMemory.Fill(p, 0, 64); }
+    private static void WriteInstance(nint p, D3D12RasterLighting3D l) {
         if (l.ModelColMajor != null && l.ModelColMajor.Length >= 16) {
-            NativeMemory.Copy(p + (nint)64, (nint)l.ModelColMajor, 64);
-        } else { NativeMemory.Fill(p + (nint)64, 0, 64); }
-        NativeMemory.At<float>(p, 32L) = l.LightDirX; NativeMemory.At<float>(p, 33L) = l.LightDirY;
-        NativeMemory.At<float>(p, 34L) = l.LightDirZ; NativeMemory.At<float>(p, 35L) = l.Roughness;
-        NativeMemory.At<float>(p, 36L) = l.CamPosX;   NativeMemory.At<float>(p, 37L) = l.CamPosY;
-        NativeMemory.At<float>(p, 38L) = l.CamPosZ;   NativeMemory.At<float>(p, 39L) = l.Metallic;
-        NativeMemory.At<float>(p, 40L) = l.LightR;    NativeMemory.At<float>(p, 41L) = l.LightG;
-        NativeMemory.At<float>(p, 42L) = l.LightB;    NativeMemory.At<float>(p, 43L) = l.Ambient;
-        NativeMemory.At<float>(p, 44L) = l.FlipYForVulkanViewProj ? 1.0f : 0.0f;
-        NativeMemory.At<float>(p, 45L) = l.Exposure;
-        NativeMemory.At<float>(p, 46L) = l.NormalScale;
-        NativeMemory.At<float>(p, 47L) = l.AoStrength;
-        NativeMemory.At<float>(p, 48L) = l.AlbedoR;   NativeMemory.At<float>(p, 49L) = l.AlbedoG;
-        NativeMemory.At<float>(p, 50L) = l.AlbedoB;   NativeMemory.At<float>(p, 51L) = l.WeatherStrength;
-        NativeMemory.At<float>(p, 52L) = l.HemiSkyR;  NativeMemory.At<float>(p, 53L) = l.HemiSkyG;
-        NativeMemory.At<float>(p, 54L) = l.HemiSkyB;  NativeMemory.At<float>(p, 55L) = l.HemiEnabled ? 1.0f : 0.0f;
-        NativeMemory.At<float>(p, 56L) = l.HemiGroundR; NativeMemory.At<float>(p, 57L) = l.HemiGroundG;
-        NativeMemory.At<float>(p, 58L) = l.HemiGroundB; NativeMemory.At<float>(p, 59L) = l.AlphaCutoff;
-        if (lightVp16 != null && lightVp16.Length >= 16) {
-            NativeMemory.Copy(p + (nint)240, (nint)lightVp16, 64);
-        } else { NativeMemory.Fill(p + (nint)240, 0, 64); }
-        NativeMemory.At<float>(p, 76L) = l.ShadowsEnabled ? 1.0f : 0.0f;
-        NativeMemory.At<float>(p, 77L) = l.ShadowStrength;
-        NativeMemory.At<float>(p, 78L) = 1.0f / (float)ShadowMapSize;
-        NativeMemory.At<float>(p, 79L) = 0.0014f;
+            NativeMemory.Copy(p, (nint)l.ModelColMajor, 64);
+        } else { NativeMemory.Fill(p, 0, 64); }
+        NativeMemory.At<float>(p, 16L) = l.AlbedoR;     NativeMemory.At<float>(p, 17L) = l.AlbedoG;
+        NativeMemory.At<float>(p, 18L) = l.AlbedoB;     NativeMemory.At<float>(p, 19L) = l.Roughness;
+        NativeMemory.At<float>(p, 20L) = l.Metallic;    NativeMemory.At<float>(p, 21L) = l.Exposure;
+        NativeMemory.At<float>(p, 22L) = l.NormalScale; NativeMemory.At<float>(p, 23L) = l.AoStrength;
+        NativeMemory.At<float>(p, 24L) = l.AlphaCutoff; NativeMemory.At<float>(p, 25L) = 0.0f;
+        NativeMemory.At<float>(p, 26L) = 0.0f;          NativeMemory.At<float>(p, 27L) = 0.0f;
     }
 
     public static string BuildPbrHlslSource() {
-        return "struct InstanceData {\n"
+        return "cbuffer FrameCB : register(b0) {\n"
              + "  column_major float4x4 uViewProj;\n"
-             + "  column_major float4x4 uModel;\n"
-             + "  float4 uLightDirRough;\n"
-             + "  float4 uCamPosMetal;\n"
-             + "  float4 uLightColAmb;\n"
-             + "  float4 uFlags;\n"
-             + "  float4 uAlbedoTint;\n"
-             + "  float4 uHemiSky;\n"
-             + "  float4 uHemiGround;\n"
              + "  column_major float4x4 uLightViewProj;\n"
+             + "  float4 uLightDirFlip;\n"
+             + "  float4 uCamPosWeather;\n"
+             + "  float4 uLightColAmb;\n"
+             + "  float4 uHemiSkyOn;\n"
+             + "  float4 uHemiGround;\n"
              + "  float4 uShadowParams;\n"
+             + "};\n"
+             + "struct InstanceData {\n"
+             + "  column_major float4x4 uModel;\n"
+             + "  float4 uAlbedoRough;\n"
+             + "  float4 uMetalExpNormAo;\n"
+             + "  float4 uExtra;\n"
              + "};\n"
              + "StructuredBuffer<InstanceData> instances : register(t1);\n"
              + "Texture2D<float4> uAlbedoTex : register(t0);\n"
@@ -682,30 +922,25 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "float4 VSShadow(VSIn v, uint id : SV_InstanceID) : SV_POSITION {\n"
              + "  InstanceData cb = instances[id];\n"
              + "  float4 wp = mul(cb.uModel, float4(v.pos, 1.0));\n"
-             + "  return mul(cb.uLightViewProj, wp);\n"
+             + "  return mul(uLightViewProj, wp);\n"
              + "}\n"
              + "struct PSIn {\n"
              + "  float4 svPos : SV_POSITION;\n"
              + "  float3 wPos  : TEXCOORD0;\n"
              + "  float3 wNrm  : TEXCOORD1;\n"
              + "  float2 uv    : TEXCOORD2;\n"
-             + "  nointerpolation float4 lightDirRough : TEXCOORD3;\n"
-             + "  nointerpolation float4 camPosMetal : TEXCOORD4;\n"
-             + "  nointerpolation float4 lightColAmb : TEXCOORD5;\n"
-             + "  nointerpolation float4 tintExposure : TEXCOORD6;\n"
-             + "  nointerpolation float4 normAoWeather : TEXCOORD7;\n"
-             + "  nointerpolation float4 hemiSky : TEXCOORD8;\n"
-             + "  nointerpolation float4 hemiGround : TEXCOORD9;\n"
-             + "  nointerpolation float4 shadowParams : TEXCOORD10;\n"
-             + "  float4 lightSpacePos : TEXCOORD11;\n"
+             + "  nointerpolation float4 albedoRough : TEXCOORD3;\n"
+             + "  nointerpolation float4 metalExpNormAo : TEXCOORD4;\n"
+             + "  nointerpolation float4 extra : TEXCOORD5;\n"
+             + "  float4 lightSpacePos : TEXCOORD6;\n"
              + "  float4 col   : COLOR0;\n"
              + "};\n"
              + "PSIn VSMain(VSIn v, uint id : SV_InstanceID) {\n"
              + "  InstanceData cb = instances[id];\n"
              + "  PSIn o;\n"
              + "  float4 wp = mul(cb.uModel, float4(v.pos, 1.0));\n"
-             + "  float4 cp = mul(cb.uViewProj, wp);\n"
-             + "  if (cb.uFlags.x > 0.5) { cp.y = -cp.y; }\n"
+             + "  float4 cp = mul(uViewProj, wp);\n"
+             + "  if (uLightDirFlip.w > 0.5) { cp.y = -cp.y; }\n"
              + "  float3 wn = mul((float3x3)cb.uModel, v.nrm);\n"
              + "  float3 wnUnit = normalize(wn + float3(0.0, 1e-6, 0.0));\n"
              + "  o.svPos = cp;\n"
@@ -713,20 +948,15 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "  o.wNrm = wn;\n"
              + "  o.uv = v.uv;\n"
              + "  o.col = v.col;\n"
-             + "  o.lightDirRough = cb.uLightDirRough;\n"
-             + "  o.camPosMetal = cb.uCamPosMetal;\n"
-             + "  o.lightColAmb = cb.uLightColAmb;\n"
-             + "  o.tintExposure = float4(cb.uAlbedoTint.rgb, cb.uFlags.y);\n"
-             + "  o.normAoWeather = float4(cb.uFlags.z, cb.uFlags.w, cb.uAlbedoTint.w, cb.uHemiSky.w);\n"
-             + "  o.hemiSky = cb.uHemiSky;\n"
-             + "  o.hemiGround = cb.uHemiGround;\n"
-             + "  o.shadowParams = cb.uShadowParams;\n"
-             + "  o.lightSpacePos = mul(cb.uLightViewProj, float4(wp.xyz + wnUnit * 0.045, 1.0));\n"
+             + "  o.albedoRough = cb.uAlbedoRough;\n"
+             + "  o.metalExpNormAo = cb.uMetalExpNormAo;\n"
+             + "  o.extra = cb.uExtra;\n"
+             + "  o.lightSpacePos = mul(uLightViewProj, float4(wp.xyz + wnUnit * 0.045, 1.0));\n"
              + "  return o;\n"
              + "}\n"
              + "float4 PSMain(PSIn i) : SV_TARGET {\n"
              + "  float3 N = normalize(i.wNrm);\n"
-             + "  float normScale = i.normAoWeather.x;\n"
+             + "  float normScale = i.metalExpNormAo.z;\n"
              + "  if (normScale > 0.001) {\n"
              + "    float3 tn = uNormalTex.Sample(uLinearSamp, i.uv).xyz * 2.0 - 1.0;\n"
              + "    if (abs(tn.x) + abs(tn.y) > 0.015) {\n"
@@ -746,33 +976,33 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "    }\n"
              + "  }\n"
              + "  float4 texCol = uAlbedoTex.Sample(uLinearSamp, i.uv);\n"
-             + "  if (i.hemiGround.w > 0.001 && (i.col.a * texCol.a) < i.hemiGround.w) { discard; }\n"
+             + "  if (i.extra.x > 0.001 && (i.col.a * texCol.a) < i.extra.x) { discard; }\n"
              + "  float3 orm = uOrmTex.Sample(uLinearSamp, i.uv).rgb;\n"
-             + "  float ao = lerp(1.0, orm.r, clamp(i.normAoWeather.y, 0.0, 1.0));\n"
-             + "  float rough = clamp(i.lightDirRough.w * orm.g, 0.04, 1.0);\n"
-             + "  float metal = clamp(i.camPosMetal.w * orm.b, 0.0, 1.0);\n"
-             + "  float3 baseCol = i.col.rgb * texCol.rgb * i.tintExposure.rgb;\n"
-             + "  float weather = i.normAoWeather.z;\n"
+             + "  float ao = lerp(1.0, orm.r, clamp(i.metalExpNormAo.w, 0.0, 1.0));\n"
+             + "  float rough = clamp(i.albedoRough.w * orm.g, 0.04, 1.0);\n"
+             + "  float metal = clamp(i.metalExpNormAo.x * orm.b, 0.0, 1.0);\n"
+             + "  float3 baseCol = i.col.rgb * texCol.rgb * i.albedoRough.rgb;\n"
+             + "  float weather = uCamPosWeather.w;\n"
              + "  if (weather > 0.001) {\n"
              + "    float upMask = smoothstep(0.55, 0.92, N.y) * clamp(weather, 0.0, 1.0);\n"
              + "    float3 mossTint = float3(0.24, 0.31, 0.21);\n"
              + "    baseCol = lerp(baseCol, baseCol * 0.55 + mossTint * 0.45, upMask * (1.0 - metal) * 0.45);\n"
              + "    rough = clamp(rough + upMask * 0.18, 0.04, 1.0);\n"
              + "  }\n"
-             + "  float3 L = normalize(i.lightDirRough.xyz);\n"
-             + "  float3 V = normalize(i.camPosMetal.xyz - i.wPos);\n"
+             + "  float3 L = normalize(uLightDirFlip.xyz);\n"
+             + "  float3 V = normalize(uCamPosWeather.xyz - i.wPos);\n"
              + "  float3 H = normalize(L + V);\n"
              + "  float ndl = max(dot(N, L), 0.0);\n"
              + "  float ndh = max(dot(N, H), 0.0);\n"
              + "  float ndv = max(dot(N, V), 0.001);\n"
              + "  float vdh = max(dot(V, H), 0.0);\n"
              + "  float shadowVis = 1.0;\n"
-             + "  if (i.shadowParams.x > 0.5 && ndl > 0.001) {\n"
+             + "  if (uShadowParams.x > 0.5 && ndl > 0.001) {\n"
              + "    float3 ls = i.lightSpacePos.xyz / max(i.lightSpacePos.w, 1e-6);\n"
              + "    float2 suv = float2(ls.x * 0.5 + 0.5, 0.5 - ls.y * 0.5);\n"
              + "    if (suv.x > 0.01 && suv.x < 0.99 && suv.y > 0.01 && suv.y < 0.99 && ls.z > 0.0 && ls.z < 1.0) {\n"
-             + "      float texel = i.shadowParams.z;\n"
-             + "      float bias = max(i.shadowParams.w * (1.0 - ndl) * 2.2, i.shadowParams.w * 0.45);\n"
+             + "      float texel = uShadowParams.z;\n"
+             + "      float bias = max(uShadowParams.w * (1.0 - ndl) * 2.2, uShadowParams.w * 0.45);\n"
              + "      float refD = ls.z - bias;\n"
              + "      float pcf = 0.0;\n"
              + "      [unroll] for (int ox = -1; ox <= 1; ++ox) {\n"
@@ -782,7 +1012,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "      }\n"
              + "      pcf *= (1.0 / 9.0);\n"
              + "      float edgeFade = smoothstep(0.01, 0.06, min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y)));\n"
-             + "      shadowVis = lerp(1.0, lerp(1.0 - clamp(i.shadowParams.y, 0.0, 0.95), 1.0, pcf), edgeFade);\n"
+             + "      shadowVis = lerp(1.0, lerp(1.0 - clamp(uShadowParams.y, 0.0, 0.95), 1.0, pcf), edgeFade);\n"
              + "    }\n"
              + "  }\n"
              + "  float a = rough * rough;\n"
@@ -799,21 +1029,21 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "  float omv2 = omv * omv;\n"
              + "  float3 F = f0 + (1.0 - f0) * (omv2 * omv2 * omv);\n"
              + "  float3 kD = (1.0 - F) * (1.0 - metal);\n"
-             + "  float3 direct = (kD * baseCol + F * specSc) * i.lightColAmb.rgb * (ndl * shadowVis);\n"
-             + "  float3 ambTerm = baseCol * i.lightColAmb.w * ao;\n"
-             + "  if (i.normAoWeather.w > 0.5) {\n"
+             + "  float3 direct = (kD * baseCol + F * specSc) * uLightColAmb.rgb * (ndl * shadowVis);\n"
+             + "  float3 ambTerm = baseCol * uLightColAmb.w * ao;\n"
+             + "  if (uHemiSkyOn.w > 0.5) {\n"
              + "    float up = N.y * 0.5 + 0.5;\n"
-             + "    float3 hemiDiff = lerp(i.hemiGround.rgb, i.hemiSky.rgb, up);\n"
+             + "    float3 hemiDiff = lerp(uHemiGround.rgb, uHemiSkyOn.rgb, up);\n"
              + "    float3 R = reflect(-V, N);\n"
              + "    float rUp = R.y * 0.5 + 0.5;\n"
-             + "    float3 hemiSpec = lerp(i.hemiGround.rgb * 0.65, i.hemiSky.rgb * 1.25, rUp);\n"
+             + "    float3 hemiSpec = lerp(uHemiGround.rgb * 0.65, uHemiSkyOn.rgb * 1.25, rUp);\n"
              + "    float omNdv = 1.0 - ndv;\n"
              + "    float omNdv2 = omNdv * omNdv;\n"
              + "    float3 Fenv = f0 + (max(float3(1.0 - rough, 1.0 - rough, 1.0 - rough), f0) - f0) * (omNdv2 * omNdv2 * omNdv);\n"
              + "    float specFade = (1.0 - rough) * (1.0 - rough);\n"
-             + "    ambTerm = (baseCol * (1.0 - metal) * (i.lightColAmb.w + hemiDiff) + Fenv * hemiSpec * (0.22 + 0.78 * specFade)) * ao;\n"
+             + "    ambTerm = (baseCol * (1.0 - metal) * (uLightColAmb.w + hemiDiff) + Fenv * hemiSpec * (0.22 + 0.78 * specFade)) * ao;\n"
              + "  }\n"
-             + "  float3 hdr = (direct + ambTerm) * max(i.tintExposure.w, 0.001);\n"
+             + "  float3 hdr = (direct + ambTerm) * max(i.metalExpNormAo.y, 0.001);\n"
              + "  float3 ldr = saturate((hdr * (2.51 * hdr + 0.03)) / (hdr * (2.43 * hdr + 0.59) + 0.14));\n"
              + "  return float4(ldr, i.col.a * texCol.a);\n"
              + "}\n";
@@ -823,12 +1053,12 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         nint dev = this.d3d.RawDevice;
         // 1) RootSignature:
         //    Param0=RootSRV(t1 VERTEX), Param1=DescTable(t0 Albedo), Param2=DescTable(t2 Normal),
-        //    Param3=DescTable(t3 ORM), Param4=DescTable(t4 ShadowMap),
+        //    Param3=DescTable(t3 ORM), Param4=DescTable(t4 ShadowMap), Param5=RootCBV(b0 ALL FrameCB),
         //    StaticSampler0(s0 16x Aniso Wrap), StaticSampler1(s1 Comparison Shadow Sampler)
         nint rng = (nint)0; nint rps = (nint)0; nint samp = (nint)0;
         try {
             rng = NativeMemory.Alloc(80);   // 4 x 20B
-            rps = NativeMemory.Alloc(160);  // 5 x 32B
+            rps = NativeMemory.Alloc(192);  // 6 x 32B
             samp = NativeMemory.Alloc(104); // 2 x 52B
             if (rng == (nint)0 || rps == (nint)0 || samp == (nint)0) { return false; }
 
@@ -837,11 +1067,12 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
             D3D12Helper.WriteDescRange(rng + (nint)40, 0u, 1u, 3u); // t3 ORM
             D3D12Helper.WriteDescRange(rng + (nint)60, 0u, 1u, 4u); // t4 Shadow
 
-            D3D12Helper.WriteRootDescriptor(rps + (nint)0, 3u, 1u, 1u);               // Param0: RootSRV t1 VERTEX
+            D3D12Helper.WriteRootDescriptor(rps + (nint)0,   3u, 1u, 1u);             // Param0: RootSRV t1 VERTEX
             D3D12Helper.WriteRootTable(rps + (nint)32,  1u, rng + (nint)0,  5u);      // Param1: t0 PIXEL
             D3D12Helper.WriteRootTable(rps + (nint)64,  1u, rng + (nint)20, 5u);      // Param2: t2 PIXEL
             D3D12Helper.WriteRootTable(rps + (nint)96,  1u, rng + (nint)40, 5u);      // Param3: t3 PIXEL
             D3D12Helper.WriteRootTable(rps + (nint)128, 1u, rng + (nint)60, 5u);      // Param4: t4 PIXEL
+            D3D12Helper.WriteRootDescriptor(rps + (nint)160, 2u, 0u, 0u);             // Param5: RootCBV b0 ALL
 
             NativeMemory.Fill(samp, 0, 104);
             NativeMemory.Write<uint>(samp + (nint)0, 0x55u); // D3D12_FILTER_ANISOTROPIC
@@ -855,7 +1086,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
             NativeMemory.Write<uint>(samp + (nint)48, 5u);   // PIXEL
             D3D12Helper.WriteComparisonShadowSampler(samp + (nint)52, 1u, 5u); // s1 PIXEL
 
-            this.rootSig = D3D12Helper.CreateRootSignature(dev, 5u, rps, 2u, samp, 1u);
+            this.rootSig = D3D12Helper.CreateRootSignature(dev, 6u, rps, 2u, samp, 1u);
             if (this.rootSig == (nint)0) { return false; }
         } finally {
             if (samp != (nint)0) { NativeMemory.Free(samp); }
@@ -993,8 +1224,10 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
     public void Dispose() {
         if (this.d3d != null && this.d3d.IsReady) {
             this.d3d.WaitIdle();
+            if (this.frameCbBuf != 0L) { this.d3d.DestroyBuffer(this.frameCbBuf); this.frameCbBuf = 0L; }
             if (this.readbackBuf != 0L) { this.d3d.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
         }
+        this.directInstSlot = null;
         this.firstInstances.Release(this.d3d);
         for (int i = 0; i < this.extraInstances.Count; i++) { this.extraInstances[i].Release(this.d3d); }
         this.extraInstances.Clear();

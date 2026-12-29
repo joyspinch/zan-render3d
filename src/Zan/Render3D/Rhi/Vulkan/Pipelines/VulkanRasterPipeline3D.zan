@@ -27,6 +27,7 @@ internal sealed class VkTextureEntry {
 
 public sealed class VulkanRasterPipeline3D {
     public const int VertexStrideBytes = 48;
+    public const long InstanceStrideBytes = 112L; // 7 x vec4 = 112B (Model64 + AlbedoRough16 + MetalExpNormAo16 + Extra16)
     private const int ShadowMapSize = 1024;
     private const long FrameUboBytes = 224L;
     private const uint VkFormatR8G8B8A8Unorm = 37u;
@@ -65,6 +66,17 @@ public sealed class VulkanRasterPipeline3D {
     private ulong pipeLayout;
     private ulong shadowPipeline;
     private ulong graphicsPipeline;
+    // 硬件实例化管线资源（与 Metal / D3D12 1:1 对齐）
+    private ulong instDescSetLayout;
+    private ulong instDescPool;
+    private ulong instPipeLayout;
+    private ulong instShadowVertShader;
+    private ulong instVertShader;
+    private ulong instFragShader;
+    private ulong instShadowPipeline;
+    private ulong instGraphicsPipeline;
+    private long directInstBuf;
+    private int directInstCap;
     private long frameUboBuf;
     private long readbackBuf;
     private long whiteTexHandle;
@@ -72,6 +84,7 @@ public sealed class VulkanRasterPipeline3D {
     private ulong defaultDescSet;
     private Dictionary<long, VkTextureEntry> textures;
     private Dictionary<long, ulong> materialDescSets;
+    private Dictionary<string, ulong> instDescSets;
     private VkTextureEntry[] fastTex;
     private long nextTexHandle = 1L;
 
@@ -79,6 +92,7 @@ public sealed class VulkanRasterPipeline3D {
         this.vk = device;
         this.textures = new Dictionary<long, VkTextureEntry>();
         this.materialDescSets = new Dictionary<long, ulong>();
+        this.instDescSets = new Dictionary<string, ulong>();
         this.fastTex = new VkTextureEntry[FastTexCap];
         this.lightVpScratch = new float[16];
     }
@@ -147,6 +161,27 @@ public sealed class VulkanRasterPipeline3D {
         if (this.shadowPipeline == 0UL || this.graphicsPipeline == 0UL) {
             this.Dispose();
             return false;
+        }
+
+        // 硬件实例化管线：set=0 binding 0=FrameUbo(UBO), 1..4=Albedo/Normal/ORM/ShadowMap, 5=InstanceSSBO(StorageBuffer)
+        this.instDescSetLayout = this.vk.CreateDescSetLayout(
+            new uint[] { 6u, 1u, 1u, 1u, 1u, 7u },
+            new uint[] { 0x11u, 0x10u, 0x10u, 0x10u, 0x10u, 0x01u });
+        this.instDescPool = this.vk.CreateDescPool(
+            1024u, 0u,
+            new uint[] { 6u, 1u, 7u },
+            new uint[] { 1024u, 4096u, 1024u });
+        if (this.instDescSetLayout != 0UL && this.instDescPool != 0UL) {
+            this.instShadowVertShader = this.vk.CreateShaderModule(VulkanPbrShaders3D.BuildInstancedShadowVertexSpirv());
+            this.instVertShader = this.vk.CreateShaderModule(VulkanPbrShaders3D.BuildInstancedPbrVertexSpirv());
+            this.instFragShader = this.vk.CreateShaderModule(VulkanPbrShaders3D.BuildInstancedPbrFragmentSpirv());
+            this.instPipeLayout = this.vk.CreatePipelineLayout(this.instDescSetLayout, 0u, 0u);
+            if (this.instShadowVertShader != 0UL && this.instVertShader != 0UL && this.instFragShader != 0UL && this.instPipeLayout != 0UL) {
+                this.instShadowPipeline = this.vk.CreateStandardGraphicsPipeline(
+                    this.instShadowVertShader, 0UL, this.instPipeLayout, this.shadowRenderPass, 1, 0, true);
+                this.instGraphicsPipeline = this.vk.CreateStandardGraphicsPipeline(
+                    this.instVertShader, this.instFragShader, this.instPipeLayout, this.renderPass, 4, 1, false);
+            }
         }
 
         nint px = NativeMemory.Alloc(4);
@@ -260,6 +295,46 @@ public sealed class VulkanRasterPipeline3D {
         this.vk.UpdateSingleImageDesc(dset, 3u, 1u, this.sampler, oView, 5u);
         this.vk.UpdateSingleImageDesc(dset, 4u, 1u, this.shadowSampler, this.shadowView, 4u);
         if (this.materialDescSets != null) { this.materialDescSets[key] = dset; }
+        return dset;
+    }
+
+    public bool SupportsInstancedPipeline { get { return this.ready && this.instGraphicsPipeline != 0UL && this.instShadowPipeline != 0UL; } }
+
+    public void InvalidateInstanceBufferCache(long instBuf) {
+        if (instBuf == 0L || this.instDescSets == null || this.instDescSets.Count == 0) { return; }
+        string prefix = instBuf.ToString() + ":";
+        List<string> stale = new List<string>();
+        foreach (string k in this.instDescSets) {
+            if (k != null && k.StartsWith(prefix)) { stale.Add(k); }
+        }
+        for (int i = 0; i < stale.Count; i = i + 1) { this.instDescSets.Remove(stale[i]); }
+    }
+
+    private ulong ResolveInstancedDescSet(long instBuf, long albedoH, long normalH, long ormH) {
+        if (instBuf == 0L || this.instDescPool == 0UL || this.instDescSetLayout == 0UL) { return 0UL; }
+        long aH = albedoH != 0L ? albedoH : this.whiteTexHandle;
+        long nH = normalH != 0L ? normalH : this.flatNormalTexHandle;
+        long oH = ormH != 0L ? ormH : this.whiteTexHandle;
+        string key = instBuf.ToString() + ":" + aH.ToString() + ":" + nH.ToString() + ":" + oH.ToString();
+        ulong dset = 0UL;
+        if (this.instDescSets != null && this.instDescSets.TryGetValue(key, out dset) && dset != 0UL) {
+            return dset;
+        }
+        ulong instVk = this.vk.GetVkBufferHandle(instBuf);
+        ulong uboVk = this.vk.GetVkBufferHandle(this.frameUboBuf);
+        ulong aView = this.ResolveTexView(aH, this.whiteTexHandle);
+        ulong nView = this.ResolveTexView(nH, this.flatNormalTexHandle);
+        ulong oView = this.ResolveTexView(oH, this.whiteTexHandle);
+        if (instVk == 0UL || uboVk == 0UL || aView == 0UL || nView == 0UL || oView == 0UL) { return 0UL; }
+        dset = this.vk.AllocDescSet(this.instDescPool, this.instDescSetLayout);
+        if (dset == 0UL) { return 0UL; }
+        this.vk.UpdateSingleBufferDesc(dset, 0u, 6u, uboVk, (ulong)FrameUboBytes);
+        this.vk.UpdateSingleImageDesc(dset, 1u, 1u, this.sampler, aView, 5u);
+        this.vk.UpdateSingleImageDesc(dset, 2u, 1u, this.sampler, nView, 5u);
+        this.vk.UpdateSingleImageDesc(dset, 3u, 1u, this.sampler, oView, 5u);
+        this.vk.UpdateSingleImageDesc(dset, 4u, 1u, this.shadowSampler, this.shadowView, 4u);
+        this.vk.UpdateSingleBufferDesc(dset, 5u, 7u, instVk, 0xFFFFFFFFFFFFFFFFUL);
+        if (this.instDescSets != null) { this.instDescSets[key] = dset; }
         return dset;
     }
 
@@ -571,6 +646,162 @@ public sealed class VulkanRasterPipeline3D {
         return ok;
     }
 
+    // 零中间拷贝直写：申请并持久化映射 SSBO 实例缓冲（112B/实例），返回写指针。
+    public nint BeginDirectInstanceWrite(int instanceCount) {
+        if (!this.SupportsInstancedPipeline || instanceCount <= 0) { return (nint)0; }
+        if (this.directInstBuf == 0L || instanceCount > this.directInstCap) {
+            if (this.directInstBuf != 0L) {
+                this.vk.WaitIdle();
+                this.InvalidateInstanceBufferCache(this.directInstBuf);
+                this.vk.DestroyBuffer(this.directInstBuf);
+                this.directInstBuf = 0L;
+            }
+            int newCap = this.directInstCap > 0 ? this.directInstCap : 4096;
+            while (newCap < instanceCount) { newCap = newCap * 2; }
+            this.directInstBuf = this.vk.CreateBuffer((long)newCap * InstanceStrideBytes, GpuBufferUsage3D.Storage | GpuBufferUsage3D.Upload);
+            if (this.directInstBuf == 0L) { this.directInstCap = 0; return (nint)0; }
+            this.directInstCap = newCap;
+        }
+        return this.vk.GetBufferMappedPtr(this.directInstBuf);
+    }
+
+    // 零中间拷贝直写合批提交（1:1 对齐 Metal / D3D12）。
+    public bool CommitDirectBatches(nint frameUniforms224, long[] vertexBufs, int[] vertexCounts,
+                                    long[] indexBufs, int[] indexCounts,
+                                    long[] texHandles, long[] normTexHandles, long[] ormTexHandles,
+                                    int[] instStarts, int[] instCounts, int batchCount,
+                                    float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
+        if (!this.SupportsInstancedPipeline || frameUniforms224 == (nint)0 || this.directInstBuf == 0L) { return false; }
+        long[] instBufs = new long[batchCount > 0 ? batchCount : 1];
+        for (int i = 0; i < batchCount; i = i + 1) { instBufs[i] = this.directInstBuf; }
+        return this.RenderRetainedBatches(frameUniforms224, instBufs, instStarts, vertexBufs, vertexCounts,
+                                          indexBufs, indexCounts, texHandles, normTexHandles, ormTexHandles,
+                                          instCounts, batchCount, clearR, clearG, clearB, copyToReadback, clearA);
+    }
+
+    // 零上传 Retained 静态批硬件实例化渲染（原生 firstInstance = instOffsets[b]，1:1 对齐 Metal / D3D12）。
+    public bool RenderRetainedBatches(nint frameUniforms224, long[] instBufs, int[] instOffsets,
+                                      long[] vertexBufs, int[] vertexCounts,
+                                      long[] indexBufs, int[] indexCounts,
+                                      long[] texHandles, long[] normTexHandles, long[] ormTexHandles,
+                                      int[] instCounts, int batchCount,
+                                      float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
+        if (!this.SupportsInstancedPipeline || frameUniforms224 == (nint)0) { return false; }
+        nint scratch = this.EnsureFrameScratch();
+        if (scratch == (nint)0) { return false; }
+        if (!this.vk.UploadBuffer(this.frameUboBuf, frameUniforms224, FrameUboBytes, 0L)) { return false; }
+
+        NativeMemory.Write<float>(scratch + (nint)0, clearR);
+        NativeMemory.Write<float>(scratch + (nint)4, clearG);
+        NativeMemory.Write<float>(scratch + (nint)8, clearB);
+        NativeMemory.Write<float>(scratch + (nint)12, clearA);
+        nint rpbi = scratch + (nint)32;
+        nint vpStruct = scratch + (nint)96;
+        nint scStruct = scratch + (nint)120;
+        nint pcBuf = scratch + (nint)136;
+        nint vbArr = scratch + (nint)264;
+        nint vbOff = scratch + (nint)272;
+        nint dsArr = scratch + (nint)280;
+        nint copyRegion = scratch + (nint)288;
+        nint shRpbi = scratch + (nint)360;
+        nint shVp = scratch + (nint)424;
+        nint shSc = scratch + (nint)448;
+
+        ulong rbVkBuf = copyToReadback ? this.vk.EnsureReadbackVkBuffer(ref this.readbackBuf, this.width, this.height) : 0UL;
+        if (copyToReadback && rbVkBuf == 0UL) { return false; }
+
+        bool doShadow = NativeMemory.At<float>(frameUniforms224, 52L) > 0.5f && batchCount > 0;
+        bool needClearShadowLayout = !doShadow && !this.shadowClearedValid;
+        nint cmd = this.vk.RawCommandBuffer;
+        bool ok = this.vk.SubmitCommandInternal(() => {
+            if (doShadow) {
+                NativeMemory.InvokeVoid(this.vk.FnCmdBeginRenderPass, cmd, shRpbi, 0u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 0u, this.instShadowPipeline);
+                NativeMemory.InvokeVoid(this.vk.FnCmdSetViewport, cmd, 0u, 1u, shVp);
+                NativeMemory.InvokeVoid(this.vk.FnCmdSetScissor, cmd, 0u, 1u, shSc);
+                ulong sLastSet = 0UL; long sLastInst = 0L;
+                ulong sLastVb = 0UL; ulong sLastIb = 0UL;
+                long sLastV = 0L; long sLastI = 0L;
+                for (int b = 0; b < batchCount; b = b + 1) {
+                    int cnt = instCounts[b]; int ic = indexCounts[b];
+                    if (cnt <= 0 || ic <= 0) { continue; }
+                    long ib = instBufs[b];
+                    ulong dset = (sLastSet != 0UL && ib == sLastInst) ? sLastSet : this.ResolveInstancedDescSet(ib, 0L, 0L, 0L);
+                    if (dset == 0UL) { continue; }
+                    if (dset != sLastSet) {
+                        NativeMemory.Write<ulong>(dsArr, dset);
+                        NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 0u, this.instPipeLayout, 0u, 1u, dsArr, 0u, (nint)0);
+                        sLastSet = dset; sLastInst = ib;
+                    }
+                    ulong vbuf = (sLastVb != 0UL && vertexBufs[b] == sLastV) ? sLastVb : this.vk.GetVkBufferHandle(vertexBufs[b]);
+                    ulong ibuf = (sLastIb != 0UL && indexBufs[b] == sLastI) ? sLastIb : this.vk.GetVkBufferHandle(indexBufs[b]);
+                    if (vbuf == 0UL || ibuf == 0UL) { continue; }
+                    sLastV = vertexBufs[b]; sLastI = indexBufs[b];
+                    if (vbuf != sLastVb) {
+                        NativeMemory.Write<ulong>(vbArr, vbuf);
+                        NativeMemory.InvokeVoid(this.vk.FnCmdBindVertexBuffers, cmd, 0u, 1u, vbArr, vbOff);
+                        sLastVb = vbuf;
+                    }
+                    if (ibuf != sLastIb) {
+                        NativeMemory.InvokeVoid(this.vk.FnCmdBindIndexBuffer, cmd, ibuf, 0UL, 1u);
+                        sLastIb = ibuf;
+                    }
+                    uint firstInst = instOffsets != null ? (uint)instOffsets[b] : 0u;
+                    NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexed, cmd, (uint)ic, (uint)cnt, 0u, 0, firstInst);
+                }
+                NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
+            } else if (needClearShadowLayout) {
+                NativeMemory.InvokeVoid(this.vk.FnCmdBeginRenderPass, cmd, shRpbi, 0u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
+            }
+
+            NativeMemory.InvokeVoid(this.vk.FnCmdBeginRenderPass, cmd, rpbi, 0u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 0u, this.instGraphicsPipeline);
+            NativeMemory.InvokeVoid(this.vk.FnCmdSetViewport, cmd, 0u, 1u, vpStruct);
+            NativeMemory.InvokeVoid(this.vk.FnCmdSetScissor, cmd, 0u, 1u, scStruct);
+            ulong lastSet = 0UL; long lastInst = 0L; long lastAlb = -1L; long lastNrm = -1L; long lastOrm = -1L;
+            ulong lastVb = 0UL; ulong lastIb = 0UL; long lastV = 0L; long lastI = 0L;
+            for (int b = 0; b < batchCount; b = b + 1) {
+                int cnt = instCounts[b]; int ic = indexCounts[b];
+                if (cnt <= 0 || ic <= 0) { continue; }
+                long ib = instBufs[b];
+                long aH = texHandles[b]; long nH = normTexHandles[b]; long oH = ormTexHandles[b];
+                ulong dset = (lastSet != 0UL && ib == lastInst && aH == lastAlb && nH == lastNrm && oH == lastOrm)
+                    ? lastSet
+                    : this.ResolveInstancedDescSet(ib, aH, nH, oH);
+                if (dset == 0UL) { continue; }
+                if (dset != lastSet) {
+                    NativeMemory.Write<ulong>(dsArr, dset);
+                    NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 0u, this.instPipeLayout, 0u, 1u, dsArr, 0u, (nint)0);
+                    lastSet = dset; lastInst = ib; lastAlb = aH; lastNrm = nH; lastOrm = oH;
+                }
+                ulong vbuf = (lastVb != 0UL && vertexBufs[b] == lastV) ? lastVb : this.vk.GetVkBufferHandle(vertexBufs[b]);
+                ulong ibuf = (lastIb != 0UL && indexBufs[b] == lastI) ? lastIb : this.vk.GetVkBufferHandle(indexBufs[b]);
+                if (vbuf == 0UL || ibuf == 0UL) { continue; }
+                lastV = vertexBufs[b]; lastI = indexBufs[b];
+                if (vbuf != lastVb) {
+                    NativeMemory.Write<ulong>(vbArr, vbuf);
+                    NativeMemory.InvokeVoid(this.vk.FnCmdBindVertexBuffers, cmd, 0u, 1u, vbArr, vbOff);
+                    lastVb = vbuf;
+                }
+                if (ibuf != lastIb) {
+                    NativeMemory.InvokeVoid(this.vk.FnCmdBindIndexBuffer, cmd, ibuf, 0UL, 1u);
+                    lastIb = ibuf;
+                }
+                uint firstInst = instOffsets != null ? (uint)instOffsets[b] : 0u;
+                NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexed, cmd, (uint)ic, (uint)cnt, 0u, 0, firstInst);
+            }
+            NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
+            if (copyToReadback && rbVkBuf != 0UL) {
+                this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0100u, 0x0800u, 0x0400u, 0x1000u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdCopyImageToBuffer, cmd, this.colorImage, 6u, rbVkBuf, 1u, copyRegion);
+                this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x1000u, 0x2000u, 0x1000u, 0x4000u);
+            }
+        });
+        if (ok) { this.shadowClearedValid = true; }
+        return ok;
+    }
+
     internal bool ReadbackBgra8(nint dst) {
         if (!this.ready || this.readbackBuf == 0L) { return false; }
         return this.vk.ReadBuffer(this.readbackBuf, dst, (long)this.width * this.height * 4L, 0L, true);
@@ -592,14 +823,24 @@ public sealed class VulkanRasterPipeline3D {
                 this.textures.Clear();
             }
             if (this.materialDescSets != null) { this.materialDescSets.Clear(); }
+            if (this.instDescSets != null) { this.instDescSets.Clear(); }
             if (this.fastTex != null) {
                 for (int i = 0; i < this.fastTex.Length; i++) { this.fastTex[i] = null; }
             }
             this.whiteTexHandle = 0L;
             this.flatNormalTexHandle = 0L;
             this.defaultDescSet = 0UL;
+            if (this.directInstBuf != 0L) { this.vk.DestroyBuffer(this.directInstBuf); this.directInstBuf = 0L; this.directInstCap = 0; }
             if (this.readbackBuf != 0L) { this.vk.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
             if (this.frameUboBuf != 0L) { this.vk.DestroyBuffer(this.frameUboBuf); this.frameUboBuf = 0L; }
+            this.vk.DestroyPipeline(ref this.instGraphicsPipeline);
+            this.vk.DestroyPipeline(ref this.instShadowPipeline);
+            this.vk.DestroyPipelineLayout(ref this.instPipeLayout);
+            this.vk.DestroyShaderModule(ref this.instFragShader);
+            this.vk.DestroyShaderModule(ref this.instVertShader);
+            this.vk.DestroyShaderModule(ref this.instShadowVertShader);
+            this.vk.DestroyDescPool(ref this.instDescPool);
+            this.vk.DestroyDescSetLayout(ref this.instDescSetLayout);
             this.vk.DestroyPipeline(ref this.graphicsPipeline);
             this.vk.DestroyPipeline(ref this.shadowPipeline);
             this.vk.DestroyPipelineLayout(ref this.pipeLayout);
