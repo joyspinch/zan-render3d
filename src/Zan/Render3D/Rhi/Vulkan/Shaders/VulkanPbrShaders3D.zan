@@ -2518,6 +2518,7 @@ public static class VulkanPbrShaders3D {
         uint cU6 = b.NewId(); b.Emit4(43, tU32, cU6, 6u);
         uint cU7 = b.NewId(); b.Emit4(43, tU32, cU7, 7u);
         uint cU8 = b.NewId(); b.Emit4(43, tU32, cU8, 8u);
+        uint cU9 = b.NewId(); b.Emit4(43, tU32, cU9, 9u);
         uint cU10 = b.NewId(); b.Emit4(43, tU32, cU10, 10u);
         uint cU11 = b.NewId(); b.Emit4(43, tU32, cU11, 11u);
         uint cU12 = b.NewId(); b.Emit4(43, tU32, cU12, 12u);
@@ -2536,6 +2537,8 @@ public static class VulkanPbrShaders3D {
         uint cF0 = b.FloatConst(tF32, 0.0f);
         uint cF05 = b.FloatConst(tF32, 0.5f);
         uint cF1 = b.FloatConst(tF32, 1.0f);
+        uint cF15 = b.FloatConst(tF32, 1.5f);
+        uint cF25 = b.FloatConst(tF32, 2.5f);
         uint cEps = b.FloatConst(tF32, 0.001f);
         uint cBias = b.FloatConst(tF32, 0.0005f);
 
@@ -2588,15 +2591,20 @@ public static class VulkanPbrShaders3D {
         b.Emit4(250, validMesh, lblMeshOk, lblMeshDone);
         b.Emit2(248, lblMeshOk);
 
-        // Read boundsCenter, boundsExtent, descVisBase directly from SSBO (no shared-memory barriers)
-        uint dBase = b.BinOp(132, tU32, meshIdx, cU3);
+        // Read camPos (with lodCount in .w) and base WorldMeshDesc directly from SSBO (no barriers)
+        uint pCamPos = b.NewId(); b.Emit6(65, pElemV4, pCamPos, vParams, cI0, b.BinOp(128, tU32, paramBase, cU9));
+        uint camPosV = b.NewId(); b.Emit4(61, tV4, camPosV, pCamPos);
+        uint camW = b.Extract(tF32, camPosV, 3u);
+        uint isLod3 = b.BinOp(186, tBool, camW, cF25);
+        uint isLod2 = b.BinOp(186, tBool, camW, cF15);
+        uint lodCnt2 = b.NewId(); b.Emit6(169, tU32, lodCnt2, isLod2, cU2, cU1);
+        uint lodCnt = b.NewId(); b.Emit6(169, tU32, lodCnt, isLod3, cU3, lodCnt2);
+        uint baseSlot = b.BinOp(132, tU32, meshIdx, lodCnt);
+        uint dBase = b.BinOp(132, tU32, baseSlot, cU3);
         uint pBc = b.NewId(); b.Emit6(65, pElemV4, pBc, vDescs, cI0, dBase);
         uint bcV = b.NewId(); b.Emit4(61, tV4, bcV, pBc);
         uint pBe = b.NewId(); b.Emit6(65, pElemV4, pBe, vDescs, cI0, b.BinOp(128, tU32, dBase, cU1));
         uint beV = b.NewId(); b.Emit4(61, tV4, beV, pBe);
-        uint pDm = b.NewId(); b.Emit6(65, pElemV4, pDm, vDescs, cI0, b.BinOp(128, tU32, dBase, cU2));
-        uint dmV = b.NewId(); b.Emit4(61, tV4, dmV, pDm);
-        uint descVisBase = b.NewId(); b.Emit4(124, tU32, descVisBase, b.Extract(tF32, dmV, 0u));
         uint cx = b.Extract(tF32, bcV, 0u); uint cy = b.Extract(tF32, bcV, 1u); uint cz = b.Extract(tF32, bcV, 2u);
         uint ex = b.Extract(tF32, beV, 0u); uint ey = b.Extract(tF32, beV, 1u); uint ez = b.Extract(tF32, beV, 2u);
 
@@ -2754,7 +2762,24 @@ public static class VulkanPbrShaders3D {
         b.Emit3(247, lblAfterEmit, 0u);
         b.Emit4(250, finalVis, lblEmit, lblAfterEmit);
         b.Emit2(248, lblEmit);
-        uint argsSlotIdx = b.BinOp(128, tU32, b.BinOp(128, tU32, passArgsBase, b.BinOp(132, tU32, meshIdx, cU16)), cU1);
+        uint pBcP = b.NewId(); b.Emit6(65, pElemV4, pBcP, vParams, cI0, b.BinOp(128, tU32, paramBase, cU6));
+        uint bcPV = b.NewId(); b.Emit4(61, tV4, bcPV, pBcP);
+        uint pBeP = b.NewId(); b.Emit6(65, pElemV4, pBeP, vParams, cI0, b.BinOp(128, tU32, paramBase, cU7));
+        uint bePV = b.NewId(); b.Emit4(61, tV4, bePV, pBeP);
+        uint camXyz = b.SwizzleXyz(tV3, camPosV);
+        uint dv = b.BinOp(131, tV3, wc, camXyz);
+        uint d2 = b.BinOp(148, tF32, dv, dv);
+        uint ge1 = b.BinOp(190, tBool, d2, b.Extract(tF32, bcPV, 3u));
+        uint ge2 = b.BinOp(190, tBool, d2, b.Extract(tF32, bePV, 3u));
+        uint useT2 = b.BinOp(167, tBool, isLod3, ge2);
+        uint tierHi = b.NewId(); b.Emit6(169, tU32, tierHi, useT2, cU2, cU1);
+        uint useHi = b.BinOp(167, tBool, isLod2, ge1);
+        uint tier = b.NewId(); b.Emit6(169, tU32, tier, useHi, tierHi, cU0);
+        uint drawIdx = b.BinOp(128, tU32, baseSlot, tier);
+        uint pDm = b.NewId(); b.Emit6(65, pElemV4, pDm, vDescs, cI0, b.BinOp(128, tU32, b.BinOp(132, tU32, drawIdx, cU3), cU2));
+        uint dmV = b.NewId(); b.Emit4(61, tV4, dmV, pDm);
+        uint descVisBase = b.NewId(); b.Emit4(124, tU32, descVisBase, b.Extract(tF32, dmV, 0u));
+        uint argsSlotIdx = b.BinOp(128, tU32, b.BinOp(128, tU32, passArgsBase, b.BinOp(132, tU32, drawIdx, cU16)), cU1);
         uint pInstCnt = b.NewId(); b.Emit6(65, pElemU32, pInstCnt, vArgs, cI0, argsSlotIdx);
         uint slot = b.NewId(); b.Emit7(234, tU32, slot, pInstCnt, cU1, cU0, cU1); // Device AtomicIAdd
         uint visOutIdx = b.BinOp(128, tU32, b.BinOp(128, tU32, passVisBase, descVisBase), slot);

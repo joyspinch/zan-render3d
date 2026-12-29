@@ -798,7 +798,9 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  const device InstanceData& inst = instances[gid];\n"
              + "  uint meshIdx = as_type<uint>(inst.uExtra.y);\n"
              + "  if (meshIdx >= p.counts.y) { return; }\n"
-             + "  WorldMeshDesc d = meshDescs[meshIdx];\n"
+             + "  uint lodCnt = (p.camPos.w > 2.5) ? 3u : ((p.camPos.w > 1.5) ? 2u : 1u);\n"
+             + "  uint baseSlot = meshIdx * lodCnt;\n"
+             + "  WorldMeshDesc d = meshDescs[baseSlot];\n"
              + "  float3 bc = d.boundsCenter.xyz;\n"
              + "  float3 be = d.boundsExtent.xyz;\n"
              + "  float3 c0 = inst.uModel[0].xyz;\n"
@@ -843,8 +845,18 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "      if (minZ > maxD + 0.0005) { return; }\n"
              + "    }\n"
              + "  }\n"
-             + "  uint slot = atomic_fetch_add_explicit(&indirectArgs[meshIdx * 16u + 1u], 1u, memory_order_relaxed);\n"
-             + "  visibleIndices[d.drawMeta.x + slot] = gid;\n"
+             + "  uint tier = 0u;\n"
+             + "  if (lodCnt > 1u) {\n"
+             + "    float3 dv = wc - p.camPos.xyz;\n"
+             + "    float d2 = dot(dv, dv);\n"
+             + "    if (d2 >= p.boundsCenter.w) {\n"
+             + "      tier = (lodCnt > 2u && d2 >= p.boundsExtent.w) ? 2u : 1u;\n"
+             + "    }\n"
+             + "  }\n"
+             + "  uint drawIdx = baseSlot + tier;\n"
+             + "  uint visBase = (tier == 0u) ? d.drawMeta.x : meshDescs[drawIdx].drawMeta.x;\n"
+             + "  uint slot = atomic_fetch_add_explicit(&indirectArgs[drawIdx * 16u + 1u], 1u, memory_order_relaxed);\n"
+             + "  visibleIndices[visBase + slot] = gid;\n"
              + "}\n"
              + "struct WorldIcbArgBuf {\n"
              + "  command_buffer cmdBuf [[id(0)]];\n"
@@ -2385,9 +2397,12 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                                                  long texHandle, long normTexHandle, long ormTexHandle, bool shadowCaster,
                                                  float[] frustumPlanes24, MetalRasterLighting3D frameLighting,
                                                  float clearR, float clearG, float clearB, float clearA = 1.0f,
-                                                 bool useHiZ = false, bool buildHiZ = false, float[] prevVp16 = null) {
+                                                 bool useHiZ = false, bool buildHiZ = false, float[] prevVp16 = null,
+                                                 int lodCount = 1, float lod1DistSq = 0.0f, float lod2DistSq = 0.0f) {
 #if (MACOS || IOS) && ARM64
-        if (!this.SupportsGpuCulling || this.worldCullComputePso == (nint)0 || this.resetBatchComputePso == (nint)0 ||
+        int effLod = lodCount >= 3 ? 3 : (lodCount == 2 ? 2 : 1);
+        int logicalMeshCount = meshCount / effLod;
+        if (logicalMeshCount <= 0 || !this.SupportsGpuCulling || this.worldCullComputePso == (nint)0 || this.resetBatchComputePso == (nint)0 ||
             worldInstBuf == 0L || megaVb == 0L || megaIb == 0L || meshCount <= 0 || instCount <= 0 ||
             frustumPlanes24 == null || frustumPlanes24.Length < 24 || frameLighting == null) { return false; }
 
@@ -2458,14 +2473,16 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         for (int p = 0; p < 24; p = p + 1) {
             NativeMemory.At<float>(this.cullParamsScratch, (long)p) = frustumPlanes24[p];
         }
+        NativeMemory.At<float>(this.cullParamsScratch, 27L) = lod1DistSq;
+        NativeMemory.At<float>(this.cullParamsScratch, 31L) = lod2DistSq;
         NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)instCount;
-        NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)meshCount;
+        NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)logicalMeshCount;
         NativeMemory.At<uint>(this.cullParamsScratch, 34L) = 0u;
         NativeMemory.At<uint>(this.cullParamsScratch, 35L) = 0u;
         NativeMemory.At<float>(this.cullParamsScratch, 36L) = frameLighting.CamPosX;
         NativeMemory.At<float>(this.cullParamsScratch, 37L) = frameLighting.CamPosY;
         NativeMemory.At<float>(this.cullParamsScratch, 38L) = frameLighting.CamPosZ;
-        NativeMemory.At<float>(this.cullParamsScratch, 39L) = 1.0f;
+        NativeMemory.At<float>(this.cullParamsScratch, 39L) = (float)effLod;
         if (activeHiZ) {
             for (int m = 0; m < 16; m = m + 1) { NativeMemory.At<float>(this.cullParamsScratch, (long)(40 + m)) = prevVp16[m]; }
         } else {

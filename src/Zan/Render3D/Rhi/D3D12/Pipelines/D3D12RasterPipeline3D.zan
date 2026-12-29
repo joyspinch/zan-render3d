@@ -1419,8 +1419,11 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                                                  long texHandle, long normTexHandle, long ormTexHandle, bool shadowCaster,
                                                  float[] frustumPlanes24,
                                                  float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f,
-                                                 bool useHiZ = false, bool buildHiZ = false, float[] prevVp16 = null) {
-        if (!this.SupportsGpuCulling || this.worldCullPso == (nint)0 || this.worldCullRootSig == (nint)0 || this.cullResetBatchPso == (nint)0 ||
+                                                 bool useHiZ = false, bool buildHiZ = false, float[] prevVp16 = null,
+                                                 int lodCount = 1, float lod1DistSq = 0.0f, float lod2DistSq = 0.0f) {
+        int effLod = lodCount >= 3 ? 3 : (lodCount == 2 ? 2 : 1);
+        int logicalMeshCount = meshCount / effLod;
+        if (logicalMeshCount <= 0 || !this.SupportsGpuCulling || this.worldCullPso == (nint)0 || this.worldCullRootSig == (nint)0 || this.cullResetBatchPso == (nint)0 ||
             frameUniforms224 == (nint)0 || worldInstBuf == 0L || megaVb == 0L || megaIb == 0L || meshCount <= 0 || instCount <= 0 ||
             frustumPlanes24 == null || frustumPlanes24.Length < 24) { return false; }
         ulong frameCbGpu = 0UL;
@@ -1459,12 +1462,21 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         nint cbPtr = this.d3d.MappedUploadPointer(this.cullCbBuf, cbTotal);
         bool cbStaging = cbPtr == (nint)0;
         if (cbStaging) { cbPtr = NativeMemory.Alloc(cbTotal); if (cbPtr == (nint)0) { return false; } }
+        float camX = NativeMemory.At<float>(frameUniforms224, 36L);
+        float camY = NativeMemory.At<float>(frameUniforms224, 37L);
+        float camZ = NativeMemory.At<float>(frameUniforms224, 38L);
         try {
             for (int p = 0; p < 24; p = p + 1) { NativeMemory.At<float>(cbPtr, (long)p) = frustumPlanes24[p]; }
+            NativeMemory.At<float>(cbPtr, 27L) = lod1DistSq;
+            NativeMemory.At<float>(cbPtr, 31L) = lod2DistSq;
             NativeMemory.At<uint>(cbPtr, 32L) = (uint)instCount;
-            NativeMemory.At<uint>(cbPtr, 33L) = (uint)meshCount;
+            NativeMemory.At<uint>(cbPtr, 33L) = (uint)logicalMeshCount;
             NativeMemory.At<uint>(cbPtr, 34L) = 0u;
             NativeMemory.At<uint>(cbPtr, 35L) = 0u;
+            NativeMemory.At<float>(cbPtr, 36L) = camX;
+            NativeMemory.At<float>(cbPtr, 37L) = camY;
+            NativeMemory.At<float>(cbPtr, 38L) = camZ;
+            NativeMemory.At<float>(cbPtr, 39L) = (float)effLod;
             if (activeHiZ) {
                 for (int m = 0; m < 16; m = m + 1) { NativeMemory.At<float>(cbPtr, (long)(40 + m)) = prevVp16[m]; }
             } else {
@@ -1477,10 +1489,16 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
             if (runShadowPass) {
                 nint sp = cbPtr + (nint)CullCbStrideBytes;
                 WriteClipPlanes24FromPtr(frameUniforms224 + (nint)64, sp);
+                NativeMemory.At<float>(sp, 27L) = lod1DistSq;
+                NativeMemory.At<float>(sp, 31L) = lod2DistSq;
                 NativeMemory.At<uint>(sp, 32L) = (uint)instCount;
-                NativeMemory.At<uint>(sp, 33L) = (uint)meshCount;
+                NativeMemory.At<uint>(sp, 33L) = (uint)logicalMeshCount;
                 NativeMemory.At<uint>(sp, 34L) = 0u;
                 NativeMemory.At<uint>(sp, 35L) = 0u;
+                NativeMemory.At<float>(sp, 36L) = camX;
+                NativeMemory.At<float>(sp, 37L) = camY;
+                NativeMemory.At<float>(sp, 38L) = camZ;
+                NativeMemory.At<float>(sp, 39L) = (float)effLod;
                 for (int m = 0; m < 16; m = m + 1) { NativeMemory.At<float>(sp, (long)(40 + m)) = 0.0f; }
                 NativeMemory.At<float>(sp, 56L) = 0.0f;
                 NativeMemory.At<float>(sp, 57L) = -0.5f;
@@ -2267,7 +2285,9 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "  InstanceData inst = instances[gid];\n"
              + "  uint meshIdx = asuint(inst.extra.y);\n"
              + "  if (meshIdx >= counts.y) { return; }\n"
-             + "  WorldMeshDesc d = meshDescs[meshIdx];\n"
+             + "  uint lodCnt = (camPos.w > 2.5) ? 3u : ((camPos.w > 1.5) ? 2u : 1u);\n"
+             + "  uint baseSlot = meshIdx * lodCnt;\n"
+             + "  WorldMeshDesc d = meshDescs[baseSlot];\n"
              + "  float3 bc = d.boundsCenter.xyz;\n"
              + "  float3 be = d.boundsExtent.xyz;\n"
              + "  float3 c0 = inst.col0.xyz; float3 c1 = inst.col1.xyz; float3 c2 = inst.col2.xyz; float3 c3 = inst.col3.xyz;\n"
@@ -2308,9 +2328,19 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "      if (minZ > dMax + 0.0005) { return; }\n"
              + "    }\n"
              + "  }\n"
+             + "  uint tier = 0u;\n"
+             + "  if (lodCnt > 1u) {\n"
+             + "    float3 dv = wc - camPos.xyz;\n"
+             + "    float d2 = dot(dv, dv);\n"
+             + "    if (d2 >= boundsCenter.w) {\n"
+             + "      tier = (lodCnt > 2u && d2 >= boundsExtent.w) ? 2u : 1u;\n"
+             + "    }\n"
+             + "  }\n"
+             + "  uint drawIdx = baseSlot + tier;\n"
+             + "  uint visBase = (tier == 0u) ? d.drawMeta.x : meshDescs[drawIdx].drawMeta.x;\n"
              + "  uint slot = 0u;\n"
-             + "  InterlockedAdd(indirectArgs[meshIdx * 16u + 1u], 1u, slot);\n"
-             + "  visibleIndices[d.drawMeta.x + slot] = gid;\n"
+             + "  InterlockedAdd(indirectArgs[drawIdx * 16u + 1u], 1u, slot);\n"
+             + "  visibleIndices[visBase + slot] = gid;\n"
              + "}\n";
     }
 

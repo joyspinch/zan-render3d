@@ -139,7 +139,12 @@ internal sealed class UniversalRetainedMegaWorld3D {
     public int[] MeshMaxInstances;
     public int[] MeshVisBases;
     public int MeshCount;
+    public int LogicalMeshCount;
+    public int LodCount;
+    public float Lod1DistSq;
+    public float Lod2DistSq;
     public int TotalCapacity;
+    public int TotalVisCapacity;
     public int InstanceCount;
     public long TextureHandle;
     public long NormalTextureHandle;
@@ -2590,7 +2595,12 @@ public sealed class UniversalRenderer3D : IDisposable {
         w.MeshMaxInstances = mc;
         w.MeshVisBases = vb;
         w.MeshCount = meshCount;
+        w.LogicalMeshCount = meshCount;
+        w.LodCount = 1;
+        w.Lod1DistSq = 0.0f;
+        w.Lod2DistSq = 0.0f;
         w.TotalCapacity = totalCap;
+        w.TotalVisCapacity = totalCap;
         w.InstanceCount = 0;
         w.TextureHandle = textureHandle;
         w.NormalTextureHandle = normalTextureHandle;
@@ -2643,6 +2653,110 @@ public sealed class UniversalRenderer3D : IDisposable {
             w.MappedPtr = raw;
         }
 
+        if (this.retainedMegaWorlds == null) { this.retainedMegaWorlds = new Dictionary<long, UniversalRetainedMegaWorld3D>(); }
+        w.Handle = this.nextRetainedMegaWorldHandle;
+        this.nextRetainedMegaWorldHandle = this.nextRetainedMegaWorldHandle + 1L;
+        this.retainedMegaWorlds[w.Handle] = w;
+        return w.Handle;
+    }
+
+    // Phase 11a：创建多网格 + 多 LOD 联合驻留世界批次（单次 GPU 剔除同时完成视锥/Hi-Z 剔除与每 Mesh 1~3 档距离 LOD 分类）。
+    public long CreateRetainedMegaWorldLodBatch(long[] lod0Meshes, long[] lod1Meshes, long[] lod2Meshes,
+                                                int[] meshMaxInstances, int logicalMeshCount,
+                                                float lod1Dist, float lod2Dist,
+                                                long textureHandle = 0L, long normalTextureHandle = 0L, long ormTextureHandle = 0L,
+                                                bool shadowCaster = true) {
+        if (!this.ready || lod0Meshes == null || meshMaxInstances == null || logicalMeshCount <= 0 ||
+            logicalMeshCount > lod0Meshes.Length || logicalMeshCount > meshMaxInstances.Length) { return 0L; }
+        int lodCount = 1;
+        if (lod1Meshes != null && lod1Meshes.Length >= logicalMeshCount) {
+            lodCount = (lod2Meshes != null && lod2Meshes.Length >= logicalMeshCount) ? 3 : 2;
+        }
+        int totalSlots = logicalMeshCount * lodCount;
+        long[] mh = new long[totalSlots];
+        int[] mc = new int[totalSlots];
+        int[] vb = new int[totalSlots];
+        int totalInstCap = 0;
+        int totalVisCap = 0;
+        for (int i = 0; i < logicalMeshCount; i = i + 1) {
+            int cap = meshMaxInstances[i] > 0 ? meshMaxInstances[i] : 0;
+            totalInstCap = totalInstCap + cap;
+            for (int t = 0; t < lodCount; t = t + 1) {
+                long h = t == 0 ? lod0Meshes[i] : (t == 1 ? lod1Meshes[i] : lod2Meshes[i]);
+                UniversalMeshEntry3D e = this.ResolveMesh(h);
+                if (e == null || e.IndexCount <= 0 || (!e.IsMegaMesh && this.activeBackend != GpuBackendKind3D.Software)) { return 0L; }
+                int s = i * lodCount + t;
+                mh[s] = h;
+                mc[s] = cap;
+                vb[s] = totalVisCap;
+                totalVisCap = totalVisCap + cap;
+            }
+        }
+        if (totalInstCap <= 0 || totalVisCap <= 0) { return 0L; }
+        long bytes = (long)totalInstCap * RetainedInstanceStrideBytes;
+
+        UniversalRetainedMegaWorld3D w = new UniversalRetainedMegaWorld3D();
+        w.MeshHandles = mh;
+        w.MeshMaxInstances = mc;
+        w.MeshVisBases = vb;
+        w.MeshCount = totalSlots;
+        w.LogicalMeshCount = logicalMeshCount;
+        w.LodCount = lodCount;
+        w.Lod1DistSq = lod1Dist > 0.0f ? (lod1Dist * lod1Dist) : 0.0f;
+        w.Lod2DistSq = lod2Dist > 0.0f ? (lod2Dist * lod2Dist) : 0.0f;
+        w.TotalCapacity = totalInstCap;
+        w.TotalVisCapacity = totalVisCap;
+        w.InstanceCount = 0;
+        w.TextureHandle = textureHandle;
+        w.NormalTextureHandle = normalTextureHandle;
+        w.OrmTextureHandle = ormTextureHandle;
+        w.ShadowCaster = shadowCaster;
+
+        bool allocOk = false;
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (!allocOk && this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null) {
+            long buf = this.mtlDev.CreateBuffer(bytes, GpuBufferUsage3D.Upload);
+            if (buf == 0L) { return 0L; }
+            nint mapped = this.mtlDev.MappedPointerUnsynced(buf);
+            if (mapped == (nint)0) { this.mtlDev.DestroyBuffer(buf); return 0L; }
+            NativeMemory.Fill(mapped, 0, bytes);
+            w.GpuInstBuf = buf;
+            w.MappedPtr = mapped;
+            allocOk = true;
+        }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (!allocOk && this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null) {
+            long buf = this.d3dDev.CreateBuffer(bytes, GpuBufferUsage3D.Upload);
+            if (buf == 0L) { return 0L; }
+            nint mapped = this.d3dDev.MappedUploadPointer(buf, bytes);
+            if (mapped == (nint)0) { this.d3dDev.DestroyBuffer(buf); return 0L; }
+            NativeMemory.Fill(mapped, 0, bytes);
+            w.GpuInstBuf = buf;
+            w.MappedPtr = mapped;
+            allocOk = true;
+        }
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (!allocOk && this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null &&
+            this.vkPipe != null && this.vkPipe.SupportsInstancedPipeline) {
+            long buf = this.vkDev.CreateBuffer(bytes, GpuBufferUsage3D.Storage | GpuBufferUsage3D.Upload);
+            if (buf == 0L) { return 0L; }
+            nint mapped = this.vkDev.GetBufferMappedPtr(buf);
+            if (mapped == (nint)0) { this.vkDev.DestroyBuffer(buf); return 0L; }
+            NativeMemory.Fill(mapped, 0, bytes);
+            w.GpuInstBuf = buf;
+            w.MappedPtr = mapped;
+            allocOk = true;
+        }
+#endif
+        if (!allocOk) {
+            nint mem = NativeMemory.Alloc(bytes);
+            if (mem == (nint)0) { return 0L; }
+            NativeMemory.Fill(mem, 0, bytes);
+            w.OwnedNativePtr = mem;
+            w.MappedPtr = mem;
+        }
         if (this.retainedMegaWorlds == null) { this.retainedMegaWorlds = new Dictionary<long, UniversalRetainedMegaWorld3D>(); }
         w.Handle = this.nextRetainedMegaWorldHandle;
         this.nextRetainedMegaWorldHandle = this.nextRetainedMegaWorldHandle + 1L;
@@ -2747,10 +2861,11 @@ public sealed class UniversalRenderer3D : IDisposable {
                 w.MeshVisBases,
                 this.batchCx, this.batchCy, this.batchCz,
                 this.batchEx, this.batchEy, this.batchEz,
-                w.MeshCount, w.TotalCapacity,
+                w.MeshCount, w.TotalVisCapacity > 0 ? w.TotalVisCapacity : w.TotalCapacity,
                 w.TextureHandle, w.NormalTextureHandle, w.OrmTextureHandle, w.ShadowCaster,
                 this.clipPlanes, fl, clearR, clearG, clearB, clearA,
-                useHiZ, buildHiZ, prevVpArg);
+                useHiZ, buildHiZ, prevVpArg,
+                w.LodCount > 0 ? w.LodCount : 1, w.Lod1DistSq, w.Lod2DistSq);
             fl.ViewProjColMajor = null;
             if (ok) {
                 if (buildHiZ) {
@@ -2782,10 +2897,11 @@ public sealed class UniversalRenderer3D : IDisposable {
                 w.MeshVisBases,
                 this.batchCx, this.batchCy, this.batchCz,
                 this.batchEx, this.batchEy, this.batchEz,
-                w.MeshCount, w.TotalCapacity,
+                w.MeshCount, w.TotalVisCapacity > 0 ? w.TotalVisCapacity : w.TotalCapacity,
                 w.TextureHandle, w.NormalTextureHandle, w.OrmTextureHandle, w.ShadowCaster,
                 this.clipPlanes, clearR, clearG, clearB, copyToReadback, clearA,
-                useHiZ, buildHiZ, prevVpArg);
+                useHiZ, buildHiZ, prevVpArg,
+                w.LodCount > 0 ? w.LodCount : 1, w.Lod1DistSq, w.Lod2DistSq);
             if (ok) {
                 if (buildHiZ) {
                     for (int m = 0; m < 16; m = m + 1) { this.prevViewProj[m] = l.ViewProjColMajor[m]; }
@@ -2815,10 +2931,11 @@ public sealed class UniversalRenderer3D : IDisposable {
                 w.MeshVisBases,
                 this.batchCx, this.batchCy, this.batchCz,
                 this.batchEx, this.batchEy, this.batchEz,
-                w.MeshCount, w.TotalCapacity,
+                w.MeshCount, w.TotalVisCapacity > 0 ? w.TotalVisCapacity : w.TotalCapacity,
                 w.TextureHandle, w.NormalTextureHandle, w.OrmTextureHandle, w.ShadowCaster,
                 this.clipPlanes, clearR, clearG, clearB, copyToReadback, clearA,
-                useHiZ, buildHiZ, prevVpArg);
+                useHiZ, buildHiZ, prevVpArg,
+                w.LodCount > 0 ? w.LodCount : 1, w.Lod1DistSq, w.Lod2DistSq);
             if (ok) {
                 if (buildHiZ) {
                     for (int m = 0; m < 16; m = m + 1) { this.prevViewProj[m] = l.ViewProjColMajor[m]; }
@@ -2859,14 +2976,29 @@ public sealed class UniversalRenderer3D : IDisposable {
             float texG = ct != null ? ((float)ct.AvgG / 255.0f) : 1.0f;
             float texB = ct != null ? ((float)ct.AvgB / 255.0f) : 1.0f;
             int softVis = 0;
+            int effLod = w.LodCount >= 3 ? 3 : (w.LodCount == 2 ? 2 : 1);
+            int logMeshes = w.LogicalMeshCount > 0 ? w.LogicalMeshCount : w.MeshCount;
             for (int idx = 0; idx < w.InstanceCount; idx = idx + 1) {
                 nint src = w.MappedPtr + (nint)((long)idx * RetainedInstanceStrideBytes);
-                int slot = (int)NativeMemory.At<uint>(src, 25L);
-                if (slot < 0 || slot >= w.MeshCount) { continue; }
-                UniversalMeshEntry3D e = this.ResolveMesh(w.MeshHandles[slot]);
+                int meshIdx = (int)NativeMemory.At<uint>(src, 25L);
+                if (meshIdx < 0 || meshIdx >= logMeshes) { continue; }
+                int baseSlot = meshIdx * effLod;
+                UniversalMeshEntry3D e = this.ResolveMesh(w.MeshHandles[baseSlot]);
                 if (e == null || e.CpuVerts == (nint)0 || e.CpuIndices == (nint)0) { continue; }
                 NativeMemory.Copy((nint)mdl, src, 64);
                 if (this.CullMesh(e, mdl)) { continue; }
+                if (effLod > 1) {
+                    float wx = mdl[12] - l.CamPosX;
+                    float wy = mdl[13] - l.CamPosY;
+                    float wz = mdl[14] - l.CamPosZ;
+                    float d2 = wx * wx + wy * wy + wz * wz;
+                    int tier = 0;
+                    if (d2 >= w.Lod1DistSq) { tier = (effLod > 2 && d2 >= w.Lod2DistSq) ? 2 : 1; }
+                    if (tier > 0) {
+                        UniversalMeshEntry3D le = this.ResolveMesh(w.MeshHandles[baseSlot + tier]);
+                        if (le != null && le.CpuVerts != (nint)0 && le.CpuIndices != (nint)0) { e = le; }
+                    }
+                }
                 softVis = softVis + 1;
                 UniversalLighting3D.MatMulColMajorInto(l.ViewProjColMajor, mdl, mvpCol);
                 mvpRow[0] = mvpCol[0]; mvpRow[1] = mvpCol[4]; mvpRow[2] = mvpCol[8];  mvpRow[3] = mvpCol[12];
