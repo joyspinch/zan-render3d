@@ -96,6 +96,7 @@ public sealed class VulkanRasterPipeline3D {
     private int cullBatchCap;
     private int cullVisCap;
     private int lastGpuCullBatches;
+    private bool lastGpuCullHadShadow;
     private long directInstBuf;
     private int directInstCap;
     private long frameUboBuf;
@@ -965,7 +966,23 @@ public sealed class VulkanRasterPipeline3D {
         return dset;
     }
 
-    // GPU-Driven Compute 视锥剔除 + 间接绘制（单次提交完成 Compute Cull -> Shadow Indirect -> PBR Indirect，1:1 对齐 Metal / D3D12）。
+    private static void WriteClipPlanes24FromPtr(nint mat16Ptr, nint dst24Floats) {
+        for (int col = 0; col < 4; col = col + 1) {
+            long i = (long)(col * 4);
+            float x = NativeMemory.At<float>(mat16Ptr, i + 0L);
+            float y = NativeMemory.At<float>(mat16Ptr, i + 1L);
+            float z = NativeMemory.At<float>(mat16Ptr, i + 2L);
+            float w = NativeMemory.At<float>(mat16Ptr, i + 3L);
+            NativeMemory.At<float>(dst24Floats, (long)(0 + col))  = w + x;
+            NativeMemory.At<float>(dst24Floats, (long)(4 + col))  = w - x;
+            NativeMemory.At<float>(dst24Floats, (long)(8 + col))  = w + y;
+            NativeMemory.At<float>(dst24Floats, (long)(12 + col)) = w - y;
+            NativeMemory.At<float>(dst24Floats, (long)(16 + col)) = z;
+            NativeMemory.At<float>(dst24Floats, (long)(20 + col)) = w - z;
+        }
+    }
+
+    // GPU-Driven 双视锥（主相机 + 方向光正交阴影）Compute 视锥剔除 + 间接绘制（单次提交，1:1 对齐 Metal / D3D12）。
     public bool RenderRetainedBatchesGpuCulled(nint frameUniforms224, long[] instBufs, int[] instCounts,
                                                long[] vertexBufs, int[] vertexCounts,
                                                long[] indexBufs, int[] indexCounts,
@@ -977,13 +994,16 @@ public sealed class VulkanRasterPipeline3D {
         if (!this.SupportsGpuCulling || frameUniforms224 == (nint)0 || frustumPlanes24 == null || frustumPlanes24.Length < 24 || batchCount <= 0) {
             return false;
         }
+        bool doShadow = NativeMemory.At<float>(frameUniforms224, 52L) > 0.5f && batchCount > 0;
         int totalInst = 0;
         for (int b = 0; b < batchCount; b = b + 1) {
             int cnt = instCounts[b];
             if (cnt > 0) { totalInst = totalInst + cnt; }
         }
         if (totalInst <= 0) { return false; }
-        if (!this.EnsureGpuCullBuffers(batchCount, totalInst)) { return false; }
+        int totalSlots = doShadow ? (batchCount * 2) : batchCount;
+        int totalVisSlots = doShadow ? (totalInst * 2) : totalInst;
+        if (!this.EnsureGpuCullBuffers(totalSlots, totalVisSlots)) { return false; }
         nint scratch = this.EnsureFrameScratch();
         if (scratch == (nint)0) { return false; }
         if (!this.vk.UploadBuffer(this.frameUboBuf, frameUniforms224, FrameUboBytes, 0L)) { return false; }
@@ -1022,7 +1042,39 @@ public sealed class VulkanRasterPipeline3D {
             NativeMemory.At<uint>(ap, 4L) = (uint)visCursor;
             visCursor = visCursor + cnt;
         }
+        if (doShadow) {
+            nint lightVpPtr = frameUniforms224 + (nint)64;
+            int sVisCursor = totalInst;
+            for (int b = 0; b < batchCount; b = b + 1) {
+                int sb = batchCount + b;
+                int cnt = instCounts[b] > 0 ? instCounts[b] : 0;
+                int ic = indexCounts[b] > 0 ? indexCounts[b] : 0;
+                nint bp = paramsPtr + (nint)((long)sb * CullParamsStrideBytes);
+                WriteClipPlanes24FromPtr(lightVpPtr, bp);
+                NativeMemory.At<float>(bp, 24L) = boundsCx[b];
+                NativeMemory.At<float>(bp, 25L) = boundsCy[b];
+                NativeMemory.At<float>(bp, 26L) = boundsCz[b];
+                NativeMemory.At<float>(bp, 27L) = 0.0f;
+                NativeMemory.At<float>(bp, 28L) = boundsEx[b];
+                NativeMemory.At<float>(bp, 29L) = boundsEy[b];
+                NativeMemory.At<float>(bp, 30L) = boundsEz[b];
+                NativeMemory.At<float>(bp, 31L) = 0.0f;
+                NativeMemory.At<uint>(bp, 32L) = (uint)cnt;
+                NativeMemory.At<uint>(bp, 33L) = (uint)ic;
+                NativeMemory.At<uint>(bp, 34L) = (uint)sVisCursor;
+                NativeMemory.At<uint>(bp, 35L) = (uint)(sb * 16);
+
+                nint ap = argsPtr + (nint)((long)sb * IndirectArgsStrideBytes);
+                NativeMemory.At<uint>(ap, 0L) = (uint)ic;
+                NativeMemory.At<uint>(ap, 1L) = 0u;
+                NativeMemory.At<uint>(ap, 2L) = 0u;
+                NativeMemory.At<uint>(ap, 3L) = 0u;
+                NativeMemory.At<uint>(ap, 4L) = (uint)sVisCursor;
+                sVisCursor = sVisCursor + cnt;
+            }
+        }
         this.lastGpuCullBatches = batchCount;
+        this.lastGpuCullHadShadow = doShadow;
 
         NativeMemory.Write<float>(scratch + (nint)0, clearR);
         NativeMemory.Write<float>(scratch + (nint)4, clearG);
@@ -1043,11 +1095,10 @@ public sealed class VulkanRasterPipeline3D {
         ulong rbVkBuf = copyToReadback ? this.vk.EnsureReadbackVkBuffer(ref this.readbackBuf, this.width, this.height) : 0UL;
         if (copyToReadback && rbVkBuf == 0UL) { return false; }
 
-        bool doShadow = NativeMemory.At<float>(frameUniforms224, 52L) > 0.5f && batchCount > 0;
         bool needClearShadowLayout = !doShadow && !this.shadowClearedValid;
         nint cmd = this.vk.RawCommandBuffer;
         bool ok = this.vk.SubmitCommandInternal(() => {
-            // Pass 0：Compute GPU 视锥剔除 + 原子写入 visibleIndices & indirectArgs.instanceCount
+            // Pass 0：Compute GPU 主相机 + 方向光双视锥剔除
             NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.cullPipeline);
             ulong cLastSet = 0UL; long cLastInst = 0L;
             for (int b = 0; b < batchCount; b = b + 1) {
@@ -1061,15 +1112,20 @@ public sealed class VulkanRasterPipeline3D {
                     NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.cullPipeLayout, 0u, 1u, dsArr, 0u, (nint)0);
                     cLastSet = cset; cLastInst = ib;
                 }
+                uint groups = (uint)((cnt + 63) / 64);
                 NativeMemory.Write<uint>(pcBuf, (uint)b);
                 NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.cullPipeLayout, 0x20u, 0u, 4u, pcBuf);
-                uint groups = (uint)((cnt + 63) / 64);
                 NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, groups, 1u, 1u);
+                if (doShadow) {
+                    NativeMemory.Write<uint>(pcBuf, (uint)(batchCount + b));
+                    NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.cullPipeLayout, 0x20u, 0u, 4u, pcBuf);
+                    NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, groups, 1u, 1u);
+                }
             }
             // Compute Shader Write -> DrawIndirect Read + Vertex Shader Read 屏障
             this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0800u, 0x0082u, 0x0040u, 0x0021u);
 
-            // Pass 1：方向光硬件阴影间接绘制
+            // Pass 1：方向光硬件阴影间接绘制（读取独立方向光视锥剔除后的 args[batchCount + b]）
             if (doShadow) {
                 NativeMemory.InvokeVoid(this.vk.FnCmdBeginRenderPass, cmd, shRpbi, 0u);
                 NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 0u, this.indShadowPipeline);
@@ -1101,7 +1157,7 @@ public sealed class VulkanRasterPipeline3D {
                         NativeMemory.InvokeVoid(this.vk.FnCmdBindIndexBuffer, cmd, ibuf, 0UL, 1u);
                         sLastIb = ibuf;
                     }
-                    NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, (ulong)((long)b * IndirectArgsStrideBytes), 1u, 20u);
+                    NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, (ulong)((long)(batchCount + b) * IndirectArgsStrideBytes), 1u, 20u);
                 }
                 NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
             } else if (needClearShadowLayout) {
@@ -1109,7 +1165,7 @@ public sealed class VulkanRasterPipeline3D {
                 NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
             }
 
-            // Pass 2：主 PBR 间接绘制
+            // Pass 2：主 PBR 间接绘制（读取主相机视锥剔除后的 args[b]）
             NativeMemory.InvokeVoid(this.vk.FnCmdBeginRenderPass, cmd, rpbi, 0u);
             NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 0u, this.indGraphicsPipeline);
             NativeMemory.InvokeVoid(this.vk.FnCmdSetViewport, cmd, 0u, 1u, vpStruct);
@@ -1166,6 +1222,17 @@ public sealed class VulkanRasterPipeline3D {
         return total;
     }
 
+    public int ReadLastGpuCulledShadowVisibleTotal() {
+        if (!this.ready || !this.lastGpuCullHadShadow || this.cullArgsBuf == 0L || this.lastGpuCullBatches <= 0) { return 0; }
+        nint argsPtr = this.vk.GetBufferMappedPtr(this.cullArgsBuf);
+        if (argsPtr == (nint)0) { return 0; }
+        int total = 0;
+        for (int b = 0; b < this.lastGpuCullBatches; b = b + 1) {
+            total = total + (int)NativeMemory.Read<uint>(argsPtr + (nint)((long)(this.lastGpuCullBatches + b) * IndirectArgsStrideBytes + 4L));
+        }
+        return total;
+    }
+
     internal bool ReadbackBgra8(nint dst) {
         if (!this.ready || this.readbackBuf == 0L) { return false; }
         return this.vk.ReadBuffer(this.readbackBuf, dst, (long)this.width * this.height * 4L, 0L, true);
@@ -1202,6 +1269,7 @@ public sealed class VulkanRasterPipeline3D {
             this.cullBatchCap = 0;
             this.cullVisCap = 0;
             this.lastGpuCullBatches = 0;
+            this.lastGpuCullHadShadow = false;
             if (this.directInstBuf != 0L) { this.vk.DestroyBuffer(this.directInstBuf); this.directInstBuf = 0L; this.directInstCap = 0; }
             if (this.readbackBuf != 0L) { this.vk.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
             if (this.frameUboBuf != 0L) { this.vk.DestroyBuffer(this.frameUboBuf); this.frameUboBuf = 0L; }

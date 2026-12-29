@@ -195,10 +195,12 @@ public sealed class UniversalRenderer3D : IDisposable {
     private float[] clipPlanes = new float[28];
     private int culledMeshes;
     private int lastRetainedVisibleInstances;
+    private int lastRetainedShadowVisibleInstances;
     private int lastRetainedDrawCalls;
     public bool FrustumCullingEnabled = true;
     public int LastCulledMeshCount { get { return this.culledMeshes; } }
     public int LastRetainedVisibleInstances { get { return this.lastRetainedVisibleInstances; } }
+    public int LastRetainedShadowVisibleInstances { get { return this.lastRetainedShadowVisibleInstances; } }
     public int LastRetainedDrawCalls { get { return this.lastRetainedDrawCalls; } }
     private float[] softMvpScratch = new float[16];
     private float[] softMdlScratch = new float[16];
@@ -1909,6 +1911,7 @@ public sealed class UniversalRenderer3D : IDisposable {
         }
         this.culledMeshes = 0;
         this.lastRetainedVisibleInstances = 0;
+        this.lastRetainedShadowVisibleInstances = 0;
         this.lastRetainedDrawCalls = 0;
         this.UpdateClipPlanes(l.ViewProjColMajor);
         int totalInst = 0;
@@ -1932,6 +1935,7 @@ public sealed class UniversalRenderer3D : IDisposable {
                 if (this.mtlDev != null) { this.mtlDev.WaitIdle(); }
                 int vis = this.mtlPipe.ReadLastGpuCulledVisibleTotal();
                 this.lastRetainedVisibleInstances = vis;
+                this.lastRetainedShadowVisibleInstances = this.mtlPipe.ReadLastGpuCulledShadowVisibleTotal();
                 this.culledMeshes = totalInst > vis ? (totalInst - vis) : 0;
             }
             return ok;
@@ -1952,6 +1956,7 @@ public sealed class UniversalRenderer3D : IDisposable {
             if (ok && copyToReadback) {
                 int vis = this.d3dPipe.ReadLastGpuCulledVisibleTotal();
                 this.lastRetainedVisibleInstances = vis;
+                this.lastRetainedShadowVisibleInstances = this.d3dPipe.ReadLastGpuCulledShadowVisibleTotal();
                 this.culledMeshes = totalInst > vis ? (totalInst - vis) : 0;
             }
             return ok;
@@ -1972,6 +1977,7 @@ public sealed class UniversalRenderer3D : IDisposable {
             if (ok && copyToReadback) {
                 int vis = this.vkPipe.ReadLastGpuCulledVisibleTotal();
                 this.lastRetainedVisibleInstances = vis;
+                this.lastRetainedShadowVisibleInstances = this.vkPipe.ReadLastGpuCulledShadowVisibleTotal();
                 this.culledMeshes = totalInst > vis ? (totalInst - vis) : 0;
             }
             return ok;
@@ -2047,6 +2053,7 @@ public sealed class UniversalRenderer3D : IDisposable {
                                       float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
         this.culledMeshes = 0;
         this.lastRetainedVisibleInstances = 0;
+        this.lastRetainedShadowVisibleInstances = 0;
         this.lastRetainedDrawCalls = 0;
         if (!this.ready || batchHandles == null || batchCount < 0 || batchCount > batchHandles.Length ||
             l == null || l.ViewProjColMajor == null || l.ViewProjColMajor.Length < 16) {

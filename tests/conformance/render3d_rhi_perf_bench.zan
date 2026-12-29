@@ -322,7 +322,7 @@ public static class Program {
     }
 
     // mode: 0 = retained-unpacked, 1 = retained-grid (CPU 32x32), 2 = retained-gpucull (GPU Compute + Indirect dc=1)
-    private static void BenchUniversalRetainedWorld(int w, int h, int side, int mode, int frames, bool forceSoft, nint vPtr, nint iPtr, nint texPtr) {
+    private static void BenchUniversalRetainedWorld(int w, int h, int side, int mode, bool withShadows, int frames, bool forceSoft, nint vPtr, nint iPtr, nint texPtr) {
         UniversalRenderer3D r = new UniversalRenderer3D();
         bool ok = forceSoft
             ? r.InitializeBackend(GpuBackendKind3D.Software, w, h, UniversalRenderer3D.DeviceIndexAuto)
@@ -367,6 +367,9 @@ public static class Program {
             0.0f, 16.0f, 26.0f, 0.0f, 0.0f, 0.0f, 50.0f * 3.14159265f / 180.0f, (float)w / (float)h, 0.2f, 80.0f, true);
         lit.CamPosX = 0.0f; lit.CamPosY = 16.0f; lit.CamPosZ = 26.0f;
         lit.LightDirX = 0.45f; lit.LightDirY = 0.78f; lit.LightDirZ = 0.42f;
+        lit.ShadowsEnabled = withShadows;
+        lit.ShadowHalfExtent = 36.0f;
+        lit.ShadowStrength = 0.65f;
 
         // Warmup
         int warm = forceSoft ? 1 : 5;
@@ -383,12 +386,13 @@ public static class Program {
         long elapsedUs = Stopwatch.GetMicroseconds() - t0;
         double avgMs = (double)elapsedUs / 1000.0 / (double)frames;
         double fps = avgMs > 0.001 ? (1000.0 / avgMs) : 0.0;
-        string modeTag = mode == 2 ? "retained-gpucull" : (mode == 1 ? "retained-grid" : "retained-unpacked");
+        string modeTag = (mode == 2 ? "retained-gpucull" : (mode == 1 ? "retained-grid" : "retained-unpacked")) + (withShadows ? "+sh" : "");
         string budget120 = avgMs <= 8.33 ? "ok" : "OVER";
+        string shPart = withShadows ? (" | shVis=" + r.LastRetainedShadowVisibleInstances.ToString()) : "";
         Console.WriteLine("UniversalRaster [" + BackendName(r.ActiveBackend) + "] " + modeTag + " "
             + count.ToString() + "xCube @" + w.ToString() + "x" + h.ToString()
             + " | " + FmtMs(avgMs) + " ms/f (" + ((long)fps).ToString() + " FPS) | vis="
-            + r.LastRetainedVisibleInstances.ToString() + " | culled="
+            + r.LastRetainedVisibleInstances.ToString() + shPart + " | culled="
             + r.LastCulledMeshCount.ToString() + " | dc="
             + r.LastRetainedDrawCalls.ToString() + " | 120Hz=" + budget120);
 
@@ -423,12 +427,14 @@ public static class Program {
         BenchUniversalRetained(640, 360, 400, frames, forceSoft, vPtr, iPtr, texPtr);
         BenchUniversalRetained(1280, 720, 400, frames, forceSoft, vPtr, iPtr, texPtr);
         int worldSide = forceSoft ? 40 : 160;
-        BenchUniversalRetainedWorld(1280, 720, worldSide, 0, frames, forceSoft, vPtr, iPtr, texPtr);
-        BenchUniversalRetainedWorld(1280, 720, worldSide, 1, frames, forceSoft, vPtr, iPtr, texPtr);
-        BenchUniversalRetainedWorld(1280, 720, worldSide, 2, frames, forceSoft, vPtr, iPtr, texPtr);
+        BenchUniversalRetainedWorld(1280, 720, worldSide, 0, false, frames, forceSoft, vPtr, iPtr, texPtr);
+        BenchUniversalRetainedWorld(1280, 720, worldSide, 1, false, frames, forceSoft, vPtr, iPtr, texPtr);
+        BenchUniversalRetainedWorld(1280, 720, worldSide, 2, false, frames, forceSoft, vPtr, iPtr, texPtr);
         if (!forceSoft) {
-            BenchUniversalRetainedWorld(1280, 720, 320, 0, frames, forceSoft, vPtr, iPtr, texPtr);
-            BenchUniversalRetainedWorld(1280, 720, 320, 2, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorld(1280, 720, 320, 0, false, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorld(1280, 720, 320, 2, false, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorld(1280, 720, 320, 0, true, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorld(1280, 720, 320, 2, true, frames, forceSoft, vPtr, iPtr, texPtr);
         }
         BenchInstancedShadow(640, 360, 400, frames, forceSoft, vPtr, iPtr);
         BenchInstancedShadow(1280, 720, 400, frames, forceSoft, vPtr, iPtr);

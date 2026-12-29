@@ -71,6 +71,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     private int[] cullVisCap;
     private int lastGpuCullSlot = -1;
     private int lastGpuCullBatches;
+    private bool lastGpuCullHadShadow;
     private nint[] cbFence;
     private int cbIdx;
     private long readbackBuf;
@@ -813,6 +814,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         this.cullVisCap = new int[CbRing];
         this.lastGpuCullSlot = -1;
         this.lastGpuCullBatches = 0;
+        this.lastGpuCullHadShadow = false;
         this.cbFence = new nint[CbRing];
         this.cbIdx = 0;
         bool cbOk = true;
@@ -1576,7 +1578,20 @@ public sealed class MetalRasterPipeline3D : IDisposable {
 #endif
     }
 
-    // GPU-Driven Compute 视锥剔除 + Indirect Draw（全场景每批单次 Draw Call，静态与动态场景均适用，零 CPU 剔除循环）。
+    private static void WriteClipPlanes24FromColMajor(float[] vp16, nint dst24Floats) {
+        for (int col = 0; col < 4; col = col + 1) {
+            int i = col * 4;
+            float x = vp16[i]; float y = vp16[i + 1]; float z = vp16[i + 2]; float w = vp16[i + 3];
+            NativeMemory.At<float>(dst24Floats, (long)(0 + col))  = w + x;
+            NativeMemory.At<float>(dst24Floats, (long)(4 + col))  = w - x;
+            NativeMemory.At<float>(dst24Floats, (long)(8 + col))  = w + y;
+            NativeMemory.At<float>(dst24Floats, (long)(12 + col)) = w - y;
+            NativeMemory.At<float>(dst24Floats, (long)(16 + col)) = z;
+            NativeMemory.At<float>(dst24Floats, (long)(20 + col)) = w - z;
+        }
+    }
+
+    // GPU-Driven 双视锥（主相机 + 方向光正交阴影）Compute 视锥剔除 + Indirect Draw（每批 dc=1，静态与全动态均适用）。
     internal bool RenderRetainedBatchesGpuCulled(int batchCount, long[] instBufs, int[] instCounts,
                                                  long[] vbs, long[] ibs, int[] idxCounts,
                                                  long[] texs, long[] norms, long[] orms, bool[] shadowOk,
@@ -1590,11 +1605,14 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         int slot = this.cbIdx;
         this.WaitSlot(slot);
 
+        bool runShadow = frameLighting.ShadowsEnabled && this.shadowIndirectPso != (nint)0 && this.shadowPassDesc != (nint)0;
         int totalInst = 0;
         for (int b = 0; b < batchCount; b = b + 1) {
             if (instCounts[b] > 0) { totalInst = totalInst + instCounts[b]; }
         }
-        if (!this.EnsureGpuCullRing(slot, batchCount, totalInst)) { return false; }
+        int totalArgsSlots = runShadow ? (batchCount * 2) : batchCount;
+        int totalVisSlots = runShadow ? (totalInst * 2) : totalInst;
+        if (!this.EnsureGpuCullRing(slot, totalArgsSlots, totalVisSlots)) { return false; }
         nint argsObj = this.mtl.GetBufferObj(this.cullArgsRing[slot]);
         nint visObj = this.mtl.GetBufferObj(this.cullVisRing[slot]);
         if (argsObj == (nint)0 || visObj == (nint)0 || this.cullParamsScratch == (nint)0 || this.cullSizeScratch == (nint)0) { return false; }
@@ -1611,7 +1629,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         try {
             nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
             if (cb != (nint)0) {
-                // Pass 0: 单一 Compute Encoder 并行重置所有间接参数并执行 64 线程组本地压缩视锥剔除
+                // Pass 0: 单一 Compute Encoder 并行执行主相机视锥剔除（+ 开启阴影时追加方向光正交视锥独立剔除）
                 nint cenc = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
                 if (cenc != (nint)0) {
                     int visOff = 0;
@@ -1650,11 +1668,47 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                         NativeMemory.InvokeVoid(fnSend, cenc, selDispatchThreadgroups, this.cullSizeScratch + (nint)24, this.cullSizeScratch + (nint)48);
                         visOff = visOff + cnt;
                     }
+                    if (runShadow && this.lightVpScratch != null) {
+                        WriteClipPlanes24FromColMajor(this.lightVpScratch, this.cullParamsScratch);
+                        int sVisOff = totalInst;
+                        for (int b = 0; b < batchCount; b = b + 1) {
+                            int cnt = instCounts[b];
+                            if (cnt <= 0 || idxCounts[b] <= 0) { continue; }
+                            ulong visByteOff = (ulong)((long)sVisOff * 4L);
+                            sVisOff = sVisOff + cnt;
+                            ulong argsOff = (ulong)((long)(batchCount + b) * IndirectArgsStrideBytes);
+                            NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)cnt;
+                            NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)idxCounts[b];
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.resetComputePso);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, argsOff, 0UL);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch + (nint)128, 16UL, 1UL);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selDispatchThreadgroups, this.cullSizeScratch, this.cullSizeScratch);
+                            if (!shadowOk[b]) { continue; }
+                            nint instObj = this.mtl.GetBufferObj(instBufs[b]);
+                            if (instObj == (nint)0) { continue; }
+                            NativeMemory.At<float>(this.cullParamsScratch, 24L) = boundsCx[b];
+                            NativeMemory.At<float>(this.cullParamsScratch, 25L) = boundsCy[b];
+                            NativeMemory.At<float>(this.cullParamsScratch, 26L) = boundsCz[b];
+                            NativeMemory.At<float>(this.cullParamsScratch, 27L) = 0.0f;
+                            NativeMemory.At<float>(this.cullParamsScratch, 28L) = boundsEx[b];
+                            NativeMemory.At<float>(this.cullParamsScratch, 29L) = boundsEy[b];
+                            NativeMemory.At<float>(this.cullParamsScratch, 30L) = boundsEz[b];
+                            NativeMemory.At<float>(this.cullParamsScratch, 31L) = 0.0f;
+                            ulong groups = (ulong)((cnt + 63) / 64);
+                            NativeMemory.Write<ulong>(this.cullSizeScratch + (nint)24, groups);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.cullComputePso);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch, 144UL, 0UL);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, instObj, 0UL, 1UL);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, visObj, visByteOff, 2UL);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, argsOff, 3UL);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selDispatchThreadgroups, this.cullSizeScratch + (nint)24, this.cullSizeScratch + (nint)48);
+                        }
+                    }
                     NativeMemory.InvokeVoid(fnSend, cenc, selEndEncoding);
                 }
 
-                // Pass 1: 硬件阴影通道（Indirect Draw）
-                if (frameLighting.ShadowsEnabled && this.shadowIndirectPso != (nint)0 && this.shadowPassDesc != (nint)0) {
+                // Pass 1: 硬件阴影通道（使用独立方向光视锥剔除后的 Indirect Args + VisibleIndices）
+                if (runShadow) {
                     nint senc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.shadowPassDesc);
                     if (senc != (nint)0) {
                         NativeMemory.InvokeVoid(fnSend, senc, selSetPso, this.shadowIndirectPso);
@@ -1664,12 +1718,12 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                         nint sLastVb = (nint)0;
                         nint sLastInst = (nint)0;
                         bool sVisBound = false;
-                        int visOff = 0;
+                        int sVisOff = totalInst;
                         for (int b = 0; b < batchCount; b = b + 1) {
                             int cnt = instCounts[b];
                             if (cnt <= 0 || idxCounts[b] <= 0) { continue; }
-                            ulong visByteOff = (ulong)((long)visOff * 4L);
-                            visOff = visOff + cnt;
+                            ulong visByteOff = (ulong)((long)sVisOff * 4L);
+                            sVisOff = sVisOff + cnt;
                             if (!shadowOk[b]) { continue; }
                             nint vbObj = this.mtl.GetBufferObj(vbs[b]);
                             nint ibObj = this.mtl.GetBufferObj(ibs[b]);
@@ -1679,14 +1733,14 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                             if (instObj != sLastInst) { NativeMemory.InvokeVoid(fnSend, senc, selSetVb, instObj, 0UL, 1UL); sLastInst = instObj; }
                             if (!sVisBound) { NativeMemory.InvokeVoid(fnSend, senc, selSetVb, visObj, visByteOff, 3UL); sVisBound = true; }
                             else { NativeMemory.InvokeVoid(fnSend, senc, selSetVbOff, visByteOff, 3UL); }
-                            ulong argsOff = (ulong)((long)b * IndirectArgsStrideBytes);
+                            ulong argsOff = (ulong)((long)(batchCount + b) * IndirectArgsStrideBytes);
                             NativeMemory.InvokeVoid(fnSend, senc, selDrawIndexedIndirect, 3UL, 1UL, ibObj, 0UL, argsObj, argsOff);
                         }
                         NativeMemory.InvokeVoid(fnSend, senc, selEndEncoding);
                     }
                 }
 
-                // Pass 2: 主 PBR 通道（Indirect Draw）
+                // Pass 2: 主 PBR 通道（使用主相机视锥剔除后的 Indirect Args + VisibleIndices）
                 nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.passDesc);
                 if (enc != (nint)0) {
                     bool useBlend = (clearA < 0.999f) || this.alphaBlendingEnabled;
@@ -1734,6 +1788,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                     this.mtl.NoteSubmitted(cb);
                     this.lastGpuCullSlot = slot;
                     this.lastGpuCullBatches = batchCount;
+                    this.lastGpuCullHadShadow = runShadow;
                     this.cbIdx = (slot + 1) % CbRing;
                     ok = true;
                 }
@@ -1762,6 +1817,23 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         return sum;
 #else
         return -1;
+#endif
+    }
+
+    internal int ReadLastGpuCulledShadowVisibleTotal() {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || !this.lastGpuCullHadShadow || this.lastGpuCullSlot < 0 || this.lastGpuCullSlot >= CbRing || this.lastGpuCullBatches <= 0) { return 0; }
+        long h = this.cullArgsRing[this.lastGpuCullSlot];
+        if (h == 0L) { return 0; }
+        nint p = this.mtl.MappedPointerUnsynced(h);
+        if (p == (nint)0) { return 0; }
+        int sum = 0;
+        for (int b = 0; b < this.lastGpuCullBatches; b = b + 1) {
+            sum = sum + (int)NativeMemory.Read<uint>(p + (nint)((long)(this.lastGpuCullBatches + b) * IndirectArgsStrideBytes + 4L));
+        }
+        return sum;
+#else
+        return 0;
 #endif
     }
 
