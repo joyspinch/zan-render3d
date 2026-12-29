@@ -29,7 +29,7 @@ public sealed class VulkanRasterPipeline3D {
     public const int VertexStrideBytes = 48;
     public const long InstanceStrideBytes = 112L; // 7 x vec4 = 112B (Model64 + AlbedoRough16 + MetalExpNormAo16 + Extra16)
     private const long IndirectArgsStrideBytes = 64L;
-    private const long CullParamsStrideBytes = 144L; // 9 x vec4 = 144B (6 planes + center + extent + counts)
+    private const long CullParamsStrideBytes = 160L; // 10 x vec4 = 160B (6 planes + center/minDistSq + extent/maxDistSq + counts + camPos)
     private const int ShadowMapSize = 1024;
     private const long FrameUboBytes = 224L;
     private const uint VkFormatR8G8B8A8Unorm = 37u;
@@ -986,15 +986,19 @@ public sealed class VulkanRasterPipeline3D {
     public bool RenderRetainedBatchesGpuCulled(nint frameUniforms224, long[] instBufs, int[] instCounts,
                                                long[] vertexBufs, int[] vertexCounts,
                                                long[] indexBufs, int[] indexCounts,
-                                               long[] texHandles, long[] normTexHandles, long[] ormTexHandles,
+                                               long[] texHandles, long[] normTexHandles, long[] ormTexHandles, bool[] shadowOk,
                                                float[] boundsCx, float[] boundsCy, float[] boundsCz,
                                                float[] boundsEx, float[] boundsEy, float[] boundsEz,
+                                               float[] minDistSq, float[] maxDistSq,
                                                float[] frustumPlanes24, int batchCount,
                                                float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
         if (!this.SupportsGpuCulling || frameUniforms224 == (nint)0 || frustumPlanes24 == null || frustumPlanes24.Length < 24 || batchCount <= 0) {
             return false;
         }
         bool doShadow = NativeMemory.At<float>(frameUniforms224, 52L) > 0.5f && batchCount > 0;
+        float camX = NativeMemory.At<float>(frameUniforms224, 36L);
+        float camY = NativeMemory.At<float>(frameUniforms224, 37L);
+        float camZ = NativeMemory.At<float>(frameUniforms224, 38L);
         int totalInst = 0;
         for (int b = 0; b < batchCount; b = b + 1) {
             int cnt = instCounts[b];
@@ -1024,15 +1028,19 @@ public sealed class VulkanRasterPipeline3D {
             NativeMemory.At<float>(bp, 24L) = boundsCx[b];
             NativeMemory.At<float>(bp, 25L) = boundsCy[b];
             NativeMemory.At<float>(bp, 26L) = boundsCz[b];
-            NativeMemory.At<float>(bp, 27L) = 0.0f;
+            NativeMemory.At<float>(bp, 27L) = minDistSq != null ? minDistSq[b] : 0.0f;
             NativeMemory.At<float>(bp, 28L) = boundsEx[b];
             NativeMemory.At<float>(bp, 29L) = boundsEy[b];
             NativeMemory.At<float>(bp, 30L) = boundsEz[b];
-            NativeMemory.At<float>(bp, 31L) = 0.0f;
+            NativeMemory.At<float>(bp, 31L) = maxDistSq != null ? maxDistSq[b] : 1e30f;
             NativeMemory.At<uint>(bp, 32L) = (uint)cnt;
             NativeMemory.At<uint>(bp, 33L) = (uint)ic;
             NativeMemory.At<uint>(bp, 34L) = (uint)visCursor;
             NativeMemory.At<uint>(bp, 35L) = (uint)(b * 16);
+            NativeMemory.At<float>(bp, 36L) = camX;
+            NativeMemory.At<float>(bp, 37L) = camY;
+            NativeMemory.At<float>(bp, 38L) = camZ;
+            NativeMemory.At<float>(bp, 39L) = 0.0f;
 
             nint ap = argsPtr + (nint)((long)b * IndirectArgsStrideBytes);
             NativeMemory.At<uint>(ap, 0L) = (uint)ic;
@@ -1058,11 +1066,15 @@ public sealed class VulkanRasterPipeline3D {
                 NativeMemory.At<float>(bp, 28L) = boundsEx[b];
                 NativeMemory.At<float>(bp, 29L) = boundsEy[b];
                 NativeMemory.At<float>(bp, 30L) = boundsEz[b];
-                NativeMemory.At<float>(bp, 31L) = 0.0f;
+                NativeMemory.At<float>(bp, 31L) = 1e30f;
                 NativeMemory.At<uint>(bp, 32L) = (uint)cnt;
                 NativeMemory.At<uint>(bp, 33L) = (uint)ic;
                 NativeMemory.At<uint>(bp, 34L) = (uint)sVisCursor;
                 NativeMemory.At<uint>(bp, 35L) = (uint)(sb * 16);
+                NativeMemory.At<float>(bp, 36L) = camX;
+                NativeMemory.At<float>(bp, 37L) = camY;
+                NativeMemory.At<float>(bp, 38L) = camZ;
+                NativeMemory.At<float>(bp, 39L) = 0.0f;
 
                 nint ap = argsPtr + (nint)((long)sb * IndirectArgsStrideBytes);
                 NativeMemory.At<uint>(ap, 0L) = (uint)ic;
@@ -1116,7 +1128,7 @@ public sealed class VulkanRasterPipeline3D {
                 NativeMemory.Write<uint>(pcBuf, (uint)b);
                 NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.cullPipeLayout, 0x20u, 0u, 4u, pcBuf);
                 NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, groups, 1u, 1u);
-                if (doShadow) {
+                if (doShadow && (shadowOk == null || shadowOk[b])) {
                     NativeMemory.Write<uint>(pcBuf, (uint)(batchCount + b));
                     NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.cullPipeLayout, 0x20u, 0u, 4u, pcBuf);
                     NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, groups, 1u, 1u);
@@ -1135,7 +1147,7 @@ public sealed class VulkanRasterPipeline3D {
                 ulong sLastVb = 0UL; ulong sLastIb = 0UL;
                 long sLastV = 0L; long sLastI = 0L;
                 for (int b = 0; b < batchCount; b = b + 1) {
-                    if (instCounts[b] <= 0 || indexCounts[b] <= 0) { continue; }
+                    if (instCounts[b] <= 0 || indexCounts[b] <= 0 || (shadowOk != null && !shadowOk[b])) { continue; }
                     long ib = instBufs[b];
                     ulong dset = (sLastSet != 0UL && ib == sLastInst) ? sLastSet : this.ResolveIndirectDescSet(ib, 0L, 0L, 0L);
                     if (dset == 0UL) { continue; }

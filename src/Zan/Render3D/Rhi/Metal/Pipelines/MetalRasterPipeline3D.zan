@@ -514,6 +514,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  float4 boundsCenter;\n"
              + "  float4 boundsExtent;\n"
              + "  uint4 counts;\n"
+             + "  float4 camPos;\n"
              + "};\n"
              + "kernel void CSResetIndirect(device uint* args [[buffer(0)]],\n"
              + "                            constant uint4& counts [[buffer(1)]],\n"
@@ -549,6 +550,11 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "    for (int k = 0; k < 6; ++k) {\n"
              + "      float4 pl = p.planes[k];\n"
              + "      if (dot(pl.xyz, wc) + dot(abs(pl.xyz), we) + pl.w < 0.0) { vis = false; break; }\n"
+             + "    }\n"
+             + "    if (vis) {\n"
+             + "      float3 dv = wc - p.camPos.xyz;\n"
+             + "      float d2 = dot(dv, dv);\n"
+             + "      if (d2 < p.boundsCenter.w || d2 >= p.boundsExtent.w) { vis = false; }\n"
              + "    }\n"
              + "  }\n"
              + "  uint localSlot = 0u;\n"
@@ -1597,6 +1603,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                                                  long[] texs, long[] norms, long[] orms, bool[] shadowOk,
                                                  float[] boundsCx, float[] boundsCy, float[] boundsCz,
                                                  float[] boundsEx, float[] boundsEy, float[] boundsEz,
+                                                 float[] minDistSq, float[] maxDistSq,
                                                  float[] frustumPlanes24,
                                                  MetalRasterLighting3D frameLighting,
                                                  float clearR, float clearG, float clearB, float clearA = 1.0f) {
@@ -1623,6 +1630,10 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         for (int p = 0; p < 24; p = p + 1) {
             NativeMemory.At<float>(this.cullParamsScratch, (long)p) = frustumPlanes24[p];
         }
+        NativeMemory.At<float>(this.cullParamsScratch, 36L) = frameLighting.CamPosX;
+        NativeMemory.At<float>(this.cullParamsScratch, 37L) = frameLighting.CamPosY;
+        NativeMemory.At<float>(this.cullParamsScratch, 38L) = frameLighting.CamPosZ;
+        NativeMemory.At<float>(this.cullParamsScratch, 39L) = 0.0f;
 
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
         bool ok = false;
@@ -1643,11 +1654,11 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                         NativeMemory.At<float>(this.cullParamsScratch, 24L) = boundsCx[b];
                         NativeMemory.At<float>(this.cullParamsScratch, 25L) = boundsCy[b];
                         NativeMemory.At<float>(this.cullParamsScratch, 26L) = boundsCz[b];
-                        NativeMemory.At<float>(this.cullParamsScratch, 27L) = 0.0f;
+                        NativeMemory.At<float>(this.cullParamsScratch, 27L) = minDistSq != null ? minDistSq[b] : 0.0f;
                         NativeMemory.At<float>(this.cullParamsScratch, 28L) = boundsEx[b];
                         NativeMemory.At<float>(this.cullParamsScratch, 29L) = boundsEy[b];
                         NativeMemory.At<float>(this.cullParamsScratch, 30L) = boundsEz[b];
-                        NativeMemory.At<float>(this.cullParamsScratch, 31L) = 0.0f;
+                        NativeMemory.At<float>(this.cullParamsScratch, 31L) = maxDistSq != null ? maxDistSq[b] : 1e30f;
                         NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)cnt;
                         NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)idxCounts[b];
                         NativeMemory.At<uint>(this.cullParamsScratch, 34L) = 0u;
@@ -1661,7 +1672,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                         ulong groups = (ulong)((cnt + 63) / 64);
                         NativeMemory.Write<ulong>(this.cullSizeScratch + (nint)24, groups);
                         NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.cullComputePso);
-                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch, 144UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch, 160UL, 0UL);
                         NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, instObj, 0UL, 1UL);
                         NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, visObj, visByteOff, 2UL);
                         NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, argsOff, 3UL);
@@ -1693,11 +1704,11 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                             NativeMemory.At<float>(this.cullParamsScratch, 28L) = boundsEx[b];
                             NativeMemory.At<float>(this.cullParamsScratch, 29L) = boundsEy[b];
                             NativeMemory.At<float>(this.cullParamsScratch, 30L) = boundsEz[b];
-                            NativeMemory.At<float>(this.cullParamsScratch, 31L) = 0.0f;
+                            NativeMemory.At<float>(this.cullParamsScratch, 31L) = 1e30f;
                             ulong groups = (ulong)((cnt + 63) / 64);
                             NativeMemory.Write<ulong>(this.cullSizeScratch + (nint)24, groups);
                             NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.cullComputePso);
-                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch, 144UL, 0UL);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch, 160UL, 0UL);
                             NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, instObj, 0UL, 1UL);
                             NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, visObj, visByteOff, 2UL);
                             NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, argsOff, 3UL);

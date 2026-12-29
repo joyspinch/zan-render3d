@@ -1726,6 +1726,7 @@ public static class VulkanPbrShaders3D {
         uint cU7 = b.NewId(); b.Emit4(43, tU32, cU7, 7u);
         uint cU8 = b.NewId(); b.Emit4(43, tU32, cU8, 8u);
         uint cU9 = b.NewId(); b.Emit4(43, tU32, cU9, 9u);
+        uint cU10 = b.NewId(); b.Emit4(43, tU32, cU10, 10u);
         uint cNegEps = b.FloatConst(tF32, -0.001f);
 
         // Variables
@@ -1744,7 +1745,7 @@ public static class VulkanPbrShaders3D {
         uint gid = b.NewId(); b.Emit4(61, tU32, gid, pGidX);
         uint pBatch = b.NewId(); b.Emit5(65, pPcU32, pBatch, vPc, cI0);
         uint batchIdx = b.NewId(); b.Emit4(61, tU32, batchIdx, pBatch);
-        uint paramBase = b.BinOp(132, tU32, batchIdx, cU9);
+        uint paramBase = b.BinOp(132, tU32, batchIdx, cU10);
 
         // counts vec4 at [paramBase + 8]: (instanceCount, indexCount, visBase, argsBaseU32)
         uint pCntIdx = b.BinOp(128, tU32, paramBase, cU8);
@@ -1761,13 +1762,18 @@ public static class VulkanPbrShaders3D {
         b.Emit4(250, inRange, lblWork, lblEnd);
         b.Emit2(248, lblWork);
 
-        // Load bounds center [paramBase+6] and extent [paramBase+7]
+        // Load bounds center [paramBase+6] (w=minDistSq), extent [paramBase+7] (w=maxDistSq), camPos [paramBase+9]
         uint pBc = b.NewId(); b.Emit6(65, pElemV4, pBc, vParams, cI0, b.BinOp(128, tU32, paramBase, cU6));
         uint bcV = b.NewId(); b.Emit4(61, tV4, bcV, pBc);
         uint pBe = b.NewId(); b.Emit6(65, pElemV4, pBe, vParams, cI0, b.BinOp(128, tU32, paramBase, cU7));
         uint beV = b.NewId(); b.Emit4(61, tV4, beV, pBe);
+        uint pCam = b.NewId(); b.Emit6(65, pElemV4, pCam, vParams, cI0, b.BinOp(128, tU32, paramBase, cU9));
+        uint camV = b.NewId(); b.Emit4(61, tV4, camV, pCam);
+        uint camPos = b.SwizzleXyz(tV3, camV);
         uint cx = b.Extract(tF32, bcV, 0u); uint cy = b.Extract(tF32, bcV, 1u); uint cz = b.Extract(tF32, bcV, 2u);
+        uint minDistSq = b.Extract(tF32, bcV, 3u);
         uint ex = b.Extract(tF32, beV, 0u); uint ey = b.Extract(tF32, beV, 1u); uint ez = b.Extract(tF32, beV, 2u);
+        uint maxDistSq = b.Extract(tF32, beV, 3u);
 
         // Load model matrix columns c0..c3 from Instances[gid * 7 + 0..3]
         uint iBase = b.BinOp(132, tU32, gid, cU7);
@@ -1807,6 +1813,13 @@ public static class VulkanPbrShaders3D {
             uint passP = b.BinOp(190, tBool, b.BinOp(129, tF32, d, r), cNegEps); // d + r >= -0.001
             visCond = p == 0 ? passP : b.BinOp(167, tBool, visCond, passP);
         }
+
+        // Distance-band LOD culling: minDistSq <= dot(wc - camPos, wc - camPos) < maxDistSq
+        uint dv = b.BinOp(131, tV3, wc, camPos);
+        uint distSq = b.BinOp(148, tF32, dv, dv);
+        uint passMin = b.BinOp(190, tBool, distSq, minDistSq);
+        uint passMax = b.BinOp(184, tBool, distSq, maxDistSq);
+        visCond = b.BinOp(167, tBool, visCond, b.BinOp(167, tBool, passMin, passMax));
 
         uint lblEmit = b.NewId();
         uint lblDoneEmit = b.NewId();

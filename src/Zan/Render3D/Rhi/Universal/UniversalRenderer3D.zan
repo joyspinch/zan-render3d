@@ -124,6 +124,10 @@ internal sealed class UniversalRetainedBatch3D {
     public nint MappedPtr;
     public nint OwnedNativePtr;
     public UniversalStaticGrid3D SpatialGrid;
+    public long Lod1MeshHandle;
+    public float Lod1StartDist;
+    public long Lod2MeshHandle;
+    public float Lod2StartDist;
 }
 
 public sealed class UniversalRenderer3D : IDisposable {
@@ -183,6 +187,8 @@ public sealed class UniversalRenderer3D : IDisposable {
     private float[] batchEx;
     private float[] batchEy;
     private float[] batchEz;
+    private float[] batchMinDistSq;
+    private float[] batchMaxDistSq;
     private nint frameUniformScratch;
     private float[] shadowLightVpScratch;
 #if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
@@ -969,6 +975,8 @@ public sealed class UniversalRenderer3D : IDisposable {
         float[] nEx = new float[nextCap];
         float[] nEy = new float[nextCap];
         float[] nEz = new float[nextCap];
+        float[] nMinD2 = new float[nextCap];
+        float[] nMaxD2 = new float[nextCap];
         for (int i = 0; i < this.batchCap; i = i + 1) {
             nStart[i] = this.batchStart[i];
             nCount[i] = this.batchCount[i];
@@ -987,6 +995,8 @@ public sealed class UniversalRenderer3D : IDisposable {
             nEx[i] = this.batchEx[i];
             nEy[i] = this.batchEy[i];
             nEz[i] = this.batchEz[i];
+            nMinD2[i] = this.batchMinDistSq[i];
+            nMaxD2[i] = this.batchMaxDistSq[i];
         }
         this.batchStart = nStart;
         this.batchCount = nCount;
@@ -1005,6 +1015,8 @@ public sealed class UniversalRenderer3D : IDisposable {
         this.batchEx = nEx;
         this.batchEy = nEy;
         this.batchEz = nEz;
+        this.batchMinDistSq = nMinD2;
+        this.batchMaxDistSq = nMaxD2;
         this.batchCap = nextCap;
     }
 
@@ -1863,6 +1875,32 @@ public sealed class UniversalRenderer3D : IDisposable {
         return this.RenderRetainedBatchesGpuCulled(this.singleRetainedBatch, 1, l, clearR, clearG, clearB, copyToReadback, clearA);
     }
 
+    // 为常驻实例批绑定最多 3 级距离分段 LOD 网格（LOD0 = 创建批时的主网格，LOD1 >= lod1StartDist，LOD2 >= lod2StartDist）。
+    // 在 GPU-Driven 间接绘制路径下由 Compute Shader 按距离自动分流，阴影通道仅以最粗 LOD 网格投射一次。
+    public bool SetRetainedBatchLods(long batchHandle, long lod1MeshHandle, float lod1StartDist,
+                                     long lod2MeshHandle = 0L, float lod2StartDist = 0.0f) {
+        if (!this.ready || this.retainedBatches == null) { return false; }
+        UniversalRetainedBatch3D b = null;
+        if (!this.retainedBatches.TryGetValue(batchHandle, out b) || b == null) { return false; }
+        if (lod1MeshHandle > 0L && lod1StartDist > 0.0f && this.ResolveMesh(lod1MeshHandle) != null) {
+            b.Lod1MeshHandle = lod1MeshHandle;
+            b.Lod1StartDist = lod1StartDist;
+            if (lod2MeshHandle > 0L && lod2StartDist > lod1StartDist && this.ResolveMesh(lod2MeshHandle) != null) {
+                b.Lod2MeshHandle = lod2MeshHandle;
+                b.Lod2StartDist = lod2StartDist;
+            } else {
+                b.Lod2MeshHandle = 0L;
+                b.Lod2StartDist = 0.0f;
+            }
+        } else {
+            b.Lod1MeshHandle = 0L;
+            b.Lod1StartDist = 0.0f;
+            b.Lod2MeshHandle = 0L;
+            b.Lod2StartDist = 0.0f;
+        }
+        return true;
+    }
+
     private int PrepareRetainedGpuCullBatches(long[] batchHandles, int batchCount, out int outTotalInstances) {
         this.EnsureBatchCap(batchCount > 0 ? batchCount : 1);
         int active = 0;
@@ -1871,8 +1909,24 @@ public sealed class UniversalRenderer3D : IDisposable {
             UniversalRetainedBatch3D b = null;
             if (this.retainedBatches == null || !this.retainedBatches.TryGetValue(batchHandles[i], out b) || b == null) { continue; }
             if (b.InstanceCount <= 0 || b.GpuInstBuf == 0L || b.IndexCount <= 0) { continue; }
-            this.EnsureBatchCap(active + 1);
-            UniversalMeshEntry3D e = this.ResolveMesh(b.MeshHandle);
+            UniversalMeshEntry3D e0 = this.ResolveMesh(b.MeshHandle);
+            float cx = 0.0f; float cy = 0.0f; float cz = 0.0f;
+            float ex = 1e6f; float ey = 1e6f; float ez = 1e6f;
+            if (e0 != null && e0.hasBounds) {
+                cx = e0.cx; cy = e0.cy; cz = e0.cz;
+                ex = e0.ex; ey = e0.ey; ez = e0.ez;
+            }
+            UniversalMeshEntry3D e1 = (b.Lod1MeshHandle > 0L && b.Lod1StartDist > 0.0f) ? this.ResolveMesh(b.Lod1MeshHandle) : null;
+            if (e1 != null && (e1.GpuVb == 0L || e1.GpuIb == 0L || e1.IndexCount <= 0)) { e1 = null; }
+            UniversalMeshEntry3D e2 = (e1 != null && b.Lod2MeshHandle > 0L && b.Lod2StartDist > b.Lod1StartDist) ? this.ResolveMesh(b.Lod2MeshHandle) : null;
+            if (e2 != null && (e2.GpuVb == 0L || e2.GpuIb == 0L || e2.IndexCount <= 0)) { e2 = null; }
+
+            int lodCount = e1 == null ? 1 : (e2 == null ? 2 : 3);
+            this.EnsureBatchCap(active + lodCount);
+            float d1Sq = e1 != null ? (b.Lod1StartDist * b.Lod1StartDist) : 1e30f;
+            float d2Sq = e2 != null ? (b.Lod2StartDist * b.Lod2StartDist) : 1e30f;
+
+            // LOD0: [0, d1Sq)
             this.batchInstBuf[active] = b.GpuInstBuf;
             this.batchStart[active] = 0;
             this.batchCount[active] = b.InstanceCount;
@@ -1883,23 +1937,59 @@ public sealed class UniversalRenderer3D : IDisposable {
             this.batchTex[active] = b.TextureHandle;
             this.batchNorm[active] = b.NormalTextureHandle;
             this.batchOrm[active] = b.OrmTextureHandle;
-            this.batchShadowOk[active] = b.ShadowCaster;
-            if (e != null && e.hasBounds) {
-                this.batchCx[active] = e.cx; this.batchCy[active] = e.cy; this.batchCz[active] = e.cz;
-                this.batchEx[active] = e.ex; this.batchEy[active] = e.ey; this.batchEz[active] = e.ez;
-            } else {
-                this.batchCx[active] = 0.0f; this.batchCy[active] = 0.0f; this.batchCz[active] = 0.0f;
-                this.batchEx[active] = 1e6f; this.batchEy[active] = 1e6f; this.batchEz[active] = 1e6f;
+            this.batchShadowOk[active] = lodCount == 1 ? b.ShadowCaster : false;
+            this.batchCx[active] = cx; this.batchCy[active] = cy; this.batchCz[active] = cz;
+            this.batchEx[active] = ex; this.batchEy[active] = ey; this.batchEz[active] = ez;
+            this.batchMinDistSq[active] = 0.0f;
+            this.batchMaxDistSq[active] = d1Sq;
+            active = active + 1;
+
+            if (e1 != null) {
+                // LOD1: [d1Sq, d2Sq)
+                this.batchInstBuf[active] = b.GpuInstBuf;
+                this.batchStart[active] = 0;
+                this.batchCount[active] = b.InstanceCount;
+                this.batchVb[active] = e1.GpuVb;
+                this.batchVc[active] = e1.VertexCount;
+                this.batchIb[active] = e1.GpuIb;
+                this.batchIdxCnt[active] = e1.IndexCount;
+                this.batchTex[active] = b.TextureHandle;
+                this.batchNorm[active] = b.NormalTextureHandle;
+                this.batchOrm[active] = b.OrmTextureHandle;
+                this.batchShadowOk[active] = lodCount == 2 ? b.ShadowCaster : false;
+                this.batchCx[active] = cx; this.batchCy[active] = cy; this.batchCz[active] = cz;
+                this.batchEx[active] = ex; this.batchEy[active] = ey; this.batchEz[active] = ez;
+                this.batchMinDistSq[active] = d1Sq;
+                this.batchMaxDistSq[active] = d2Sq;
+                active = active + 1;
+            }
+            if (e2 != null) {
+                // LOD2: [d2Sq, 1e30f)
+                this.batchInstBuf[active] = b.GpuInstBuf;
+                this.batchStart[active] = 0;
+                this.batchCount[active] = b.InstanceCount;
+                this.batchVb[active] = e2.GpuVb;
+                this.batchVc[active] = e2.VertexCount;
+                this.batchIb[active] = e2.GpuIb;
+                this.batchIdxCnt[active] = e2.IndexCount;
+                this.batchTex[active] = b.TextureHandle;
+                this.batchNorm[active] = b.NormalTextureHandle;
+                this.batchOrm[active] = b.OrmTextureHandle;
+                this.batchShadowOk[active] = b.ShadowCaster;
+                this.batchCx[active] = cx; this.batchCy[active] = cy; this.batchCz[active] = cz;
+                this.batchEx[active] = ex; this.batchEy[active] = ey; this.batchEz[active] = ez;
+                this.batchMinDistSq[active] = d2Sq;
+                this.batchMaxDistSq[active] = 1e30f;
+                active = active + 1;
             }
             totalInst = totalInst + b.InstanceCount;
-            active = active + 1;
         }
         outTotalInstances = totalInst;
         this.lastRetainedDrawCalls = active;
         return active;
     }
 
-    // GPU-Driven Compute 视锥剔除 + 间接绘制（Metal / D3D12 / Vulkan 1:1 原生 dc=1/批，静态与全动态场景均适用）。
+    // GPU-Driven Compute 视锥剔除 + 距离分段多级 LOD + 间接绘制（Metal / D3D12 / Vulkan 1:1 原生实现）。
     public bool RenderRetainedBatchesGpuCulled(long[] batchHandles, int batchCount, UniversalLighting3D l,
                                                float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
         if (!this.ready || batchHandles == null || batchCount < 0 || batchCount > batchHandles.Length ||
@@ -1929,6 +2019,7 @@ public sealed class UniversalRenderer3D : IDisposable {
                 this.batchTex, this.batchNorm, this.batchOrm, this.batchShadowOk,
                 this.batchCx, this.batchCy, this.batchCz,
                 this.batchEx, this.batchEy, this.batchEz,
+                this.batchMinDistSq, this.batchMaxDistSq,
                 this.clipPlanes, fl, clearR, clearG, clearB, clearA);
             fl.ViewProjColMajor = null;
             if (ok && copyToReadback) {
@@ -1948,9 +2039,10 @@ public sealed class UniversalRenderer3D : IDisposable {
             bool ok = this.d3dPipe.RenderRetainedBatchesGpuCulled(fu,
                 this.batchInstBuf, this.batchCount,
                 this.batchVb, this.batchVc, this.batchIb, this.batchIdxCnt,
-                this.batchTex, this.batchNorm, this.batchOrm,
+                this.batchTex, this.batchNorm, this.batchOrm, this.batchShadowOk,
                 this.batchCx, this.batchCy, this.batchCz,
                 this.batchEx, this.batchEy, this.batchEz,
+                this.batchMinDistSq, this.batchMaxDistSq,
                 this.clipPlanes, active,
                 clearR, clearG, clearB, copyToReadback, clearA);
             if (ok && copyToReadback) {
@@ -1969,9 +2061,10 @@ public sealed class UniversalRenderer3D : IDisposable {
             bool ok = this.vkPipe.RenderRetainedBatchesGpuCulled(fu,
                 this.batchInstBuf, this.batchCount,
                 this.batchVb, this.batchVc, this.batchIb, this.batchIdxCnt,
-                this.batchTex, this.batchNorm, this.batchOrm,
+                this.batchTex, this.batchNorm, this.batchOrm, this.batchShadowOk,
                 this.batchCx, this.batchCy, this.batchCz,
                 this.batchEx, this.batchEy, this.batchEz,
+                this.batchMinDistSq, this.batchMaxDistSq,
                 this.clipPlanes, active,
                 clearR, clearG, clearB, copyToReadback, clearA);
             if (ok && copyToReadback) {
