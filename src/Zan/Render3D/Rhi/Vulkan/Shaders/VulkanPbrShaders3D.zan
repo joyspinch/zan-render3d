@@ -2448,17 +2448,22 @@ public static class VulkanPbrShaders3D {
         uint tArrV4 = b.NewId(); uint tSsboV4 = b.NewId(); uint pSsboV4 = b.NewId(); uint pElemV4 = b.NewId();
         uint tArrU32 = b.NewId(); uint tSsboU32 = b.NewId(); uint pSsboU32 = b.NewId(); uint pElemU32 = b.NewId();
         uint tArrF32 = b.NewId(); uint tSsboF32 = b.NewId(); uint pSsboF32 = b.NewId(); uint pElemF32 = b.NewId();
-        uint vGid = b.NewId(); uint vPc = b.NewId();
+        uint tArrWgV4 = b.NewId(); uint pWgArrV4 = b.NewId(); uint pWgV4 = b.NewId();
+        uint tArrWgU32 = b.NewId(); uint pWgArrU32 = b.NewId(); uint pWgU32 = b.NewId();
+        uint pFnBool = b.NewId(); uint pFnU32 = b.NewId(); uint pFnV4 = b.NewId();
+        uint vGid = b.NewId(); uint vLid = b.NewId(); uint vPc = b.NewId();
         uint vParams = b.NewId(); uint vInst = b.NewId(); uint vVis = b.NewId(); uint vArgs = b.NewId(); uint vHiz = b.NewId(); uint vDescs = b.NewId();
+        uint vTgBc = b.NewId(); uint vTgBe = b.NewId(); uint vTgVisBase = b.NewId(); uint vTgCount = b.NewId(); uint vTgBase = b.NewId();
 
         b.Emit2(17, 1u); // Shader
         b.Emit6(11, extGlsl, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0u); // GLSL.std.450
         b.Emit3(14, 0u, 1u); // Logical GLSL450
-        b.Emit6(15, 5u, fnMain, 0x6E69616Du, 0u, vGid); // GLCompute
+        b.Emit7(15, 5u, fnMain, 0x6E69616Du, 0u, vGid, vLid); // GLCompute
         b.Emit6(16, fnMain, 17u, 64u, 1u, 1u); // LocalSize 64 1 1
 
         // Decorations
         b.Emit4(71, vGid, 11u, 28u); // BuiltIn GlobalInvocationId
+        b.Emit4(71, vLid, 11u, 27u); // BuiltIn LocalInvocationId
         b.Emit5(72, tPc, 0u, 35u, 0u);
         b.Emit3(71, tPc, 2u); // Block
         b.Emit4(71, tArrV4, 6u, 16u);
@@ -2504,8 +2509,12 @@ public static class VulkanPbrShaders3D {
         b.Emit3(30, tSsboF32, tArrF32);
         b.Emit4(32, pSsboF32, 2u, tSsboF32);
         b.Emit4(32, pElemF32, 2u, tF32);
+        b.Emit4(32, pFnBool, 7u, tBool);
+        b.Emit4(32, pFnU32, 7u, tU32);
+        b.Emit4(32, pFnV4, 7u, tV4);
 
         // Constants
+        uint cTrue = b.NewId(); b.Emit3(41, tBool, cTrue);
         uint cFalse = b.NewId(); b.Emit3(42, tBool, cFalse);
         uint cI0 = b.NewId(); b.Emit4(43, tI32, cI0, 0u);
         uint cU0 = b.NewId(); b.Emit4(43, tU32, cU0, 0u);
@@ -2524,8 +2533,10 @@ public static class VulkanPbrShaders3D {
         uint cU14 = b.NewId(); b.Emit4(43, tU32, cU14, 14u);
         uint cU15 = b.NewId(); b.Emit4(43, tU32, cU15, 15u);
         uint cU16 = b.NewId(); b.Emit4(43, tU32, cU16, 16u);
+        uint cU64 = b.NewId(); b.Emit4(43, tU32, cU64, 64u);
         uint cU128 = b.NewId(); b.Emit4(43, tU32, cU128, 128u);
         uint cU256 = b.NewId(); b.Emit4(43, tU32, cU256, 256u);
+        uint cU264 = b.NewId(); b.Emit4(43, tU32, cU264, 264u); // AcquireRelease|WorkgroupMemory
         uint[] cMipOff = new uint[9];
         uint[] mipOffVals = new uint[] { 0u, 32768u, 40960u, 43008u, 43520u, 43648u, 43680u, 43688u, 43690u };
         for (int mi = 0; mi < 9; mi = mi + 1) {
@@ -2536,11 +2547,19 @@ public static class VulkanPbrShaders3D {
         uint cF05 = b.FloatConst(tF32, 0.5f);
         uint cF1 = b.FloatConst(tF32, 1.0f);
         uint cEps = b.FloatConst(tF32, 0.001f);
-        uint cNegEps = b.FloatConst(tF32, -0.001f);
         uint cBias = b.FloatConst(tF32, 0.0005f);
+
+        // Workgroup array types (64 elements, ~2.8 KB shared memory)
+        b.Emit4(28, tArrWgV4, tV4, cU64);
+        b.Emit4(32, pWgArrV4, 4u, tArrWgV4);
+        b.Emit4(32, pWgV4, 4u, tV4);
+        b.Emit4(28, tArrWgU32, tU32, cU64);
+        b.Emit4(32, pWgArrU32, 4u, tArrWgU32);
+        b.Emit4(32, pWgU32, 4u, tU32);
 
         // Variables
         b.Emit4(59, pInUV3, vGid, 1u);
+        b.Emit4(59, pInUV3, vLid, 1u);
         b.Emit4(59, pPc, vPc, 9u);
         b.Emit4(59, pSsboV4, vParams, 2u);
         b.Emit4(59, pSsboV4, vInst, 2u);
@@ -2548,13 +2567,28 @@ public static class VulkanPbrShaders3D {
         b.Emit4(59, pSsboU32, vArgs, 2u);
         b.Emit4(59, pSsboF32, vHiz, 2u);
         b.Emit4(59, pSsboV4, vDescs, 2u);
+        b.Emit4(59, pWgArrV4, vTgBc, 4u);
+        b.Emit4(59, pWgArrV4, vTgBe, 4u);
+        b.Emit4(59, pWgArrU32, vTgVisBase, 4u);
+        b.Emit4(59, pWgArrU32, vTgCount, 4u);
+        b.Emit4(59, pWgArrU32, vTgBase, 4u);
 
         // main()
         b.Emit5(54, tVoid, fnMain, 0u, tFn);
         b.Emit2(248, b.NewId());
 
+        // Function-scope locals (must be at start of entry block)
+        uint varVis = b.NewId();       b.Emit4(59, pFnBool, varVis, 7u);
+        uint varMeshIdx = b.NewId();   b.Emit4(59, pFnU32, varMeshIdx, 7u);
+        uint varDescVis = b.NewId();   b.Emit4(59, pFnU32, varDescVis, 7u);
+        uint varLocalSlot = b.NewId(); b.Emit4(59, pFnU32, varLocalSlot, 7u);
+        uint varBc = b.NewId();        b.Emit4(59, pFnV4, varBc, 7u);
+        uint varBe = b.NewId();        b.Emit4(59, pFnV4, varBe, 7u);
+
         uint pGidX = b.NewId(); b.Emit5(65, pInU32, pGidX, vGid, cU0);
         uint gid = b.NewId(); b.Emit4(61, tU32, gid, pGidX);
+        uint pLidX = b.NewId(); b.Emit5(65, pInU32, pLidX, vLid, cU0);
+        uint lid = b.NewId(); b.Emit4(61, tU32, lid, pLidX);
         uint pPass = b.NewId(); b.Emit5(65, pPcU32, pPass, vPc, cI0);
         uint passIdx = b.NewId(); b.Emit4(61, tU32, passIdx, pPass);
         uint paramBase = b.BinOp(132, tU32, passIdx, cU15);
@@ -2568,11 +2602,48 @@ public static class VulkanPbrShaders3D {
         uint passVisBase = b.NewId(); b.Emit4(124, tU32, passVisBase, b.Extract(tF32, cntV, 2u));
         uint passArgsBase = b.NewId(); b.Emit4(124, tU32, passArgsBase, b.Extract(tF32, cntV, 3u));
 
+        // Uniform fastTg = (meshCount <= 64u): preload meshDescs into Workgroup shared memory
+        uint fastTg = b.BinOp(179, tBool, meshCount, cU64); // OpULessThanEqual
+        uint lblPreload = b.NewId();
+        uint lblAfterPreload = b.NewId();
+        b.Emit3(247, lblAfterPreload, 0u);
+        b.Emit4(250, fastTg, lblPreload, lblAfterPreload);
+        b.Emit2(248, lblPreload);
+        uint pTgCntInit = b.NewId(); b.Emit5(65, pWgU32, pTgCntInit, vTgCount, lid);
+        b.Emit3(62, pTgCntInit, cU0);
+        uint lidInMesh = b.BinOp(177, tBool, lid, meshCount);
+        uint lblLoadDesc = b.NewId();
+        uint lblAfterLoadDesc = b.NewId();
+        b.Emit3(247, lblAfterLoadDesc, 0u);
+        b.Emit4(250, lidInMesh, lblLoadDesc, lblAfterLoadDesc);
+        b.Emit2(248, lblLoadDesc);
+        uint ldBase = b.BinOp(132, tU32, lid, cU3);
+        uint pLdBc = b.NewId(); b.Emit6(65, pElemV4, pLdBc, vDescs, cI0, ldBase);
+        uint ldBcV = b.NewId(); b.Emit4(61, tV4, ldBcV, pLdBc);
+        uint pLdBe = b.NewId(); b.Emit6(65, pElemV4, pLdBe, vDescs, cI0, b.BinOp(128, tU32, ldBase, cU1));
+        uint ldBeV = b.NewId(); b.Emit4(61, tV4, ldBeV, pLdBe);
+        uint pLdDm = b.NewId(); b.Emit6(65, pElemV4, pLdDm, vDescs, cI0, b.BinOp(128, tU32, ldBase, cU2));
+        uint ldDmV = b.NewId(); b.Emit4(61, tV4, ldDmV, pLdDm);
+        uint ldVisB = b.NewId(); b.Emit4(124, tU32, ldVisB, b.Extract(tF32, ldDmV, 0u));
+        uint pStBc = b.NewId(); b.Emit5(65, pWgV4, pStBc, vTgBc, lid); b.Emit3(62, pStBc, ldBcV);
+        uint pStBe = b.NewId(); b.Emit5(65, pWgV4, pStBe, vTgBe, lid); b.Emit3(62, pStBe, ldBeV);
+        uint pStVb = b.NewId(); b.Emit5(65, pWgU32, pStVb, vTgVisBase, lid); b.Emit3(62, pStVb, ldVisB);
+        b.Emit2(249, lblAfterLoadDesc);
+        b.Emit2(248, lblAfterLoadDesc);
+        b.Emit4(224, cU2, cU2, cU264); // OpControlBarrier(Workgroup, Workgroup, AcquireRelease|WorkgroupMemory)
+        b.Emit2(249, lblAfterPreload);
+        b.Emit2(248, lblAfterPreload);
+
+        b.Emit3(62, varVis, cFalse);
+        b.Emit3(62, varMeshIdx, cU0);
+        b.Emit3(62, varDescVis, cU0);
+        b.Emit3(62, varLocalSlot, cU0);
+
         uint inRange = b.BinOp(177, tBool, gid, instCount); // OpULessThan
         uint lblWork = b.NewId();
-        uint lblEnd = b.NewId();
-        b.Emit3(247, lblEnd, 0u);
-        b.Emit4(250, inRange, lblWork, lblEnd);
+        uint lblAfterCull = b.NewId();
+        b.Emit3(247, lblAfterCull, 0u);
+        b.Emit4(250, inRange, lblWork, lblAfterCull);
         b.Emit2(248, lblWork);
 
         // Read uExtra = Instances[gid*7 + 6], meshIdx = bitcast<u32>(uExtra.y)
@@ -2588,16 +2659,42 @@ public static class VulkanPbrShaders3D {
         b.Emit4(250, validMesh, lblMeshOk, lblMeshDone);
         b.Emit2(248, lblMeshOk);
 
-        // Load meshDescs[meshIdx*3 + 0..2]: boundsCenter, boundsExtent, drawMeta(.x = descVisBase)
+        b.Emit3(62, varMeshIdx, meshIdx);
+
+        // Load boundsCenter, boundsExtent, descVisBase (from Workgroup cache when fastTg, else SSBO)
+        uint lblDescWg = b.NewId();
+        uint lblDescGb = b.NewId();
+        uint lblDescDone = b.NewId();
+        b.Emit3(247, lblDescDone, 0u);
+        b.Emit4(250, fastTg, lblDescWg, lblDescGb);
+        b.Emit2(248, lblDescWg);
+        uint pWgBcR = b.NewId(); b.Emit5(65, pWgV4, pWgBcR, vTgBc, meshIdx);
+        uint wgBcV = b.NewId(); b.Emit4(61, tV4, wgBcV, pWgBcR);
+        uint pWgBeR = b.NewId(); b.Emit5(65, pWgV4, pWgBeR, vTgBe, meshIdx);
+        uint wgBeV = b.NewId(); b.Emit4(61, tV4, wgBeV, pWgBeR);
+        uint pWgVbR = b.NewId(); b.Emit5(65, pWgU32, pWgVbR, vTgVisBase, meshIdx);
+        uint wgVbV = b.NewId(); b.Emit4(61, tU32, wgVbV, pWgVbR);
+        b.Emit3(62, varBc, wgBcV);
+        b.Emit3(62, varBe, wgBeV);
+        b.Emit3(62, varDescVis, wgVbV);
+        b.Emit2(249, lblDescDone);
+        b.Emit2(248, lblDescGb);
         uint dBase = b.BinOp(132, tU32, meshIdx, cU3);
         uint pBc = b.NewId(); b.Emit6(65, pElemV4, pBc, vDescs, cI0, dBase);
-        uint bcV = b.NewId(); b.Emit4(61, tV4, bcV, pBc);
+        uint gbBcV = b.NewId(); b.Emit4(61, tV4, gbBcV, pBc);
         uint pBe = b.NewId(); b.Emit6(65, pElemV4, pBe, vDescs, cI0, b.BinOp(128, tU32, dBase, cU1));
-        uint beV = b.NewId(); b.Emit4(61, tV4, beV, pBe);
+        uint gbBeV = b.NewId(); b.Emit4(61, tV4, gbBeV, pBe);
         uint pDm = b.NewId(); b.Emit6(65, pElemV4, pDm, vDescs, cI0, b.BinOp(128, tU32, dBase, cU2));
-        uint dmV = b.NewId(); b.Emit4(61, tV4, dmV, pDm);
-        uint descVisBase = b.NewId(); b.Emit4(124, tU32, descVisBase, b.Extract(tF32, dmV, 0u));
+        uint gbDmV = b.NewId(); b.Emit4(61, tV4, gbDmV, pDm);
+        uint gbVbV = b.NewId(); b.Emit4(124, tU32, gbVbV, b.Extract(tF32, gbDmV, 0u));
+        b.Emit3(62, varBc, gbBcV);
+        b.Emit3(62, varBe, gbBeV);
+        b.Emit3(62, varDescVis, gbVbV);
+        b.Emit2(249, lblDescDone);
+        b.Emit2(248, lblDescDone);
 
+        uint bcV = b.NewId(); b.Emit4(61, tV4, bcV, varBc);
+        uint beV = b.NewId(); b.Emit4(61, tV4, beV, varBe);
         uint cx = b.Extract(tF32, bcV, 0u); uint cy = b.Extract(tF32, bcV, 1u); uint cz = b.Extract(tF32, bcV, 2u);
         uint ex = b.Extract(tF32, beV, 0u); uint ey = b.Extract(tF32, beV, 1u); uint ez = b.Extract(tF32, beV, 2u);
 
@@ -2620,7 +2717,12 @@ public static class VulkanPbrShaders3D {
             b.BinOp(129, tV3, b.BinOp(142, tV3, col0, cx), b.BinOp(142, tV3, col1, cy)),
             b.BinOp(129, tV3, b.BinOp(142, tV3, col2, cz), col3));
 
-        // 6-plane frustum test
+        // Precompute world-space AABB half-extents once (6-dot frustum + reused by Hi-Z)
+        uint we = b.BinOp(129, tV3,
+            b.BinOp(129, tV3, b.BinOp(142, tV3, b.Ext1(tV3, extGlsl, 4u, col0), ex), b.BinOp(142, tV3, b.Ext1(tV3, extGlsl, 4u, col1), ey)),
+            b.BinOp(142, tV3, b.Ext1(tV3, extGlsl, 4u, col2), ez));
+
+        // 6-plane frustum test (6-dot, >= 0.0 aligned with Metal/D3D12)
         uint[] planeOffs = new uint[] { cU0, cU1, cU2, cU3, cU4, cU5 };
         uint visCond = 0u;
         for (int p = 0; p < 6; p = p + 1) {
@@ -2630,26 +2732,24 @@ public static class VulkanPbrShaders3D {
             uint pn = b.SwizzleXyz(tV3, plV);
             uint pw = b.Extract(tF32, plV, 3u);
             uint d = b.BinOp(129, tF32, b.BinOp(148, tF32, pn, wc), pw);
-            uint r0 = b.BinOp(133, tF32, b.Ext1(tF32, extGlsl, 4u, b.BinOp(148, tF32, pn, col0)), ex);
-            uint r1 = b.BinOp(133, tF32, b.Ext1(tF32, extGlsl, 4u, b.BinOp(148, tF32, pn, col1)), ey);
-            uint r2 = b.BinOp(133, tF32, b.Ext1(tF32, extGlsl, 4u, b.BinOp(148, tF32, pn, col2)), ez);
-            uint r = b.BinOp(129, tF32, b.BinOp(129, tF32, r0, r1), r2);
-            uint passP = b.BinOp(190, tBool, b.BinOp(129, tF32, d, r), cNegEps);
+            uint r = b.BinOp(148, tF32, b.Ext1(tV3, extGlsl, 4u, pn), we);
+            uint passP = b.BinOp(190, tBool, b.BinOp(129, tF32, d, r), cF0);
             visCond = p == 0 ? passP : b.BinOp(167, tBool, visCond, passP);
         }
 
         uint lblAfterFrustum = b.NewId();
-        uint lblDoneEmit = b.NewId();
-        b.Emit3(247, lblDoneEmit, 0u);
-        b.Emit4(250, visCond, lblAfterFrustum, lblDoneEmit);
+        uint lblDoneFrustum = b.NewId();
+        b.Emit3(247, lblDoneFrustum, 0u);
+        b.Emit4(250, visCond, lblAfterFrustum, lblDoneFrustum);
         b.Emit2(248, lblAfterFrustum);
 
-        // Optional Temporal Hi-Z 8-corner occlusion test when hizInfo.x > 0.5
+        b.Emit3(62, varVis, cTrue);
+
+        // Optional Temporal Hi-Z 8-corner occlusion test when hizInfo.x > 0.5 (reuses we)
         uint pHizInf = b.NewId(); b.Emit6(65, pElemV4, pHizInf, vParams, cI0, b.BinOp(128, tU32, paramBase, cU14));
         uint hizInf = b.NewId(); b.Emit4(61, tV4, hizInf, pHizInf);
         uint hizOn = b.BinOp(186, tBool, b.Extract(tF32, hizInf, 0u), cF05);
         uint lblHizTest = b.NewId();
-        uint lblEmit = b.NewId();
         uint lblSkipHiz = b.NewId();
         b.Emit3(247, lblSkipHiz, 0u);
         b.Emit4(250, hizOn, lblHizTest, lblSkipHiz);
@@ -2664,9 +2764,6 @@ public static class VulkanPbrShaders3D {
         uint pVp3 = b.NewId(); b.Emit6(65, pElemV4, pVp3, vParams, cI0, b.BinOp(128, tU32, paramBase, cU13));
         uint vp3 = b.NewId(); b.Emit4(61, tV4, vp3, pVp3);
 
-        uint we = b.BinOp(129, tV3,
-            b.BinOp(129, tV3, b.BinOp(142, tV3, b.Ext1(tV3, extGlsl, 4u, col0), ex), b.BinOp(142, tV3, b.Ext1(tV3, extGlsl, 4u, col1), ey)),
-            b.BinOp(142, tV3, b.Ext1(tV3, extGlsl, 4u, col2), ez));
         uint wcx = b.Extract(tF32, wc, 0u); uint wcy = b.Extract(tF32, wc, 1u); uint wcz = b.Extract(tF32, wc, 2u);
         uint wex = b.Extract(tF32, we, 0u); uint wey = b.Extract(tF32, we, 1u); uint wez = b.Extract(tF32, we, 2u);
         uint xLo = b.BinOp(131, tF32, wcx, wex); uint xHi = b.BinOp(129, tF32, wcx, wex);
@@ -2746,33 +2843,103 @@ public static class VulkanPbrShaders3D {
         uint zBehind = b.BinOp(186, tBool, minZ, b.BinOp(129, tF32, maxDepth, cBias));
         uint occluded = b.BinOp(167, tBool, b.BinOp(167, tBool, notStraddle, zPos), zBehind);
         uint hizPass = b.NewId(); b.Emit4(168, tBool, hizPass, occluded);
+        b.Emit3(62, varVis, hizPass);
         b.Emit2(249, lblSkipHiz);
 
         b.Emit2(248, lblSkipHiz);
-        uint finalVis = b.NewId();
-        b.Emit7(245, tBool, finalVis, hizPass, lblHizTest, visCond, lblAfterFrustum); // OpPhi
-        uint lblDoneEmit2 = b.NewId();
-        b.Emit3(247, lblDoneEmit2, 0u);
-        b.Emit4(250, finalVis, lblEmit, lblDoneEmit2);
-        b.Emit2(248, lblEmit);
-
-        // Atomic append into meshIdx bucket:
-        // slot = atomicAdd(args[passArgsBase + meshIdx*16 + 1], 1);
-        // visibleIndices[passVisBase + descVisBase + slot] = gid;
-        uint argsSlotIdx = b.BinOp(128, tU32, b.BinOp(128, tU32, passArgsBase, b.BinOp(132, tU32, meshIdx, cU16)), cU1);
-        uint pInstCnt = b.NewId(); b.Emit6(65, pElemU32, pInstCnt, vArgs, cI0, argsSlotIdx);
-        uint slot = b.NewId(); b.Emit7(234, tU32, slot, pInstCnt, cU1, cU0, cU1);
-        uint visOutIdx = b.BinOp(128, tU32, b.BinOp(128, tU32, passVisBase, descVisBase), slot);
-        uint pVisOut = b.NewId(); b.Emit6(65, pElemU32, pVisOut, vVis, cI0, visOutIdx);
-        b.Emit3(62, pVisOut, gid);
-
-        b.Emit2(249, lblDoneEmit2);
-        b.Emit2(248, lblDoneEmit2);
-        b.Emit2(249, lblDoneEmit);
-        b.Emit2(248, lblDoneEmit);
+        b.Emit2(249, lblDoneFrustum);
+        b.Emit2(248, lblDoneFrustum);
         b.Emit2(249, lblMeshDone);
         b.Emit2(248, lblMeshDone);
+        b.Emit2(249, lblAfterCull);
+        b.Emit2(248, lblAfterCull);
+
+        // Phase 10a: Workgroup-aggregated atomic append when fastTg (meshCount <= 64u), else direct Device atomic
+        uint isVis = b.NewId(); b.Emit4(61, tBool, isVis, varVis);
+        uint lblEmitFast = b.NewId();
+        uint lblEmitSlow = b.NewId();
+        uint lblEnd = b.NewId();
+        b.Emit3(247, lblEnd, 0u);
+        b.Emit4(250, fastTg, lblEmitFast, lblEmitSlow);
+
+        // Fast path: Workgroup histogram + batched Device atomic reserve
+        b.Emit2(248, lblEmitFast);
+        uint lblWgInc = b.NewId();
+        uint lblWgAfterInc = b.NewId();
+        b.Emit3(247, lblWgAfterInc, 0u);
+        b.Emit4(250, isVis, lblWgInc, lblWgAfterInc);
+        b.Emit2(248, lblWgInc);
+        uint mIdx1 = b.NewId(); b.Emit4(61, tU32, mIdx1, varMeshIdx);
+        uint pTgCntM = b.NewId(); b.Emit5(65, pWgU32, pTgCntM, vTgCount, mIdx1);
+        uint locSlot = b.NewId(); b.Emit7(234, tU32, locSlot, pTgCntM, cU2, cU0, cU1); // Workgroup AtomicIAdd
+        b.Emit3(62, varLocalSlot, locSlot);
+        b.Emit2(249, lblWgAfterInc);
+        b.Emit2(248, lblWgAfterInc);
+
+        b.Emit4(224, cU2, cU2, cU264); // Barrier 1
+
+        uint lidInM2 = b.BinOp(177, tBool, lid, meshCount);
+        uint lblReserve = b.NewId();
+        uint lblAfterReserve = b.NewId();
+        b.Emit3(247, lblAfterReserve, 0u);
+        b.Emit4(250, lidInM2, lblReserve, lblAfterReserve);
+        b.Emit2(248, lblReserve);
+        uint pTgCntL = b.NewId(); b.Emit5(65, pWgU32, pTgCntL, vTgCount, lid);
+        uint cntL = b.NewId(); b.Emit4(61, tU32, cntL, pTgCntL);
+        uint hasCnt = b.BinOp(173, tBool, cntL, cU0); // OpUGreaterThan
+        uint lblDoRes = b.NewId();
+        uint lblAfterDoRes = b.NewId();
+        b.Emit3(247, lblAfterDoRes, 0u);
+        b.Emit4(250, hasCnt, lblDoRes, lblAfterDoRes);
+        b.Emit2(248, lblDoRes);
+        uint resArgsIdx = b.BinOp(128, tU32, b.BinOp(128, tU32, passArgsBase, b.BinOp(132, tU32, lid, cU16)), cU1);
+        uint pResArgs = b.NewId(); b.Emit6(65, pElemU32, pResArgs, vArgs, cI0, resArgsIdx);
+        uint grpBase = b.NewId(); b.Emit7(234, tU32, grpBase, pResArgs, cU1, cU0, cntL); // Device AtomicIAdd
+        uint pTgBaseL = b.NewId(); b.Emit5(65, pWgU32, pTgBaseL, vTgBase, lid);
+        b.Emit3(62, pTgBaseL, grpBase);
+        b.Emit2(249, lblAfterDoRes);
+        b.Emit2(248, lblAfterDoRes);
+        b.Emit2(249, lblAfterReserve);
+        b.Emit2(248, lblAfterReserve);
+
+        b.Emit4(224, cU2, cU2, cU264); // Barrier 2
+
+        uint lblWgWrite = b.NewId();
+        uint lblWgAfterWrite = b.NewId();
+        b.Emit3(247, lblWgAfterWrite, 0u);
+        b.Emit4(250, isVis, lblWgWrite, lblWgAfterWrite);
+        b.Emit2(248, lblWgWrite);
+        uint mIdx2 = b.NewId(); b.Emit4(61, tU32, mIdx2, varMeshIdx);
+        uint dVis2 = b.NewId(); b.Emit4(61, tU32, dVis2, varDescVis);
+        uint lSlot2 = b.NewId(); b.Emit4(61, tU32, lSlot2, varLocalSlot);
+        uint pTgBaseM = b.NewId(); b.Emit5(65, pWgU32, pTgBaseM, vTgBase, mIdx2);
+        uint gBase2 = b.NewId(); b.Emit4(61, tU32, gBase2, pTgBaseM);
+        uint visOutFast = b.BinOp(128, tU32, b.BinOp(128, tU32, passVisBase, dVis2), b.BinOp(128, tU32, gBase2, lSlot2));
+        uint pVisFast = b.NewId(); b.Emit6(65, pElemU32, pVisFast, vVis, cI0, visOutFast);
+        b.Emit3(62, pVisFast, gid);
+        b.Emit2(249, lblWgAfterWrite);
+        b.Emit2(248, lblWgAfterWrite);
         b.Emit2(249, lblEnd);
+
+        // Fallback path (meshCount > 64): direct Device atomic
+        b.Emit2(248, lblEmitSlow);
+        uint lblSlowWrite = b.NewId();
+        uint lblSlowDone = b.NewId();
+        b.Emit3(247, lblSlowDone, 0u);
+        b.Emit4(250, isVis, lblSlowWrite, lblSlowDone);
+        b.Emit2(248, lblSlowWrite);
+        uint mIdxS = b.NewId(); b.Emit4(61, tU32, mIdxS, varMeshIdx);
+        uint dVisS = b.NewId(); b.Emit4(61, tU32, dVisS, varDescVis);
+        uint argsSlotIdx = b.BinOp(128, tU32, b.BinOp(128, tU32, passArgsBase, b.BinOp(132, tU32, mIdxS, cU16)), cU1);
+        uint pInstCnt = b.NewId(); b.Emit6(65, pElemU32, pInstCnt, vArgs, cI0, argsSlotIdx);
+        uint slot = b.NewId(); b.Emit7(234, tU32, slot, pInstCnt, cU1, cU0, cU1);
+        uint visOutIdx = b.BinOp(128, tU32, b.BinOp(128, tU32, passVisBase, dVisS), slot);
+        uint pVisOut = b.NewId(); b.Emit6(65, pElemU32, pVisOut, vVis, cI0, visOutIdx);
+        b.Emit3(62, pVisOut, gid);
+        b.Emit2(249, lblSlowDone);
+        b.Emit2(248, lblSlowDone);
+        b.Emit2(249, lblEnd);
+
         b.Emit2(248, lblEnd);
         b.Emit1(253);
         b.Emit1(56);

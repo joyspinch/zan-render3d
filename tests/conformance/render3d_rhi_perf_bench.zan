@@ -885,11 +885,14 @@ public static class Program {
             BenchUniversalRetainedMegaWorld(1280, 720, 320, 16, true, frames, forceSoft, texPtr);
             BenchUniversalRetainedMegaWorld(1280, 720, 320, 64, false, frames, forceSoft, texPtr);
             BenchUniversalRetainedMegaWorld(1280, 720, 320, 64, true, frames, forceSoft, texPtr);
+            BenchUniversalRetainedMegaWorld(1280, 720, 320, 256, false, frames, forceSoft, texPtr);
+            BenchUniversalRetainedMegaWorld(1280, 720, 320, 256, true, frames, forceSoft, texPtr);
         } else {
             BenchUniversalRetainedWorldLod(1280, 720, worldSide, true, false, frames, forceSoft, texPtr);
             BenchUniversalRetainedWorldHiZ(1280, 720, worldSide, true, true, false, frames, forceSoft, vPtr, iPtr, texPtr);
             BenchUniversalRetainedWorldMega(1280, 720, worldSide, 16, true, false, frames, forceSoft, texPtr);
             BenchUniversalRetainedMegaWorld(1280, 720, worldSide, 16, false, frames, forceSoft, texPtr);
+            BenchUniversalRetainedMegaWorld(1280, 720, worldSide, 256, false, frames, forceSoft, texPtr);
         }
         BenchInstancedShadow(640, 360, 400, frames, forceSoft, vPtr, iPtr);
         BenchInstancedShadow(1280, 720, 400, frames, forceSoft, vPtr, iPtr);
