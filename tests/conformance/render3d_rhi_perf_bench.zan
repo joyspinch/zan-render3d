@@ -1,0 +1,294 @@
+// render3d_rhi_perf_bench.zan: 纯 Zan.Render3D 零 GUI 依赖 3D RHI + SoftRaster 性能基准。
+// 覆盖：
+//   1. UniversalRenderer3D（自动最优后端：macOS 宿主走 Metal 4x MSAA + 8x 各向异性 Mipmap，无头/沙盒自动走 SoftRaster）
+//      400 实例化网格（640x360 / 1280x720），含视锥剔除开关与异步排队/同步回读对比；
+//   2. UniversalInstancedShadowRenderer3D（macOS 宿主走 Metal 2048x2048 PCF 硬件阴影）
+//      400 实例化网格（640x360 / 1280x720）；
+//   3. SoftRaster3D 纯 CPU 并行光栅 vs 串行光栅（4000 三角形 @ 640x360 / 1280x720）。
+// 用法：
+//   ./render3d_rhi_perf_bench [--frames 10] [--soft]
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Universal;
+using Zan.Render3D.Software;
+
+namespace Render3DRhiPerfBench;
+
+public static class Program {
+    private static void WriteV(nint dst, int idx, float px, float py, float pz,
+                               float nx, float ny, float nz, float u, float v,
+                               float r, float g, float b, float a) {
+        long f = (long)idx * 12L;
+        NativeMemory.At<float>(dst, f + 0L) = px; NativeMemory.At<float>(dst, f + 1L) = py; NativeMemory.At<float>(dst, f + 2L) = pz;
+        NativeMemory.At<float>(dst, f + 3L) = nx; NativeMemory.At<float>(dst, f + 4L) = ny; NativeMemory.At<float>(dst, f + 5L) = nz;
+        NativeMemory.At<float>(dst, f + 6L) = u;  NativeMemory.At<float>(dst, f + 7L) = v;
+        NativeMemory.At<float>(dst, f + 8L) = r;  NativeMemory.At<float>(dst, f + 9L) = g;
+        NativeMemory.At<float>(dst, f + 10L) = b; NativeMemory.At<float>(dst, f + 11L) = a;
+    }
+
+    private static void AllocUnitCube(out nint vPtr, out nint iPtr) {
+        vPtr = NativeMemory.Alloc(24 * 48);
+        iPtr = NativeMemory.Alloc(36 * 4);
+        WriteV(vPtr, 0, -0.5f, 0.5f,-0.5f, 0, 1, 0, 0,0, 1,1,1,1);
+        WriteV(vPtr, 1,  0.5f, 0.5f,-0.5f, 0, 1, 0, 1,0, 1,1,1,1);
+        WriteV(vPtr, 2,  0.5f, 0.5f, 0.5f, 0, 1, 0, 1,1, 1,1,1,1);
+        WriteV(vPtr, 3, -0.5f, 0.5f, 0.5f, 0, 1, 0, 0,1, 1,1,1,1);
+        WriteV(vPtr, 4, -0.5f,-0.5f, 0.5f, 0,-1, 0, 0,0, 1,1,1,1);
+        WriteV(vPtr, 5,  0.5f,-0.5f, 0.5f, 0,-1, 0, 1,0, 1,1,1,1);
+        WriteV(vPtr, 6,  0.5f,-0.5f,-0.5f, 0,-1, 0, 1,1, 1,1,1,1);
+        WriteV(vPtr, 7, -0.5f,-0.5f,-0.5f, 0,-1, 0, 0,1, 1,1,1,1);
+        WriteV(vPtr, 8, -0.5f,-0.5f, 0.5f, 0, 0, 1, 0,1, 1,1,1,1);
+        WriteV(vPtr, 9,  0.5f,-0.5f, 0.5f, 0, 0, 1, 1,1, 1,1,1,1);
+        WriteV(vPtr, 10, 0.5f, 0.5f, 0.5f, 0, 0, 1, 1,0, 1,1,1,1);
+        WriteV(vPtr, 11,-0.5f, 0.5f, 0.5f, 0, 0, 1, 0,0, 1,1,1,1);
+        WriteV(vPtr, 12, 0.5f,-0.5f,-0.5f, 0, 0,-1, 0,1, 1,1,1,1);
+        WriteV(vPtr, 13,-0.5f,-0.5f,-0.5f, 0, 0,-1, 1,1, 1,1,1,1);
+        WriteV(vPtr, 14,-0.5f, 0.5f,-0.5f, 0, 0,-1, 1,0, 1,1,1,1);
+        WriteV(vPtr, 15, 0.5f, 0.5f,-0.5f, 0, 0,-1, 0,0, 1,1,1,1);
+        WriteV(vPtr, 16, 0.5f,-0.5f, 0.5f, 1, 0, 0, 0,1, 1,1,1,1);
+        WriteV(vPtr, 17, 0.5f,-0.5f,-0.5f, 1, 0, 0, 1,1, 1,1,1,1);
+        WriteV(vPtr, 18, 0.5f, 0.5f,-0.5f, 1, 0, 0, 1,0, 1,1,1,1);
+        WriteV(vPtr, 19, 0.5f, 0.5f, 0.5f, 1, 0, 0, 0,0, 1,1,1,1);
+        WriteV(vPtr, 20,-0.5f,-0.5f,-0.5f,-1, 0, 0, 0,1, 1,1,1,1);
+        WriteV(vPtr, 21,-0.5f,-0.5f, 0.5f,-1, 0, 0, 1,1, 1,1,1,1);
+        WriteV(vPtr, 22,-0.5f, 0.5f, 0.5f,-1, 0, 0, 1,0, 1,1,1,1);
+        WriteV(vPtr, 23,-0.5f, 0.5f,-0.5f,-1, 0, 0, 0,0, 1,1,1,1);
+        for (int face = 0; face < 6; face = face + 1) {
+            uint b = (uint)(face * 4);
+            long o = (long)face * 6L;
+            NativeMemory.At<uint>(iPtr, o + 0L) = b + 0u; NativeMemory.At<uint>(iPtr, o + 1L) = b + 1u; NativeMemory.At<uint>(iPtr, o + 2L) = b + 2u;
+            NativeMemory.At<uint>(iPtr, o + 3L) = b + 0u; NativeMemory.At<uint>(iPtr, o + 4L) = b + 2u; NativeMemory.At<uint>(iPtr, o + 5L) = b + 3u;
+        }
+    }
+
+    private static nint MakeCheckerTex64() {
+        nint p = NativeMemory.Alloc(64 * 64 * 4);
+        for (int y = 0; y < 64; y = y + 1) {
+            for (int x = 0; x < 64; x = x + 1) {
+                bool hi = (((x >> 3) + (y >> 3)) & 1) == 0;
+                long o = ((long)y * 64L + (long)x) * 4L;
+                NativeMemory.Write<byte>(p + (nint)(o + 0L), hi ? (byte)220 : (byte)60);
+                NativeMemory.Write<byte>(p + (nint)(o + 1L), hi ? (byte)190 : (byte)110);
+                NativeMemory.Write<byte>(p + (nint)(o + 2L), hi ? (byte)90 : (byte)200);
+                NativeMemory.Write<byte>(p + (nint)(o + 3L), (byte)255);
+            }
+        }
+        return p;
+    }
+
+    private static string FmtMs(double ms) {
+        long ms100 = (long)(ms * 100.0 + 0.5);
+        long whole = ms100 / 100L;
+        long frac = ms100 % 100L;
+        string fracStr = frac < 10L ? ("0" + frac.ToString()) : frac.ToString();
+        return whole.ToString() + "." + fracStr;
+    }
+
+    private static string BackendName(GpuBackendKind3D kind) {
+        if (kind == GpuBackendKind3D.Metal) { return "Metal"; }
+        if (kind == GpuBackendKind3D.Vulkan) { return "Vulkan"; }
+        if (kind == GpuBackendKind3D.Direct3D12) { return "D3D12"; }
+        if (kind == GpuBackendKind3D.DesktopGl33) { return "OpenGL33"; }
+        if (kind == GpuBackendKind3D.WebGpu) { return "WebGPU"; }
+        return "Software";
+    }
+
+    private static void BenchUniversalRaster(int w, int h, int count, int frames, bool forceSoft, bool asyncMode, nint vPtr, nint iPtr, nint texPtr) {
+        UniversalRenderer3D r = new UniversalRenderer3D();
+        bool ok = forceSoft
+            ? r.InitializeBackend(GpuBackendKind3D.Software, w, h, UniversalRenderer3D.DeviceIndexAuto)
+            : r.InitializeAuto(w, h);
+        if (!ok || !r.IsReady) {
+            Console.WriteLine("SKIP UniversalRaster " + w.ToString() + "x" + h.ToString() + " (init failed)");
+            r.Dispose();
+            return;
+        }
+        long mesh = r.CreateMesh(vPtr, 24, iPtr, 36);
+        long tex = r.CreateTextureRgba8(64, 64, texPtr);
+
+        UniversalLighting3D lit = new UniversalLighting3D();
+        lit.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+            0.0f, 16.0f, 26.0f, 0.0f, 0.0f, 0.0f, 50.0f * 3.14159265f / 180.0f, (float)w / (float)h, 0.2f, 160.0f, true);
+        lit.CamPosX = 0.0f; lit.CamPosY = 16.0f; lit.CamPosZ = 26.0f;
+        lit.LightDirX = 0.45f; lit.LightDirY = 0.78f; lit.LightDirZ = 0.42f;
+
+        List<UniversalDrawItem3D> items = new List<UniversalDrawItem3D>();
+        int side = 20;
+        for (int i = 0; i < count; i = i + 1) {
+            int gx = i % side;
+            int gz = i / side;
+            UniversalDrawItem3D it = new UniversalDrawItem3D();
+            it.MeshHandle = mesh;
+            it.TextureHandle = tex;
+            it.ModelColMajor = UniversalLighting3D.BuildTranslationColMajor(
+                ((float)gx - 9.5f) * 1.8f, 0.0f, ((float)gz - 9.5f) * 1.8f);
+            it.AlbedoR = 0.75f + 0.25f * (float)(gx % 3) * 0.5f;
+            it.AlbedoG = 0.75f + 0.25f * (float)(gz % 3) * 0.5f;
+            it.AlbedoB = 0.85f;
+            it.Roughness = 0.45f;
+            it.Metallic = 0.15f;
+            items.Add(it);
+        }
+
+        // Warmup
+        r.RenderFrame(items, lit, 0.05f, 0.08f, 0.14f, true);
+
+        long t0 = Stopwatch.GetMicroseconds();
+        for (int f = 0; f < frames; f = f + 1) {
+            bool waitGpu = !asyncMode || (f == frames - 1);
+            r.RenderFrame(items, lit, 0.05f, 0.08f, 0.14f, waitGpu);
+        }
+        long elapsedUs = Stopwatch.GetMicroseconds() - t0;
+        double avgMs = (double)elapsedUs / 1000.0 / (double)frames;
+        double fps = avgMs > 0.001 ? (1000.0 / avgMs) : 0.0;
+        string modeTag = asyncMode ? "async-ring" : "sync";
+        string budget120 = avgMs <= 8.33 ? "ok" : "OVER";
+        Console.WriteLine("UniversalRaster [" + BackendName(r.ActiveBackend) + "] " + modeTag
+            + " " + count.ToString() + "xCube @" + w.ToString() + "x" + h.ToString()
+            + " | " + FmtMs(avgMs) + " ms/f (" + ((long)fps).ToString() + " FPS) | culled="
+            + r.LastCulledMeshCount.ToString() + " | 120Hz=" + budget120);
+
+        r.DestroyTexture(tex);
+        r.DestroyMesh(mesh);
+        r.Dispose();
+    }
+
+    private static void BenchInstancedShadow(int w, int h, int count, int frames, bool forceSoft, nint vPtr, nint iPtr) {
+        UniversalInstancedShadowRenderer3D sr = new UniversalInstancedShadowRenderer3D();
+        bool ok = forceSoft
+            ? sr.InitializeBackend(GpuBackendKind3D.Software, w, h, 0, count + 1, UniversalInstancedShadowRenderer3D.DeviceIndexAuto)
+            : sr.InitializeAuto(w, h, 0, count + 1);
+        if (!ok || !sr.IsReady) {
+            Console.WriteLine("SKIP InstancedShadow " + w.ToString() + "x" + h.ToString() + " (init failed)");
+            sr.Dispose();
+            return;
+        }
+        sr.UploadMesh(vPtr, 24, iPtr, 36);
+        int totalInst = count + 1;
+        nint instBuf = NativeMemory.Alloc((long)totalInst * 80L);
+        UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(instBuf, 0, 0.0f, -0.5f, 0.0f, 50.0f, 0.5f, 50.0f, 0.80f, 0.82f, 0.85f, 1.0f);
+        int side = 20;
+        for (int i = 0; i < count; i = i + 1) {
+            int gx = i % side;
+            int gz = i / side;
+            UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(
+                instBuf, i + 1,
+                ((float)gx - 9.5f) * 1.8f, 0.5f, ((float)gz - 9.5f) * 1.8f,
+                1.0f, 1.0f, 1.0f,
+                0.85f, 0.45f + 0.4f * (float)(gx % 3) * 0.5f, 0.35f + 0.4f * (float)(gz % 3) * 0.5f, 1.0f);
+        }
+        sr.UploadInstances(instBuf, totalInst);
+        NativeMemory.Free(instBuf);
+
+        UniversalShadowScene3D sc = new UniversalShadowScene3D();
+        sc.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+            0.0f, 18.0f, 26.0f, 0.0f, 0.0f, 0.0f, 50.0f * 3.14159265f / 180.0f, (float)w / (float)h, 0.2f, 160.0f, true);
+        sc.LightViewProjColMajor = UniversalShadowScene3D.BuildDirectionalLightOrthoColMajor(
+            0.55f, 0.80f, 0.22f, 0.0f, 0.0f, 0.0f, 24.0f, 32.0f, 1.0f, 80.0f, true);
+
+        // Warmup
+        sr.Render(sc, 0.05f, 0.08f, 0.14f, true);
+
+        long t0 = Stopwatch.GetMicroseconds();
+        for (int f = 0; f < frames; f = f + 1) {
+            sr.Render(sc, 0.05f, 0.08f, 0.14f, f == frames - 1);
+        }
+        long elapsedUs = Stopwatch.GetMicroseconds() - t0;
+        double avgMs = (double)elapsedUs / 1000.0 / (double)frames;
+        double fps = avgMs > 0.001 ? (1000.0 / avgMs) : 0.0;
+        string hwSh = sr.HardwareShadowsEnabled ? "hw-pcf" : "soft";
+        string budget120 = avgMs <= 8.33 ? "ok" : "OVER";
+        Console.WriteLine("InstancedShadow [" + BackendName(sr.ActiveBackend) + "/" + hwSh + "] "
+            + count.ToString() + "xCube @" + w.ToString() + "x" + h.ToString()
+            + " | " + FmtMs(avgMs) + " ms/f (" + ((long)fps).ToString() + " FPS) | 120Hz=" + budget120);
+
+        sr.Dispose();
+    }
+
+    private static void BenchSoftRaster(int w, int h, int tris, int frames, bool parallel) {
+        SoftRaster3D r = new SoftRaster3D();
+        r.Resize(w, h);
+        r.ParallelRaster = parallel;
+        r.DeferGeometry = parallel;
+        r.ZeroToOneDepth = false;
+        r.ShadeMode = SoftRaster3D.ShadeLambert;
+
+        int vs = 10;
+        int vc = tris * 3;
+        nint verts = NativeMemory.Alloc((nint)(vc * vs * 4));
+        Span<float> v = new Span<float>(verts, vc * vs);
+        uint seed = 20261228U;
+        for (int k = 0; k < vc; k = k + 1) {
+            seed = seed * 1664525U + 1013904223U;
+            float rx = (float)((seed >> 8) & 0xFFFFU) / 65535.0f;
+            seed = seed * 1664525U + 1013904223U;
+            float ry = (float)((seed >> 8) & 0xFFFFU) / 65535.0f;
+            seed = seed * 1664525U + 1013904223U;
+            float rz = (float)((seed >> 8) & 0xFFFFU) / 65535.0f;
+            int o = k * vs;
+            v[o] = rx * 1.8f - 0.9f;
+            v[o + 1] = ry * 1.8f - 0.9f;
+            v[o + 2] = rz * 1.4f - 0.7f;
+            v[o + 3] = 0.0f; v[o + 4] = 0.0f; v[o + 5] = 1.0f;
+            v[o + 6] = 0.8f; v[o + 7] = 0.5f; v[o + 8] = 0.3f; v[o + 9] = 1.0f;
+        }
+
+        // Warmup
+        r.Clear(unchecked((int)0xFF10141A));
+        r.DrawTriangles(verts, vc, vs, 0, 3, 6, 0, 0);
+        r.Flush();
+
+        long t0 = Stopwatch.GetMicroseconds();
+        for (int f = 0; f < frames; f = f + 1) {
+            r.Clear(unchecked((int)0xFF10141A));
+            r.DrawTriangles(verts, vc, vs, 0, 3, 6, 0, 0);
+            r.Flush();
+        }
+        long elapsedUs = Stopwatch.GetMicroseconds() - t0;
+        double avgMs = (double)elapsedUs / 1000.0 / (double)frames;
+        double fps = avgMs > 0.001 ? (1000.0 / avgMs) : 0.0;
+        string mode = parallel ? "parallel+defer" : "serial";
+        Console.WriteLine("SoftRaster3D [" + mode + "] " + tris.ToString() + " tris @" + w.ToString() + "x" + h.ToString()
+            + " | " + FmtMs(avgMs) + " ms/f (" + ((long)fps).ToString() + " FPS) | px=" + r.PixelsWritten.ToString());
+
+        NativeMemory.Free(verts);
+        r.Dispose();
+    }
+
+    public static int Main(string[] args) {
+        int frames = 10;
+        bool forceSoft = false;
+        if (args != null) {
+            for (int i = 0; i < args.Length; i = i + 1) {
+                if (args[i] == "--soft") { forceSoft = true; }
+                else if (args[i] == "--frames" && i + 1 < args.Length) {
+                    int parsed;
+                    if (int.TryParse(args[i + 1], out parsed) && parsed > 0) { frames = parsed; }
+                    i = i + 1;
+                }
+            }
+        }
+
+        nint vPtr; nint iPtr;
+        AllocUnitCube(out vPtr, out iPtr);
+        nint texPtr = MakeCheckerTex64();
+
+        Console.WriteLine("=== Zan.Render3D Standalone RHI + SoftRaster Benchmark (frames=" + frames.ToString() + ", forceSoft=" + (forceSoft ? "1" : "0") + ") ===");
+        BenchUniversalRaster(640, 360, 400, frames, forceSoft, true, vPtr, iPtr, texPtr);
+        BenchUniversalRaster(1280, 720, 400, frames, forceSoft, true, vPtr, iPtr, texPtr);
+        BenchUniversalRaster(1280, 720, 400, frames, forceSoft, false, vPtr, iPtr, texPtr);
+        BenchInstancedShadow(640, 360, 400, frames, forceSoft, vPtr, iPtr);
+        BenchInstancedShadow(1280, 720, 400, frames, forceSoft, vPtr, iPtr);
+        BenchSoftRaster(640, 360, 4000, frames, true);
+        BenchSoftRaster(640, 360, 4000, frames, false);
+        BenchSoftRaster(1280, 720, 4000, frames, true);
+
+        NativeMemory.Free(texPtr);
+        NativeMemory.Free(iPtr);
+        NativeMemory.Free(vPtr);
+        return 0;
+    }
+}
