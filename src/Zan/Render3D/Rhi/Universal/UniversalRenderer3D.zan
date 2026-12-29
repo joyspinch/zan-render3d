@@ -144,6 +144,7 @@ public sealed class UniversalRenderer3D : IDisposable {
     private MetalSwapchain3D mtlSwap;
     private List<MetalDrawItem3D> mtlFrameList;
     private List<MetalDrawItem3D> mtlItemPool;
+    private MetalRasterLighting3D mtlFrameLighting;
 #endif
 #if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
     private OpenGlLighting3D glLighting;
@@ -914,7 +915,7 @@ public sealed class UniversalRenderer3D : IDisposable {
             it.LightX = l.LightDirX; it.LightY = l.LightDirY; it.LightZ = l.LightDirZ;
             it.ViewX = vx; it.ViewY = vy; it.ViewZ = vz;
             it.CamPosX = l.CamPosX; it.CamPosY = l.CamPosY; it.CamPosZ = l.CamPosZ;
-            it.Roughness = u.Roughness >= 0.0f ? u.Roughness : l.Roughness;
+            it.Roughness = (u.Roughness >= 0.0f || u.Roughness < -1.5f) ? u.Roughness : l.Roughness;
             it.Metallic = u.Metallic >= 0.0f ? u.Metallic : l.Metallic;
             it.Ambient = l.Ambient;
             it.Exposure = l.Exposure;
@@ -964,7 +965,7 @@ public sealed class UniversalRenderer3D : IDisposable {
             dl.LightDirX = l.LightDirX; dl.LightDirY = l.LightDirY; dl.LightDirZ = l.LightDirZ;
             dl.CamPosX = l.CamPosX;     dl.CamPosY = l.CamPosY;     dl.CamPosZ = l.CamPosZ;
             dl.LightR = l.LightR;       dl.LightG = l.LightG;       dl.LightB = l.LightB;
-            dl.Roughness = u.Roughness >= 0.0f ? u.Roughness : l.Roughness;
+            dl.Roughness = (u.Roughness >= 0.0f || u.Roughness < -1.5f) ? u.Roughness : l.Roughness;
             dl.Metallic = u.Metallic >= 0.0f ? u.Metallic : l.Metallic;
             dl.Ambient = l.Ambient;     dl.Exposure = l.Exposure;
             dl.AlbedoR = u.AlbedoR;     dl.AlbedoG = u.AlbedoG;     dl.AlbedoB = u.AlbedoB;
@@ -1001,6 +1002,25 @@ public sealed class UniversalRenderer3D : IDisposable {
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
     private bool RenderMetalFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb, float ca = 1.0f) {
         if (this.mtlFrameList == null) { this.mtlFrameList = new List<MetalDrawItem3D>(); this.mtlItemPool = new List<MetalDrawItem3D>(); }
+        if (this.mtlFrameLighting == null) { this.mtlFrameLighting = new MetalRasterLighting3D(); }
+        MetalRasterLighting3D fl = this.mtlFrameLighting;
+        fl.ViewProjColMajor = l.ViewProjColMajor;
+        fl.LightDirX = l.LightDirX; fl.LightDirY = l.LightDirY; fl.LightDirZ = l.LightDirZ;
+        fl.CamPosX = l.CamPosX;     fl.CamPosY = l.CamPosY;     fl.CamPosZ = l.CamPosZ;
+        fl.LightR = l.LightR;       fl.LightG = l.LightG;       fl.LightB = l.LightB;
+        fl.Ambient = l.Ambient;
+        fl.HemiSkyR = l.HemiSkyR;       fl.HemiSkyG = l.HemiSkyG;       fl.HemiSkyB = l.HemiSkyB;
+        fl.HemiGroundR = l.HemiGroundR; fl.HemiGroundG = l.HemiGroundG; fl.HemiGroundB = l.HemiGroundB;
+        fl.HemiEnabled = l.HemiEnabled;
+        fl.WeatherStrength = l.WeatherStrength;
+        fl.ShadowsEnabled = l.ShadowsEnabled;
+        fl.ShadowStrength = l.ShadowStrength;
+        fl.ShadowHalfExtent = l.ShadowHalfExtent;
+        fl.ShadowCenterX = l.ShadowCenterX;
+        fl.ShadowCenterY = l.ShadowCenterY;
+        fl.ShadowCenterZ = l.ShadowCenterZ;
+        fl.FlipYForVulkanViewProj = l.FlipYForVulkanViewProj;
+
         List<MetalDrawItem3D> list = this.mtlFrameList;
         list.Clear();
         UniversalMeshEntry3D e = null;
@@ -1018,29 +1038,14 @@ public sealed class UniversalRenderer3D : IDisposable {
             if (list.Count < this.mtlItemPool.Count) { it = this.mtlItemPool[list.Count]; }
             else { it = new MetalDrawItem3D(); it.Lighting = new MetalRasterLighting3D(); this.mtlItemPool.Add(it); }
             MetalRasterLighting3D ml = it.Lighting;
-            ml.ViewProjColMajor = l.ViewProjColMajor;
             ml.ModelColMajor = mdl;
-            ml.LightDirX = l.LightDirX; ml.LightDirY = l.LightDirY; ml.LightDirZ = l.LightDirZ;
-            ml.CamPosX = l.CamPosX;     ml.CamPosY = l.CamPosY;     ml.CamPosZ = l.CamPosZ;
-            ml.LightR = l.LightR;       ml.LightG = l.LightG;       ml.LightB = l.LightB;
-            ml.Roughness = u.Roughness >= 0.0f ? u.Roughness : l.Roughness;
+            ml.Roughness = (u.Roughness >= 0.0f || u.Roughness < -1.5f) ? u.Roughness : l.Roughness;
             ml.Metallic = u.Metallic >= 0.0f ? u.Metallic : l.Metallic;
-            ml.Ambient = l.Ambient;     ml.Exposure = l.Exposure;
+            ml.Exposure = l.Exposure;
             ml.AlbedoR = u.AlbedoR;     ml.AlbedoG = u.AlbedoG;     ml.AlbedoB = u.AlbedoB;
             ml.NormalScale = u.NormalScale;
             ml.AoStrength = u.AoStrength;
             ml.AlphaCutoff = u.AlphaCutoff;
-            ml.HemiSkyR = l.HemiSkyR;       ml.HemiSkyG = l.HemiSkyG;       ml.HemiSkyB = l.HemiSkyB;
-            ml.HemiGroundR = l.HemiGroundR; ml.HemiGroundG = l.HemiGroundG; ml.HemiGroundB = l.HemiGroundB;
-            ml.HemiEnabled = l.HemiEnabled;
-            ml.WeatherStrength = l.WeatherStrength;
-            ml.ShadowsEnabled = l.ShadowsEnabled;
-            ml.ShadowStrength = l.ShadowStrength;
-            ml.ShadowHalfExtent = l.ShadowHalfExtent;
-            ml.ShadowCenterX = l.ShadowCenterX;
-            ml.ShadowCenterY = l.ShadowCenterY;
-            ml.ShadowCenterZ = l.ShadowCenterZ;
-            ml.FlipYForVulkanViewProj = l.FlipYForVulkanViewProj;
 
             it.VertexBuffer = e.GpuVb;
             it.VertexCount = e.VertexCount;
@@ -1052,7 +1057,9 @@ public sealed class UniversalRenderer3D : IDisposable {
             it.Lighting = ml;
             list.Add(it);
         }
-        return this.mtlPipe.RenderFrame(list, cr, cg, cb, ca);
+        bool ok = this.mtlPipe.RenderFrame(list, fl, cr, cg, cb, ca);
+        fl.ViewProjColMajor = null;
+        return ok;
     }
 
 #endif

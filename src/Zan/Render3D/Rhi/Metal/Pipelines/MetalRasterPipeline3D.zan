@@ -90,6 +90,13 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     private static nint selObjAtIdx;
     private static nint selSetPixelFmt;
     private static nint selSetDepthFmt;
+    private static nint selSetBlendEnabled;
+    private static nint selSetRgbBlendOp;
+    private static nint selSetAlphaBlendOp;
+    private static nint selSetSrcRgbBlend;
+    private static nint selSetDstRgbBlend;
+    private static nint selSetSrcAlphaBlend;
+    private static nint selSetDstAlphaBlend;
     private static nint selNewPso;
     private static nint selSetDepthCmp;
     private static nint selSetDepthWrite;
@@ -191,6 +198,13 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         selObjAtIdx = RegSel("objectAtIndexedSubscript:");
         selSetPixelFmt = RegSel("setPixelFormat:");
         selSetDepthFmt = RegSel("setDepthAttachmentPixelFormat:");
+        selSetBlendEnabled = RegSel("setBlendingEnabled:");
+        selSetRgbBlendOp = RegSel("setRgbBlendOperation:");
+        selSetAlphaBlendOp = RegSel("setAlphaBlendOperation:");
+        selSetSrcRgbBlend = RegSel("setSourceRGBBlendFactor:");
+        selSetDstRgbBlend = RegSel("setDestinationRGBBlendFactor:");
+        selSetSrcAlphaBlend = RegSel("setSourceAlphaBlendFactor:");
+        selSetDstAlphaBlend = RegSel("setDestinationAlphaBlendFactor:");
         selNewPso = RegSel("newRenderPipelineStateWithDescriptor:error:");
         selSetDepthCmp = RegSel("setDepthCompareFunction:");
         selSetDepthWrite = RegSel("setDepthWriteEnabled:");
@@ -359,6 +373,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  float4 texCol = uAlbedoTex.sample(uLinearSamp, i.uv);\n"
              + "  float outA = i.col.a * texCol.a;\n"
              + "  if (i.alphaCutoff > 0.001 && outA < i.alphaCutoff) { discard_fragment(); }\n"
+             + "  if (i.lightDirRough.w < -1.5) { return float4(saturate(i.col.rgb * texCol.rgb * i.tintExposure.rgb), outA); }\n"
              + "  float3 orm = uOrmTex.sample(uLinearSamp, i.uv).rgb;\n"
              + "  float ao = mix(1.0, orm.r, clamp(i.normAoWeather.y, 0.0, 1.0));\n"
              + "  float rough = clamp(i.lightDirRough.w * orm.g, 0.04, 1.0);\n"
@@ -472,6 +487,13 @@ public sealed class MetalRasterPipeline3D : IDisposable {
             nint caArr = NativeMemory.Invoke<nint>(fnSend, rpd, selColorAtts);
             nint ca0 = NativeMemory.Invoke<nint>(fnSend, caArr, selObjAtIdx, 0UL);
             NativeMemory.InvokeVoid(fnSend, ca0, selSetPixelFmt, 70UL);
+            NativeMemory.InvokeVoid(fnSend, ca0, selSetBlendEnabled, 1);
+            NativeMemory.InvokeVoid(fnSend, ca0, selSetRgbBlendOp, 0UL);
+            NativeMemory.InvokeVoid(fnSend, ca0, selSetAlphaBlendOp, 0UL);
+            NativeMemory.InvokeVoid(fnSend, ca0, selSetSrcRgbBlend, 4UL);
+            NativeMemory.InvokeVoid(fnSend, ca0, selSetDstRgbBlend, 5UL);
+            NativeMemory.InvokeVoid(fnSend, ca0, selSetSrcAlphaBlend, 1UL);
+            NativeMemory.InvokeVoid(fnSend, ca0, selSetDstAlphaBlend, 5UL);
             NativeMemory.InvokeVoid(fnSend, rpd, selSetDepthFmt, 252UL);
             NativeMemory.InvokeVoid(fnSend, rpd, selSetRasterSampleCount, 4UL);
             nint psoErr = (nint)0;
@@ -501,19 +523,28 @@ public sealed class MetalRasterPipeline3D : IDisposable {
             NativeMemory.InvokeVoid(fnSend, ctd, selSetStorageMode, 0UL);
             this.colorTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, ctd);
 
+            // Apple Silicon TBDR 优先使用 MTLStorageModeMemoryless (3) 让 4x MSAA 颜色与深度全程留在片上 Tile 内存，失败再回落 Private (2)。
             nint mtd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 70UL, (ulong)this.width, (ulong)this.height, 0);
             NativeMemory.InvokeVoid(fnSend, mtd, selSetTexType, 4UL);
             NativeMemory.InvokeVoid(fnSend, mtd, selSetSampleCount, 4UL);
             NativeMemory.InvokeVoid(fnSend, mtd, selSetUsage, 4UL);
-            NativeMemory.InvokeVoid(fnSend, mtd, selSetStorageMode, 2UL);
+            NativeMemory.InvokeVoid(fnSend, mtd, selSetStorageMode, 3UL);
             this.msaaColorTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, mtd);
+            if (this.msaaColorTex == (nint)0) {
+                NativeMemory.InvokeVoid(fnSend, mtd, selSetStorageMode, 2UL);
+                this.msaaColorTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, mtd);
+            }
 
             nint dtd = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 252UL, (ulong)this.width, (ulong)this.height, 0);
             NativeMemory.InvokeVoid(fnSend, dtd, selSetTexType, 4UL);
             NativeMemory.InvokeVoid(fnSend, dtd, selSetSampleCount, 4UL);
             NativeMemory.InvokeVoid(fnSend, dtd, selSetUsage, 4UL);
-            NativeMemory.InvokeVoid(fnSend, dtd, selSetStorageMode, 2UL);
+            NativeMemory.InvokeVoid(fnSend, dtd, selSetStorageMode, 3UL);
             this.depthTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, dtd);
+            if (this.depthTex == (nint)0) {
+                NativeMemory.InvokeVoid(fnSend, dtd, selSetStorageMode, 2UL);
+                this.depthTex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, dtd);
+            }
 
             nint std = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 252UL, (ulong)ShadowMapSize, (ulong)ShadowMapSize, 0);
             NativeMemory.InvokeVoid(fnSend, std, selSetUsage, 5UL);
@@ -843,6 +874,10 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     }
 
     public bool RenderFrame(List<MetalDrawItem3D> items, float clearR, float clearG, float clearB, float clearA = 1.0f) {
+        return this.RenderFrame(items, null, clearR, clearG, clearB, clearA);
+    }
+
+    public bool RenderFrame(List<MetalDrawItem3D> items, MetalRasterLighting3D sharedFrameLighting, float clearR, float clearG, float clearB, float clearA = 1.0f) {
 #if (MACOS || IOS) && ARM64
         if (!this.ready || items == null) { return false; }
         int slot = this.cbIdx;
@@ -854,12 +889,21 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         nint cbPtr = this.mtl.MappedPointerUnsynced(cbHandle);
         if (cbObj == (nint)0 || cbPtr == (nint)0) { return false; }
 
-        MetalRasterLighting3D shadowLit = null;
-        for (int i = 0; i < drawCount; i = i + 1) {
-            MetalDrawItem3D it = items[i];
-            if (it != null && it.Lighting != null) {
-                WriteInstance(cbPtr + (nint)((long)i * InstanceStrideBytes), it.Lighting);
-                if (shadowLit == null && it.Lighting.ShadowsEnabled) { shadowLit = it.Lighting; }
+        MetalRasterLighting3D shadowLit = (sharedFrameLighting != null && sharedFrameLighting.ShadowsEnabled) ? sharedFrameLighting : null;
+        if (sharedFrameLighting != null) {
+            for (int i = 0; i < drawCount; i = i + 1) {
+                MetalDrawItem3D it = items[i];
+                if (it != null && it.Lighting != null) {
+                    WriteInstance(cbPtr + (nint)((long)i * InstanceStrideBytes), it.Lighting);
+                }
+            }
+        } else {
+            for (int i = 0; i < drawCount; i = i + 1) {
+                MetalDrawItem3D it = items[i];
+                if (it != null && it.Lighting != null) {
+                    WriteInstance(cbPtr + (nint)((long)i * InstanceStrideBytes), it.Lighting);
+                    if (shadowLit == null && it.Lighting.ShadowsEnabled) { shadowLit = it.Lighting; }
+                }
             }
         }
 
@@ -884,7 +928,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                     bool sCbBound = false;
                     for (int i = 0; i < drawCount; i = i + 1) {
                         MetalDrawItem3D it = items[i];
-                        if (it == null || it.Lighting == null || it.Lighting.AlphaCutoff > 0.001f || it.VertexCount <= 0 || it.IndexCount <= 0) { continue; }
+                        if (it == null || it.Lighting == null || it.Lighting.AlphaCutoff > 0.001f || it.Lighting.Roughness < -1.5f || it.VertexCount <= 0 || it.IndexCount <= 0) { continue; }
                         nint vbObj = this.mtl.GetBufferObj(it.VertexBuffer);
                         nint ibObj = this.mtl.GetBufferObj(it.IndexBuffer);
                         if (vbObj == (nint)0 || ibObj == (nint)0) { continue; }
@@ -902,7 +946,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                         int end = i + 1;
                         while (end < drawCount) {
                             MetalDrawItem3D next = items[end];
-                            if (next == null || next.Lighting == null || next.Lighting.AlphaCutoff > 0.001f ||
+                            if (next == null || next.Lighting == null || next.Lighting.AlphaCutoff > 0.001f || next.Lighting.Roughness < -1.5f ||
                                 next.VertexBuffer != it.VertexBuffer || next.VertexCount != it.VertexCount ||
                                 next.IndexBuffer != it.IndexBuffer || next.IndexCount != it.IndexCount) { break; }
                             end++;
@@ -930,13 +974,19 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                 bool cbBound = false;
                 bool frameBound = false;
                 MetalRasterLighting3D lastFrameLit = null;
+                if (sharedFrameLighting != null) {
+                    this.WriteFrameUniforms(frameScratch, sharedFrameLighting);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                    lastFrameLit = sharedFrameLighting;
+                    frameBound = true;
+                }
                 for (int i = 0; i < drawCount; i = i + 1) {
                     MetalDrawItem3D it = items[i];
                     if (it == null || it.Lighting == null || it.VertexCount <= 0 || it.IndexCount <= 0) { continue; }
                     nint vbObj = this.mtl.GetBufferObj(it.VertexBuffer);
                     nint ibObj = this.mtl.GetBufferObj(it.IndexBuffer);
                     if (vbObj == (nint)0 || ibObj == (nint)0) { continue; }
-                    if (!frameBound || !SameFrameUniforms(lastFrameLit, it.Lighting)) {
+                    if (sharedFrameLighting == null && (!frameBound || !SameFrameUniforms(lastFrameLit, it.Lighting))) {
                         this.WriteFrameUniforms(frameScratch, it.Lighting);
                         NativeMemory.InvokeVoid(fnSend, enc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
                         lastFrameLit = it.Lighting;
@@ -968,7 +1018,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                         NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, ormObj, 2UL);
                         lastOrmTex = ormObj;
                     }
-                    // 仅合并相邻且绑定与帧常量完全一致的实例，保持绘制顺序和无效项的边界。
+                    // 仅合并相邻且绑定与帧常量完全一致的实例；共享帧级光照时跳过逐实例 24 字段比对。
                     int end = i + 1;
                     while (end < drawCount) {
                         MetalDrawItem3D next = items[end];
@@ -976,7 +1026,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                             next.NormalTextureHandle != it.NormalTextureHandle || next.OrmTextureHandle != it.OrmTextureHandle ||
                             next.VertexBuffer != it.VertexBuffer || next.VertexCount != it.VertexCount ||
                             next.IndexBuffer != it.IndexBuffer || next.IndexCount != it.IndexCount ||
-                            !SameFrameUniforms(it.Lighting, next.Lighting)) { break; }
+                            (sharedFrameLighting == null && !SameFrameUniforms(it.Lighting, next.Lighting))) { break; }
                         end++;
                     }
                     NativeMemory.InvokeVoid(fnSend, enc, selDrawIndexed, 3UL, (ulong)it.IndexCount, 1UL, ibObj, 0UL, (ulong)(end - i));
