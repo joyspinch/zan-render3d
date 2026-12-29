@@ -189,6 +189,7 @@ public sealed class UniversalRenderer3D : IDisposable {
     private float[] batchEz;
     private float[] batchMinDistSq;
     private float[] batchMaxDistSq;
+    private int[] batchLodSpan;
     private nint frameUniformScratch;
     private float[] shadowLightVpScratch;
 #if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
@@ -977,6 +978,7 @@ public sealed class UniversalRenderer3D : IDisposable {
         float[] nEz = new float[nextCap];
         float[] nMinD2 = new float[nextCap];
         float[] nMaxD2 = new float[nextCap];
+        int[] nLodSpan = new int[nextCap];
         for (int i = 0; i < this.batchCap; i = i + 1) {
             nStart[i] = this.batchStart[i];
             nCount[i] = this.batchCount[i];
@@ -997,6 +999,7 @@ public sealed class UniversalRenderer3D : IDisposable {
             nEz[i] = this.batchEz[i];
             nMinD2[i] = this.batchMinDistSq[i];
             nMaxD2[i] = this.batchMaxDistSq[i];
+            nLodSpan[i] = this.batchLodSpan[i];
         }
         this.batchStart = nStart;
         this.batchCount = nCount;
@@ -1017,6 +1020,7 @@ public sealed class UniversalRenderer3D : IDisposable {
         this.batchEz = nEz;
         this.batchMinDistSq = nMinD2;
         this.batchMaxDistSq = nMaxD2;
+        this.batchLodSpan = nLodSpan;
         this.batchCap = nextCap;
     }
 
@@ -1926,7 +1930,7 @@ public sealed class UniversalRenderer3D : IDisposable {
             float d1Sq = e1 != null ? (b.Lod1StartDist * b.Lod1StartDist) : 1e30f;
             float d2Sq = e2 != null ? (b.Lod2StartDist * b.Lod2StartDist) : 1e30f;
 
-            // LOD0: [0, d1Sq)
+            // LOD0: 逻辑批入口（单 Pass Compute 负责整个 [0..lodCount-1] 归桶，boundsCenter.w = d1Sq, boundsExtent.w = d2Sq）
             this.batchInstBuf[active] = b.GpuInstBuf;
             this.batchStart[active] = 0;
             this.batchCount[active] = b.InstanceCount;
@@ -1940,12 +1944,13 @@ public sealed class UniversalRenderer3D : IDisposable {
             this.batchShadowOk[active] = lodCount == 1 ? b.ShadowCaster : false;
             this.batchCx[active] = cx; this.batchCy[active] = cy; this.batchCz[active] = cz;
             this.batchEx[active] = ex; this.batchEy[active] = ey; this.batchEz[active] = ez;
-            this.batchMinDistSq[active] = 0.0f;
-            this.batchMaxDistSq[active] = d1Sq;
+            this.batchMinDistSq[active] = d1Sq;
+            this.batchMaxDistSq[active] = d2Sq;
+            this.batchLodSpan[active] = lodCount;
             active = active + 1;
 
             if (e1 != null) {
-                // LOD1: [d1Sq, d2Sq)
+                // LOD1: 跟随槽（lodSpan=0，跳过主剔除派发，直接由 LOD0 单 Pass 写入）
                 this.batchInstBuf[active] = b.GpuInstBuf;
                 this.batchStart[active] = 0;
                 this.batchCount[active] = b.InstanceCount;
@@ -1961,10 +1966,11 @@ public sealed class UniversalRenderer3D : IDisposable {
                 this.batchEx[active] = ex; this.batchEy[active] = ey; this.batchEz[active] = ez;
                 this.batchMinDistSq[active] = d1Sq;
                 this.batchMaxDistSq[active] = d2Sq;
+                this.batchLodSpan[active] = 0;
                 active = active + 1;
             }
             if (e2 != null) {
-                // LOD2: [d2Sq, 1e30f)
+                // LOD2: 跟随槽（lodSpan=0，同时承担阴影通道唯一投射）
                 this.batchInstBuf[active] = b.GpuInstBuf;
                 this.batchStart[active] = 0;
                 this.batchCount[active] = b.InstanceCount;
@@ -1980,6 +1986,7 @@ public sealed class UniversalRenderer3D : IDisposable {
                 this.batchEx[active] = ex; this.batchEy[active] = ey; this.batchEz[active] = ez;
                 this.batchMinDistSq[active] = d2Sq;
                 this.batchMaxDistSq[active] = 1e30f;
+                this.batchLodSpan[active] = 0;
                 active = active + 1;
             }
             totalInst = totalInst + b.InstanceCount;
@@ -1989,7 +1996,7 @@ public sealed class UniversalRenderer3D : IDisposable {
         return active;
     }
 
-    // GPU-Driven Compute 视锥剔除 + 距离分段多级 LOD + 间接绘制（Metal / D3D12 / Vulkan 1:1 原生实现）。
+    // GPU-Driven Compute 视锥剔除 + 单 Pass 多级 LOD 归桶 + 间接绘制（Metal / D3D12 / Vulkan 1:1 原生实现）。
     public bool RenderRetainedBatchesGpuCulled(long[] batchHandles, int batchCount, UniversalLighting3D l,
                                                float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
         if (!this.ready || batchHandles == null || batchCount < 0 || batchCount > batchHandles.Length ||
@@ -2019,7 +2026,7 @@ public sealed class UniversalRenderer3D : IDisposable {
                 this.batchTex, this.batchNorm, this.batchOrm, this.batchShadowOk,
                 this.batchCx, this.batchCy, this.batchCz,
                 this.batchEx, this.batchEy, this.batchEz,
-                this.batchMinDistSq, this.batchMaxDistSq,
+                this.batchMinDistSq, this.batchMaxDistSq, this.batchLodSpan,
                 this.clipPlanes, fl, clearR, clearG, clearB, clearA);
             fl.ViewProjColMajor = null;
             if (ok && copyToReadback) {
@@ -2042,7 +2049,7 @@ public sealed class UniversalRenderer3D : IDisposable {
                 this.batchTex, this.batchNorm, this.batchOrm, this.batchShadowOk,
                 this.batchCx, this.batchCy, this.batchCz,
                 this.batchEx, this.batchEy, this.batchEz,
-                this.batchMinDistSq, this.batchMaxDistSq,
+                this.batchMinDistSq, this.batchMaxDistSq, this.batchLodSpan,
                 this.clipPlanes, active,
                 clearR, clearG, clearB, copyToReadback, clearA);
             if (ok && copyToReadback) {
@@ -2064,7 +2071,7 @@ public sealed class UniversalRenderer3D : IDisposable {
                 this.batchTex, this.batchNorm, this.batchOrm, this.batchShadowOk,
                 this.batchCx, this.batchCy, this.batchCz,
                 this.batchEx, this.batchEy, this.batchEz,
-                this.batchMinDistSq, this.batchMaxDistSq,
+                this.batchMinDistSq, this.batchMaxDistSq, this.batchLodSpan,
                 this.clipPlanes, active,
                 clearR, clearG, clearB, copyToReadback, clearA);
             if (ok && copyToReadback) {

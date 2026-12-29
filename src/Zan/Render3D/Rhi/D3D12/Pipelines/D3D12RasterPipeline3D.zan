@@ -960,7 +960,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                                                long[] texHandles, long[] normTexHandles, long[] ormTexHandles, bool[] shadowOk,
                                                float[] boundsCx, float[] boundsCy, float[] boundsCz,
                                                float[] boundsEx, float[] boundsEy, float[] boundsEz,
-                                               float[] minDistSq, float[] maxDistSq,
+                                               float[] minDistSq, float[] maxDistSq, int[] lodSpan,
                                                float[] frustumPlanes24, int batchCount,
                                                float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
         if (!this.SupportsGpuCulling || frameUniforms224 == (nint)0 || frustumPlanes24 == null || frustumPlanes24.Length < 24) { return false; }
@@ -1001,7 +1001,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                 NativeMemory.At<float>(bp, 24L) = boundsCx[b];
                 NativeMemory.At<float>(bp, 25L) = boundsCy[b];
                 NativeMemory.At<float>(bp, 26L) = boundsCz[b];
-                NativeMemory.At<float>(bp, 27L) = minDistSq != null ? minDistSq[b] : 0.0f;
+                NativeMemory.At<float>(bp, 27L) = minDistSq != null ? minDistSq[b] : 1e30f;
                 NativeMemory.At<float>(bp, 28L) = boundsEx[b];
                 NativeMemory.At<float>(bp, 29L) = boundsEy[b];
                 NativeMemory.At<float>(bp, 30L) = boundsEz[b];
@@ -1013,7 +1013,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                 NativeMemory.At<float>(bp, 36L) = camX;
                 NativeMemory.At<float>(bp, 37L) = camY;
                 NativeMemory.At<float>(bp, 38L) = camZ;
-                NativeMemory.At<float>(bp, 39L) = 0.0f;
+                NativeMemory.At<float>(bp, 39L) = (float)(lodSpan != null ? lodSpan[b] : 1);
             }
             if (runShadowPass) {
                 nint lightVpPtr = frameUniforms224 + (nint)64;
@@ -1023,7 +1023,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                     NativeMemory.At<float>(bp, 24L) = boundsCx[b];
                     NativeMemory.At<float>(bp, 25L) = boundsCy[b];
                     NativeMemory.At<float>(bp, 26L) = boundsCz[b];
-                    NativeMemory.At<float>(bp, 27L) = 0.0f;
+                    NativeMemory.At<float>(bp, 27L) = 1e30f;
                     NativeMemory.At<float>(bp, 28L) = boundsEx[b];
                     NativeMemory.At<float>(bp, 29L) = boundsEy[b];
                     NativeMemory.At<float>(bp, 30L) = boundsEz[b];
@@ -1035,7 +1035,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                     NativeMemory.At<float>(bp, 36L) = camX;
                     NativeMemory.At<float>(bp, 37L) = camY;
                     NativeMemory.At<float>(bp, 38L) = camZ;
-                    NativeMemory.At<float>(bp, 39L) = 0.0f;
+                    NativeMemory.At<float>(bp, 39L) = 1.0f;
                 }
             }
             if (cbStaging && !this.d3d.UploadBuffer(this.cullCbBuf, cbPtr, cbTotal, 0L)) { return false; }
@@ -1089,20 +1089,26 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
             for (int b = 0; b < batchCount; b = b + 1) {
                 int cnt = instCounts[b];
                 if (cnt <= 0 || indexCounts[b] <= 0) { continue; }
-                ulong instGpu = this.d3d.GetGpuVirtualAddress(instBufs[b]);
                 ulong visByteOff = (ulong)((long)visOff * 4L);
                 ulong sVisByteOff = (ulong)((long)(totalInst + visOff) * 4L);
                 visOff = visOff + cnt;
+                int span = lodSpan != null ? lodSpan[b] : 1;
+                bool runMain = span > 0;
+                bool runSh = runShadowPass && (shadowOk == null || shadowOk[b]);
+                if (!runMain && !runSh) { continue; }
+                ulong instGpu = this.d3d.GetGpuVirtualAddress(instBufs[b]);
                 if (instGpu == 0UL) { continue; }
                 uint groups = (uint)((cnt + 63) / 64);
-                ulong cbGpu = cullCbBase + (ulong)((long)b * CullCbStrideBytes);
-                ulong aOff = (ulong)((long)b * IndirectArgsStrideBytes);
-                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 37), cl, 0u, cbGpu);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 39), cl, 1u, instGpu);
-                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 2u, visGpu + visByteOff);
-                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 3u, argsGpu + aOff);
-                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, groups, 1u, 1u);
-                if (runShadowPass && (shadowOk == null || shadowOk[b])) {
+                if (runMain) {
+                    ulong cbGpu = cullCbBase + (ulong)((long)b * CullCbStrideBytes);
+                    ulong aOff = (ulong)((long)b * IndirectArgsStrideBytes);
+                    NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 37), cl, 0u, cbGpu);
+                    NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 2u, visGpu + visByteOff);
+                    NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 3u, argsGpu + aOff);
+                    NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, groups, 1u, 1u);
+                }
+                if (runSh) {
                     ulong sCbGpu = cullCbBase + (ulong)((long)(batchCount + b) * CullCbStrideBytes);
                     ulong sAOff = (ulong)((long)(batchCount + b) * IndirectArgsStrideBytes);
                     NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 37), cl, 0u, sCbGpu);
@@ -1503,15 +1509,16 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "    indirectArgs[4] = 0u;\n"
              + "  }\n"
              + "}\n"
-             + "groupshared uint tgCount;\n"
-             + "groupshared uint tgBase;\n"
+             + "groupshared uint tgCount[3];\n"
+             + "groupshared uint tgBase[3];\n"
              + "[numthreads(64, 1, 1)]\n"
              + "void CSFrustumCull(uint3 gid3 : SV_DispatchThreadID, uint3 lid3 : SV_GroupThreadID) {\n"
              + "  uint gid = gid3.x;\n"
              + "  uint lid = lid3.x;\n"
-             + "  if (lid == 0u) { tgCount = 0u; }\n"
+             + "  if (lid < 3u) { tgCount[lid] = 0u; }\n"
              + "  GroupMemoryBarrierWithGroupSync();\n"
              + "  bool vis = false;\n"
+             + "  uint tier = 0u;\n"
              + "  if (gid < counts.x) {\n"
              + "    InstanceData inst = instances[gid];\n"
              + "    float3 c0 = inst.col0.xyz;\n"
@@ -1525,22 +1532,24 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "      float4 pl = planes[k];\n"
              + "      if (dot(pl.xyz, wc) + dot(abs(pl.xyz), we) + pl.w < 0.0) { vis = false; break; }\n"
              + "    }\n"
-             + "    if (vis) {\n"
+             + "    if (vis && camPos.w > 1.5) {\n"
              + "      float3 dv = wc - camPos.xyz;\n"
              + "      float d2 = dot(dv, dv);\n"
-             + "      if (d2 < boundsCenter.w || d2 >= boundsExtent.w) { vis = false; }\n"
+             + "      if (d2 >= boundsCenter.w) {\n"
+             + "        tier = (camPos.w > 2.5 && d2 >= boundsExtent.w) ? 2u : 1u;\n"
+             + "      }\n"
              + "    }\n"
              + "  }\n"
              + "  uint localSlot = 0u;\n"
-             + "  if (vis) { InterlockedAdd(tgCount, 1u, localSlot); }\n"
+             + "  if (vis) { InterlockedAdd(tgCount[tier], 1u, localSlot); }\n"
              + "  GroupMemoryBarrierWithGroupSync();\n"
-             + "  if (lid == 0u) {\n"
-             + "    uint cnt = tgCount;\n"
-             + "    tgBase = 0u;\n"
-             + "    if (cnt > 0u) { InterlockedAdd(indirectArgs[1], cnt, tgBase); }\n"
+             + "  if (lid < 3u) {\n"
+             + "    uint cnt = tgCount[lid];\n"
+             + "    tgBase[lid] = 0u;\n"
+             + "    if (cnt > 0u) { InterlockedAdd(indirectArgs[lid * 16u + 1u], cnt, tgBase[lid]); }\n"
              + "  }\n"
              + "  GroupMemoryBarrierWithGroupSync();\n"
-             + "  if (vis) { visibleIndices[tgBase + localSlot] = gid; }\n"
+             + "  if (vis) { visibleIndices[tier * counts.x + tgBase[tier] + localSlot] = gid; }\n"
              + "}\n";
     }
 

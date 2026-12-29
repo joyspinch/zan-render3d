@@ -584,6 +584,8 @@ public static class Program {
             BenchUniversalRetainedWorldLod(1280, 720, 320, true, false, frames, forceSoft, texPtr);
             BenchUniversalRetainedWorldLod(1280, 720, 320, false, true, frames, forceSoft, texPtr);
             BenchUniversalRetainedWorldLod(1280, 720, 320, true, true, frames, forceSoft, texPtr);
+            BenchUniversalRetainedWorldLod(1280, 720, 500, true, false, frames, forceSoft, texPtr);
+            BenchUniversalRetainedWorldLod(1280, 720, 500, true, true, frames, forceSoft, texPtr);
         } else {
             BenchUniversalRetainedWorldLod(1280, 720, worldSide, true, false, frames, forceSoft, texPtr);
         }

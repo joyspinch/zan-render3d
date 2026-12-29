@@ -989,7 +989,7 @@ public sealed class VulkanRasterPipeline3D {
                                                long[] texHandles, long[] normTexHandles, long[] ormTexHandles, bool[] shadowOk,
                                                float[] boundsCx, float[] boundsCy, float[] boundsCz,
                                                float[] boundsEx, float[] boundsEy, float[] boundsEz,
-                                               float[] minDistSq, float[] maxDistSq,
+                                               float[] minDistSq, float[] maxDistSq, int[] lodSpan,
                                                float[] frustumPlanes24, int batchCount,
                                                float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
         if (!this.SupportsGpuCulling || frameUniforms224 == (nint)0 || frustumPlanes24 == null || frustumPlanes24.Length < 24 || batchCount <= 0) {
@@ -1028,7 +1028,7 @@ public sealed class VulkanRasterPipeline3D {
             NativeMemory.At<float>(bp, 24L) = boundsCx[b];
             NativeMemory.At<float>(bp, 25L) = boundsCy[b];
             NativeMemory.At<float>(bp, 26L) = boundsCz[b];
-            NativeMemory.At<float>(bp, 27L) = minDistSq != null ? minDistSq[b] : 0.0f;
+            NativeMemory.At<float>(bp, 27L) = minDistSq != null ? minDistSq[b] : 1e30f;
             NativeMemory.At<float>(bp, 28L) = boundsEx[b];
             NativeMemory.At<float>(bp, 29L) = boundsEy[b];
             NativeMemory.At<float>(bp, 30L) = boundsEz[b];
@@ -1040,7 +1040,7 @@ public sealed class VulkanRasterPipeline3D {
             NativeMemory.At<float>(bp, 36L) = camX;
             NativeMemory.At<float>(bp, 37L) = camY;
             NativeMemory.At<float>(bp, 38L) = camZ;
-            NativeMemory.At<float>(bp, 39L) = 0.0f;
+            NativeMemory.At<float>(bp, 39L) = (float)(lodSpan != null ? lodSpan[b] : 1);
 
             nint ap = argsPtr + (nint)((long)b * IndirectArgsStrideBytes);
             NativeMemory.At<uint>(ap, 0L) = (uint)ic;
@@ -1062,7 +1062,7 @@ public sealed class VulkanRasterPipeline3D {
                 NativeMemory.At<float>(bp, 24L) = boundsCx[b];
                 NativeMemory.At<float>(bp, 25L) = boundsCy[b];
                 NativeMemory.At<float>(bp, 26L) = boundsCz[b];
-                NativeMemory.At<float>(bp, 27L) = 0.0f;
+                NativeMemory.At<float>(bp, 27L) = 1e30f;
                 NativeMemory.At<float>(bp, 28L) = boundsEx[b];
                 NativeMemory.At<float>(bp, 29L) = boundsEy[b];
                 NativeMemory.At<float>(bp, 30L) = boundsEz[b];
@@ -1074,7 +1074,7 @@ public sealed class VulkanRasterPipeline3D {
                 NativeMemory.At<float>(bp, 36L) = camX;
                 NativeMemory.At<float>(bp, 37L) = camY;
                 NativeMemory.At<float>(bp, 38L) = camZ;
-                NativeMemory.At<float>(bp, 39L) = 0.0f;
+                NativeMemory.At<float>(bp, 39L) = 1.0f;
 
                 nint ap = argsPtr + (nint)((long)sb * IndirectArgsStrideBytes);
                 NativeMemory.At<uint>(ap, 0L) = (uint)ic;
@@ -1110,12 +1110,16 @@ public sealed class VulkanRasterPipeline3D {
         bool needClearShadowLayout = !doShadow && !this.shadowClearedValid;
         nint cmd = this.vk.RawCommandBuffer;
         bool ok = this.vk.SubmitCommandInternal(() => {
-            // Pass 0：Compute GPU 主相机 + 方向光双视锥剔除
+            // Pass 0：Compute GPU 主相机单 Pass Multi-LOD 归桶 + 方向光双视锥剔除
             NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.cullPipeline);
             ulong cLastSet = 0UL; long cLastInst = 0L;
             for (int b = 0; b < batchCount; b = b + 1) {
                 int cnt = instCounts[b]; int ic = indexCounts[b];
                 if (cnt <= 0 || ic <= 0) { continue; }
+                int span = lodSpan != null ? lodSpan[b] : 1;
+                bool runMain = span > 0;
+                bool runSh = doShadow && (shadowOk == null || shadowOk[b]);
+                if (!runMain && !runSh) { continue; }
                 long ib = instBufs[b];
                 ulong cset = (cLastSet != 0UL && ib == cLastInst) ? cLastSet : this.ResolveCullDescSet(ib);
                 if (cset == 0UL) { continue; }
@@ -1125,10 +1129,12 @@ public sealed class VulkanRasterPipeline3D {
                     cLastSet = cset; cLastInst = ib;
                 }
                 uint groups = (uint)((cnt + 63) / 64);
-                NativeMemory.Write<uint>(pcBuf, (uint)b);
-                NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.cullPipeLayout, 0x20u, 0u, 4u, pcBuf);
-                NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, groups, 1u, 1u);
-                if (doShadow && (shadowOk == null || shadowOk[b])) {
+                if (runMain) {
+                    NativeMemory.Write<uint>(pcBuf, (uint)b);
+                    NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.cullPipeLayout, 0x20u, 0u, 4u, pcBuf);
+                    NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, groups, 1u, 1u);
+                }
+                if (runSh) {
                     NativeMemory.Write<uint>(pcBuf, (uint)(batchCount + b));
                     NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.cullPipeLayout, 0x20u, 0u, 4u, pcBuf);
                     NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, groups, 1u, 1u);
