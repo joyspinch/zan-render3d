@@ -29,7 +29,10 @@ public sealed class VulkanRasterPipeline3D {
     public const int VertexStrideBytes = 48;
     public const long InstanceStrideBytes = 112L; // 7 x vec4 = 112B (Model64 + AlbedoRough16 + MetalExpNormAo16 + Extra16)
     private const long IndirectArgsStrideBytes = 64L;
-    private const long CullParamsStrideBytes = 160L; // 10 x vec4 = 160B (6 planes + center/minDistSq + extent/maxDistSq + counts + camPos)
+    private const long CullParamsStrideBytes = 240L; // 15 x vec4 = 240B (6 planes + center/d1Sq + extent/d2Sq + counts + camPos/lodSpan + prevVp[4] + hizInfo)
+    private const int HizWidth = 256;
+    private const int HizHeight = 128;
+    private const int HizTotalFloats = 43691;
     private const int ShadowMapSize = 1024;
     private const long FrameUboBytes = 224L;
     private const uint VkFormatR8G8B8A8Unorm = 37u;
@@ -77,12 +80,21 @@ public sealed class VulkanRasterPipeline3D {
     private ulong instFragShader;
     private ulong instShadowPipeline;
     private ulong instGraphicsPipeline;
-    // GPU-Driven Compute 视锥剔除 + 间接绘制管线资源（与 Metal / D3D12 1:1 对齐）
+    // GPU-Driven Compute 视锥/Hi-Z 遮挡剔除 + 间接绘制管线资源（与 Metal / D3D12 1:1 对齐）
     private ulong cullDescSetLayout;
     private ulong cullDescPool;
     private ulong cullPipeLayout;
     private ulong cullShader;
     private ulong cullPipeline;
+    private ulong hizDescSetLayout;
+    private ulong hizDescPool;
+    private ulong hizDescSet;
+    private ulong hizPipeLayout;
+    private ulong hizBuild0Shader;
+    private ulong hizReduceShader;
+    private ulong hizBuild0Pipeline;
+    private ulong hizReducePipeline;
+    private long hizBuf;
     private ulong indDescSetLayout;
     private ulong indDescPool;
     private ulong indPipeLayout;
@@ -210,20 +222,45 @@ public sealed class VulkanRasterPipeline3D {
             }
         }
 
-        // GPU-Driven Compute 视锥剔除 + 间接绘制管线（1:1 对齐 Metal / D3D12）
+        // GPU-Driven Compute 视锥/Hi-Z 遮挡剔除 + 间接绘制管线（1:1 对齐 Metal / D3D12）
         if (this.instFragShader != 0UL && this.vk.FnCmdDispatch != (nint)0 && this.vk.FnCmdDrawIndexedIndirect != (nint)0) {
             this.cullDescSetLayout = this.vk.CreateDescSetLayout(
-                new uint[] { 7u, 7u, 7u, 7u },
-                new uint[] { 0x20u, 0x20u, 0x20u, 0x20u });
+                new uint[] { 7u, 7u, 7u, 7u, 7u },
+                new uint[] { 0x20u, 0x20u, 0x20u, 0x20u, 0x20u });
             this.cullDescPool = this.vk.CreateDescPool(
                 1024u, 0u,
                 new uint[] { 7u },
-                new uint[] { 4096u });
+                new uint[] { 5120u });
             if (this.cullDescSetLayout != 0UL && this.cullDescPool != 0UL) {
                 this.cullShader = this.vk.CreateShaderModule(VulkanPbrShaders3D.BuildGpuCullComputeSpirv());
                 this.cullPipeLayout = this.vk.CreatePipelineLayout(this.cullDescSetLayout, 0x20u, 4u);
                 if (this.cullShader != 0UL && this.cullPipeLayout != 0UL) {
                     this.cullPipeline = this.vk.CreateComputePipeline(this.cullShader, this.cullPipeLayout);
+                }
+            }
+            this.hizBuf = this.vk.CreateBuffer((long)HizTotalFloats * 4L, GpuBufferUsage3D.Storage);
+            if (this.hizBuf != 0L) {
+                this.hizDescSetLayout = this.vk.CreateDescSetLayout(
+                    new uint[] { 1u, 7u },
+                    new uint[] { 0x20u, 0x20u });
+                this.hizDescPool = this.vk.CreateDescPool(
+                    2u, 0u,
+                    new uint[] { 1u, 7u },
+                    new uint[] { 2u, 2u });
+                if (this.hizDescSetLayout != 0UL && this.hizDescPool != 0UL) {
+                    this.hizDescSet = this.vk.AllocDescSet(this.hizDescPool, this.hizDescSetLayout);
+                    ulong hizVk = this.vk.GetVkBufferHandle(this.hizBuf);
+                    if (this.hizDescSet != 0UL && hizVk != 0UL) {
+                        this.vk.UpdateSingleImageDesc(this.hizDescSet, 0u, 1u, this.shadowSampler, this.depthView, 4u);
+                        this.vk.UpdateSingleBufferDesc(this.hizDescSet, 1u, 7u, hizVk, 0xFFFFFFFFFFFFFFFFUL);
+                    }
+                    this.hizBuild0Shader = this.vk.CreateShaderModule(VulkanPbrShaders3D.BuildHizBuild0ComputeSpirv());
+                    this.hizReduceShader = this.vk.CreateShaderModule(VulkanPbrShaders3D.BuildHizReduceComputeSpirv());
+                    this.hizPipeLayout = this.vk.CreatePipelineLayout(this.hizDescSetLayout, 0x20u, 16u);
+                    if (this.hizPipeLayout != 0UL) {
+                        if (this.hizBuild0Shader != 0UL) { this.hizBuild0Pipeline = this.vk.CreateComputePipeline(this.hizBuild0Shader, this.hizPipeLayout); }
+                        if (this.hizReduceShader != 0UL) { this.hizReducePipeline = this.vk.CreateComputePipeline(this.hizReduceShader, this.hizPipeLayout); }
+                    }
                 }
             }
             this.indDescSetLayout = this.vk.CreateDescSetLayout(
@@ -926,12 +963,15 @@ public sealed class VulkanRasterPipeline3D {
         ulong visVk = this.vk.GetVkBufferHandle(this.cullVisBuf);
         ulong argsVk = this.vk.GetVkBufferHandle(this.cullArgsBuf);
         if (paramsVk == 0UL || instVk == 0UL || visVk == 0UL || argsVk == 0UL) { return 0UL; }
+        ulong hizVk = this.hizBuf != 0L ? this.vk.GetVkBufferHandle(this.hizBuf) : 0UL;
+        if (hizVk == 0UL) { hizVk = visVk; }
         dset = this.vk.AllocDescSet(this.cullDescPool, this.cullDescSetLayout);
         if (dset == 0UL) { return 0UL; }
         this.vk.UpdateSingleBufferDesc(dset, 0u, 7u, paramsVk, 0xFFFFFFFFFFFFFFFFUL);
         this.vk.UpdateSingleBufferDesc(dset, 1u, 7u, instVk, 0xFFFFFFFFFFFFFFFFUL);
         this.vk.UpdateSingleBufferDesc(dset, 2u, 7u, visVk, 0xFFFFFFFFFFFFFFFFUL);
         this.vk.UpdateSingleBufferDesc(dset, 3u, 7u, argsVk, 0xFFFFFFFFFFFFFFFFUL);
+        this.vk.UpdateSingleBufferDesc(dset, 4u, 7u, hizVk, 0xFFFFFFFFFFFFFFFFUL);
         if (this.cullDescSets != null) { this.cullDescSets[instBuf] = dset; }
         return dset;
     }
@@ -982,7 +1022,7 @@ public sealed class VulkanRasterPipeline3D {
         }
     }
 
-    // GPU-Driven 双视锥（主相机 + 方向光正交阴影）Compute 视锥剔除 + 间接绘制（单次提交，1:1 对齐 Metal / D3D12）。
+    // GPU-Driven 双视锥（主相机 + 方向光正交阴影）Compute 视锥/Hi-Z 遮挡剔除 + 间接绘制（单次提交，1:1 对齐 Metal / D3D12）。
     public bool RenderRetainedBatchesGpuCulled(nint frameUniforms224, long[] instBufs, int[] instCounts,
                                                long[] vertexBufs, int[] vertexCounts,
                                                long[] indexBufs, int[] indexCounts,
@@ -991,11 +1031,15 @@ public sealed class VulkanRasterPipeline3D {
                                                float[] boundsEx, float[] boundsEy, float[] boundsEz,
                                                float[] minDistSq, float[] maxDistSq, int[] lodSpan,
                                                float[] frustumPlanes24, int batchCount,
-                                               float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
+                                               float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f,
+                                               bool useHiZ = false, bool buildHiZ = false, float[] prevVp16 = null) {
         if (!this.SupportsGpuCulling || frameUniforms224 == (nint)0 || frustumPlanes24 == null || frustumPlanes24.Length < 24 || batchCount <= 0) {
             return false;
         }
         bool doShadow = NativeMemory.At<float>(frameUniforms224, 52L) > 0.5f && batchCount > 0;
+        bool canHiZ = this.hizBuild0Pipeline != 0UL && this.hizReducePipeline != 0UL && this.hizDescSet != 0UL && this.hizPipeLayout != 0UL;
+        bool activeHiZ = canHiZ && useHiZ && prevVp16 != null && prevVp16.Length >= 16;
+        bool runBuildHiZ = canHiZ && buildHiZ;
         float camX = NativeMemory.At<float>(frameUniforms224, 36L);
         float camY = NativeMemory.At<float>(frameUniforms224, 37L);
         float camZ = NativeMemory.At<float>(frameUniforms224, 38L);
@@ -1041,6 +1085,15 @@ public sealed class VulkanRasterPipeline3D {
             NativeMemory.At<float>(bp, 37L) = camY;
             NativeMemory.At<float>(bp, 38L) = camZ;
             NativeMemory.At<float>(bp, 39L) = (float)(lodSpan != null ? lodSpan[b] : 1);
+            if (activeHiZ) {
+                for (int m = 0; m < 16; m = m + 1) { NativeMemory.At<float>(bp, (long)(40 + m)) = prevVp16[m]; }
+            } else {
+                for (int m = 0; m < 16; m = m + 1) { NativeMemory.At<float>(bp, (long)(40 + m)) = 0.0f; }
+            }
+            NativeMemory.At<float>(bp, 56L) = activeHiZ ? 1.0f : 0.0f;
+            NativeMemory.At<float>(bp, 57L) = 0.5f;
+            NativeMemory.At<float>(bp, 58L) = (float)HizWidth;
+            NativeMemory.At<float>(bp, 59L) = (float)HizHeight;
 
             nint ap = argsPtr + (nint)((long)b * IndirectArgsStrideBytes);
             NativeMemory.At<uint>(ap, 0L) = (uint)ic;
@@ -1075,6 +1128,11 @@ public sealed class VulkanRasterPipeline3D {
                 NativeMemory.At<float>(bp, 37L) = camY;
                 NativeMemory.At<float>(bp, 38L) = camZ;
                 NativeMemory.At<float>(bp, 39L) = 1.0f;
+                for (int m = 0; m < 16; m = m + 1) { NativeMemory.At<float>(bp, (long)(40 + m)) = 0.0f; }
+                NativeMemory.At<float>(bp, 56L) = 0.0f;
+                NativeMemory.At<float>(bp, 57L) = 0.5f;
+                NativeMemory.At<float>(bp, 58L) = (float)HizWidth;
+                NativeMemory.At<float>(bp, 59L) = (float)HizHeight;
 
                 nint ap = argsPtr + (nint)((long)sb * IndirectArgsStrideBytes);
                 NativeMemory.At<uint>(ap, 0L) = (uint)ic;
@@ -1110,7 +1168,7 @@ public sealed class VulkanRasterPipeline3D {
         bool needClearShadowLayout = !doShadow && !this.shadowClearedValid;
         nint cmd = this.vk.RawCommandBuffer;
         bool ok = this.vk.SubmitCommandInternal(() => {
-            // Pass 0：Compute GPU 主相机单 Pass Multi-LOD 归桶 + 方向光双视锥剔除
+            // Pass 0：Compute GPU 主相机单 Pass Multi-LOD 归桶 + Hi-Z 遮挡 + 方向光双视锥剔除
             NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.cullPipeline);
             ulong cLastSet = 0UL; long cLastInst = 0L;
             for (int b = 0; b < batchCount; b = b + 1) {
@@ -1183,7 +1241,7 @@ public sealed class VulkanRasterPipeline3D {
                 NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
             }
 
-            // Pass 2：主 PBR 间接绘制（读取主相机视锥剔除后的 args[b]）
+            // Pass 2：主 PBR 间接绘制（读取主相机视锥/Hi-Z 剔除后的 args[b]）
             NativeMemory.InvokeVoid(this.vk.FnCmdBeginRenderPass, cmd, rpbi, 0u);
             NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 0u, this.indGraphicsPipeline);
             NativeMemory.InvokeVoid(this.vk.FnCmdSetViewport, cmd, 0u, 1u, vpStruct);
@@ -1219,6 +1277,42 @@ public sealed class VulkanRasterPipeline3D {
                 NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, (ulong)((long)b * IndirectArgsStrideBytes), 1u, 20u);
             }
             NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
+
+            // Pass 3：Temporal Hi-Z 深度金字塔构建（256x128 9-Mip 最大深度归约，depthImage 已在 DEPTH_STENCIL_READ_ONLY_OPTIMAL）
+            if (runBuildHiZ) {
+                this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0400u, 0x0800u, 0x0400u, 0x0020u);
+                NativeMemory.Write<ulong>(dsArr, this.hizDescSet);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.hizPipeLayout, 0u, 1u, dsArr, 0u, (nint)0);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.hizBuild0Pipeline);
+                NativeMemory.At<uint>(pcBuf, 0L) = (uint)this.width;
+                NativeMemory.At<uint>(pcBuf, 1L) = (uint)this.height;
+                NativeMemory.At<uint>(pcBuf, 2L) = (uint)HizWidth;
+                NativeMemory.At<uint>(pcBuf, 3L) = (uint)HizHeight;
+                NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.hizPipeLayout, 0x20u, 0u, 16u, pcBuf);
+                NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, (uint)((HizWidth + 7) / 8), (uint)((HizHeight + 7) / 8), 1u);
+                this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0800u, 0x0800u, 0x0040u, 0x0020u);
+
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.hizReducePipeline);
+                int sw = HizWidth;
+                int sh = HizHeight;
+                uint srcOff = 0u;
+                for (int mip = 1; mip < 9; mip = mip + 1) {
+                    int dw = sw > 1 ? (sw / 2) : 1;
+                    int dh = sh > 1 ? (sh / 2) : 1;
+                    uint dstOff = srcOff + (uint)(sw * sh);
+                    NativeMemory.At<uint>(pcBuf, 0L) = (uint)sw;
+                    NativeMemory.At<uint>(pcBuf, 1L) = (uint)sh;
+                    NativeMemory.At<uint>(pcBuf, 2L) = srcOff;
+                    NativeMemory.At<uint>(pcBuf, 3L) = dstOff;
+                    NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.hizPipeLayout, 0x20u, 0u, 16u, pcBuf);
+                    NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, (uint)((dw + 7) / 8), (uint)((dh + 7) / 8), 1u);
+                    this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0800u, 0x0800u, 0x0040u, 0x0020u);
+                    sw = dw;
+                    sh = dh;
+                    srcOff = dstOff;
+                }
+            }
+
             if (copyToReadback && rbVkBuf != 0UL) {
                 this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0100u, 0x0800u, 0x0400u, 0x1000u);
                 NativeMemory.InvokeVoid(this.vk.FnCmdCopyImageToBuffer, cmd, this.colorImage, 6u, rbVkBuf, 1u, copyRegion);
@@ -1284,6 +1378,7 @@ public sealed class VulkanRasterPipeline3D {
             if (this.cullParamsBuf != 0L) { this.vk.DestroyBuffer(this.cullParamsBuf); this.cullParamsBuf = 0L; }
             if (this.cullArgsBuf != 0L) { this.vk.DestroyBuffer(this.cullArgsBuf); this.cullArgsBuf = 0L; }
             if (this.cullVisBuf != 0L) { this.vk.DestroyBuffer(this.cullVisBuf); this.cullVisBuf = 0L; }
+            if (this.hizBuf != 0L) { this.vk.DestroyBuffer(this.hizBuf); this.hizBuf = 0L; }
             this.cullBatchCap = 0;
             this.cullVisCap = 0;
             this.lastGpuCullBatches = 0;
@@ -1298,6 +1393,14 @@ public sealed class VulkanRasterPipeline3D {
             this.vk.DestroyShaderModule(ref this.indShadowVertShader);
             this.vk.DestroyDescPool(ref this.indDescPool);
             this.vk.DestroyDescSetLayout(ref this.indDescSetLayout);
+            this.vk.DestroyPipeline(ref this.hizReducePipeline);
+            this.vk.DestroyPipeline(ref this.hizBuild0Pipeline);
+            this.vk.DestroyPipelineLayout(ref this.hizPipeLayout);
+            this.vk.DestroyShaderModule(ref this.hizReduceShader);
+            this.vk.DestroyShaderModule(ref this.hizBuild0Shader);
+            this.vk.DestroyDescPool(ref this.hizDescPool);
+            this.vk.DestroyDescSetLayout(ref this.hizDescSetLayout);
+            this.hizDescSet = 0UL;
             this.vk.DestroyPipeline(ref this.cullPipeline);
             this.vk.DestroyPipelineLayout(ref this.cullPipeLayout);
             this.vk.DestroyShaderModule(ref this.cullShader);

@@ -46,6 +46,9 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
     private const uint StateCopySource = 0x800u;
     private const long IndirectArgsStrideBytes = 64L;
     private const long CullCbStrideBytes = 256L;
+    private const int HizWidth = 256;
+    private const int HizHeight = 128;
+    private const int HizTotalFloats = 43691;
 
     private D3D12Device3D d3d;
     private int width;
@@ -61,6 +64,10 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
     private nint cullRootSig;
     private nint cullResetPso;
     private nint cullComputePso;
+    private nint hizRootSig;
+    private nint hizBuild0Pso;
+    private nint hizReducePso;
+    private nint hizRes;
     private nint drawIndexedCmdSig;
     private long cullCbBuf;
     private int cullCbCap;
@@ -84,6 +91,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
     private uint srvIncrement;
     private nint colorTex;
     private nint depthTex;
+    private ulong depthSrvGpu;
     private nint shadowTex;
     private ulong shadowSrvGpu;
     private float[] lightVpScratch;
@@ -953,7 +961,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         }
     }
 
-    // GPU-Driven 双视锥（主相机 + 方向光正交阴影）Compute 视锥剔除 + ExecuteIndirect（与 Metal / Vulkan 1:1 对齐）。
+    // GPU-Driven 双视锥（主相机 + 方向光正交阴影）Compute 视锥/Hi-Z 遮挡剔除 + ExecuteIndirect（与 Metal / Vulkan 1:1 对齐）。
     public bool RenderRetainedBatchesGpuCulled(nint frameUniforms224, long[] instBufs, int[] instCounts,
                                                long[] vertexBufs, int[] vertexCounts,
                                                long[] indexBufs, int[] indexCounts,
@@ -962,7 +970,8 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                                                float[] boundsEx, float[] boundsEy, float[] boundsEz,
                                                float[] minDistSq, float[] maxDistSq, int[] lodSpan,
                                                float[] frustumPlanes24, int batchCount,
-                                               float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
+                                               float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f,
+                                               bool useHiZ = false, bool buildHiZ = false, float[] prevVp16 = null) {
         if (!this.SupportsGpuCulling || frameUniforms224 == (nint)0 || frustumPlanes24 == null || frustumPlanes24.Length < 24) { return false; }
         ulong frameCbGpu = 0UL;
         if (!this.UploadFrameCbRaw(frameUniforms224, out frameCbGpu)) { return false; }
@@ -986,6 +995,12 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         ulong argsGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.cullArgsRes, 11), this.cullArgsRes);
         ulong visGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.cullVisRes, 11), this.cullVisRes);
         if (cullCbBase == 0UL || argsGpu == 0UL || visGpu == 0UL) { return false; }
+
+        ulong hizGpu = this.hizRes != (nint)0 ? NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.hizRes, 11), this.hizRes) : 0UL;
+        bool canHiZ = this.hizRootSig != (nint)0 && this.hizBuild0Pso != (nint)0 && this.hizReducePso != (nint)0 && hizGpu != 0UL && this.depthSrvGpu != 0UL;
+        bool activeHiZ = canHiZ && useHiZ && prevVp16 != null && prevVp16.Length >= 16;
+        bool runBuildHiZ = canHiZ && buildHiZ;
+        ulong bindHizGpu = hizGpu != 0UL ? hizGpu : visGpu;
 
         long cbTotal = (long)(totalArgsSlots > 0 ? totalArgsSlots : 1) * CullCbStrideBytes;
         nint cbPtr = this.d3d.MappedUploadPointer(this.cullCbBuf, cbTotal);
@@ -1014,6 +1029,15 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                 NativeMemory.At<float>(bp, 37L) = camY;
                 NativeMemory.At<float>(bp, 38L) = camZ;
                 NativeMemory.At<float>(bp, 39L) = (float)(lodSpan != null ? lodSpan[b] : 1);
+                if (activeHiZ) {
+                    for (int m = 0; m < 16; m = m + 1) { NativeMemory.At<float>(bp, (long)(40 + m)) = prevVp16[m]; }
+                } else {
+                    for (int m = 0; m < 16; m = m + 1) { NativeMemory.At<float>(bp, (long)(40 + m)) = 0.0f; }
+                }
+                NativeMemory.At<float>(bp, 56L) = activeHiZ ? 1.0f : 0.0f;
+                NativeMemory.At<float>(bp, 57L) = -0.5f;
+                NativeMemory.At<float>(bp, 58L) = (float)HizWidth;
+                NativeMemory.At<float>(bp, 59L) = (float)HizHeight;
             }
             if (runShadowPass) {
                 nint lightVpPtr = frameUniforms224 + (nint)64;
@@ -1036,6 +1060,11 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                     NativeMemory.At<float>(bp, 37L) = camY;
                     NativeMemory.At<float>(bp, 38L) = camZ;
                     NativeMemory.At<float>(bp, 39L) = 1.0f;
+                    for (int m = 0; m < 16; m = m + 1) { NativeMemory.At<float>(bp, (long)(40 + m)) = 0.0f; }
+                    NativeMemory.At<float>(bp, 56L) = 0.0f;
+                    NativeMemory.At<float>(bp, 57L) = -0.5f;
+                    NativeMemory.At<float>(bp, 58L) = (float)HizWidth;
+                    NativeMemory.At<float>(bp, 59L) = (float)HizHeight;
                 }
             }
             if (cbStaging && !this.d3d.UploadBuffer(this.cullCbBuf, cbPtr, cbTotal, 0L)) { return false; }
@@ -1062,6 +1091,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         nint shadowVp = this.frameScratch + (nint)240;
         nint shadowSc = this.frameScratch + (nint)264;
         nint shadowDsvPtr = this.frameScratch + (nint)280;
+        nint hizConsts = this.frameScratch + (nint)288;
         nint argsRbRes = copyToReadback ? this.d3d.GetResourcePtr(this.cullArgsReadbackBuf) : (nint)0;
 
         bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
@@ -1085,6 +1115,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
             D3D12Helper.EmitUavBarrier(cl, bar, this.cullArgsRes);
 
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.cullComputePso);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 39), cl, 4u, bindHizGpu);
             int visOff = 0;
             for (int b = 0; b < batchCount; b = b + 1) {
                 int cnt = instCounts[b];
@@ -1216,6 +1247,46 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                 if (ormSrvGpu != lastOrmSrv) { NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 32), cl, 3u, ormSrvGpu); lastOrmSrv = ormSrvGpu; }
                 ulong aOff = (ulong)((long)b * IndirectArgsStrideBytes);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 59), cl, this.drawIndexedCmdSig, 1u, this.cullArgsRes, aOff, (nint)0, 0UL);
+            }
+
+            // Pass 3: Temporal Hi-Z 深度金字塔构建（256x128 9-Mip 最大深度归约，供下一帧保守遮挡剔除使用）
+            if (runBuildHiZ) {
+                D3D12Helper.EmitTransition(cl, bar, this.depthTex, StateDepthWrite, StateNonPixelShaderResource);
+                D3D12Helper.EmitTransition(cl, bar, this.hizRes, StateNonPixelShaderResource, StateUnorderedAccess);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 28), cl, 1u, heapArr);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 29), cl, this.hizRootSig);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.hizBuild0Pso);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, this.depthSrvGpu);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 2u, hizGpu);
+                NativeMemory.At<uint>(hizConsts, 0L) = (uint)this.width;
+                NativeMemory.At<uint>(hizConsts, 1L) = (uint)this.height;
+                NativeMemory.At<uint>(hizConsts, 2L) = (uint)HizWidth;
+                NativeMemory.At<uint>(hizConsts, 3L) = (uint)HizHeight;
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 35), cl, 0u, 4u, hizConsts, 0u);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, (uint)((HizWidth + 7) / 8), (uint)((HizHeight + 7) / 8), 1u);
+                D3D12Helper.EmitUavBarrier(cl, bar, this.hizRes);
+
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.hizReducePso);
+                int sw = HizWidth;
+                int sh = HizHeight;
+                uint srcOff = 0u;
+                for (int mip = 1; mip < 9; mip = mip + 1) {
+                    int dw = sw > 1 ? (sw / 2) : 1;
+                    int dh = sh > 1 ? (sh / 2) : 1;
+                    uint dstOff = srcOff + (uint)(sw * sh);
+                    NativeMemory.At<uint>(hizConsts, 0L) = (uint)sw;
+                    NativeMemory.At<uint>(hizConsts, 1L) = (uint)sh;
+                    NativeMemory.At<uint>(hizConsts, 2L) = srcOff;
+                    NativeMemory.At<uint>(hizConsts, 3L) = dstOff;
+                    NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 35), cl, 0u, 4u, hizConsts, 0u);
+                    NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, (uint)((dw + 7) / 8), (uint)((dh + 7) / 8), 1u);
+                    D3D12Helper.EmitUavBarrier(cl, bar, this.hizRes);
+                    sw = dw;
+                    sh = dh;
+                    srcOff = dstOff;
+                }
+                D3D12Helper.EmitTransition(cl, bar, this.hizRes, StateUnorderedAccess, StateNonPixelShaderResource);
+                D3D12Helper.EmitTransition(cl, bar, this.depthTex, StateNonPixelShaderResource, StateDepthWrite);
             }
 
             if (copyToReadback) {
@@ -1486,7 +1557,10 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "  float4 boundsExtent;\n"
              + "  uint4 counts;\n"
              + "  float4 camPos;\n"
+             + "  float4 prevVp[4];\n"
+             + "  float4 hizInfo;\n"
              + "};\n"
+             + "static const uint HIZ_MIP_OFF[9] = { 0u, 32768u, 40960u, 43008u, 43520u, 43648u, 43680u, 43688u, 43690u };\n"
              + "struct InstanceData {\n"
              + "  float4 col0;\n"
              + "  float4 col1;\n"
@@ -1497,6 +1571,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "  float4 uExtra;\n"
              + "};\n"
              + "StructuredBuffer<InstanceData> instances : register(t0);\n"
+             + "StructuredBuffer<float> hizBuf : register(t1);\n"
              + "RWStructuredBuffer<uint> visibleIndices : register(u0);\n"
              + "RWStructuredBuffer<uint> indirectArgs : register(u1);\n"
              + "[numthreads(1, 1, 1)]\n"
@@ -1532,6 +1607,41 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "      float4 pl = planes[k];\n"
              + "      if (dot(pl.xyz, wc) + dot(abs(pl.xyz), we) + pl.w < 0.0) { vis = false; break; }\n"
              + "    }\n"
+             + "    if (vis && hizInfo.x > 0.5) {\n"
+             + "      float minU = 1.0, maxU = 0.0, minV = 1.0, maxV = 0.0, minZ = 1.0;\n"
+             + "      bool straddle = false;\n"
+             + "      [unroll] for (int ci = 0; ci < 8; ++ci) {\n"
+             + "        float3 cp = wc + float3((ci & 1) ? we.x : -we.x, (ci & 2) ? we.y : -we.y, (ci & 4) ? we.z : -we.z);\n"
+             + "        float4 cl = prevVp[0] * cp.x + prevVp[1] * cp.y + prevVp[2] * cp.z + prevVp[3];\n"
+             + "        if (cl.w <= 0.001) { straddle = true; break; }\n"
+             + "        float iw = 1.0 / cl.w;\n"
+             + "        float u = cl.x * iw * 0.5 + 0.5;\n"
+             + "        float v = cl.y * iw * hizInfo.y + 0.5;\n"
+             + "        float z = cl.z * iw;\n"
+             + "        minU = min(minU, u); maxU = max(maxU, u);\n"
+             + "        minV = min(minV, v); maxV = max(maxV, v);\n"
+             + "        minZ = min(minZ, z);\n"
+             + "      }\n"
+             + "      if (!straddle && minZ > 0.0) {\n"
+             + "        minU = saturate(minU); maxU = saturate(maxU);\n"
+             + "        minV = saturate(minV); maxV = saturate(maxV);\n"
+             + "        float maxSpan = max((maxU - minU) * hizInfo.z, (maxV - minV) * hizInfo.w);\n"
+             + "        int mip = maxSpan <= 1.0 ? 0 : min(8, (int)ceil(log2(maxSpan)));\n"
+             + "        uint mw = max(1u, 256u >> (uint)mip);\n"
+             + "        uint mh = max(1u, 128u >> (uint)mip);\n"
+             + "        uint baseOff = HIZ_MIP_OFF[mip];\n"
+             + "        uint ix0 = min(mw - 1u, (uint)(minU * (float)mw));\n"
+             + "        uint ix1 = min(mw - 1u, (uint)(maxU * (float)mw));\n"
+             + "        uint iy0 = min(mh - 1u, (uint)(minV * (float)mh));\n"
+             + "        uint iy1 = min(mh - 1u, (uint)(maxV * (float)mh));\n"
+             + "        float d00 = hizBuf[baseOff + iy0 * mw + ix0];\n"
+             + "        float d10 = hizBuf[baseOff + iy0 * mw + ix1];\n"
+             + "        float d01 = hizBuf[baseOff + iy1 * mw + ix0];\n"
+             + "        float d11 = hizBuf[baseOff + iy1 * mw + ix1];\n"
+             + "        float maxDepth = max(max(d00, d10), max(d01, d11));\n"
+             + "        if (minZ > maxDepth + 0.0005) { vis = false; }\n"
+             + "      }\n"
+             + "    }\n"
              + "    if (vis && camPos.w > 1.5) {\n"
              + "      float3 dv = wc - camPos.xyz;\n"
              + "      float d2 = dot(dv, dv);\n"
@@ -1553,15 +1663,52 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "}\n";
     }
 
+    public static string BuildHizHlslSource() {
+        return "cbuffer HizCB : register(b0) { uint4 p; };\n"
+             + "Texture2D<float> depthTex : register(t0);\n"
+             + "RWStructuredBuffer<float> hizBuf : register(u0);\n"
+             + "[numthreads(8, 8, 1)]\n"
+             + "void CSHizBuild0(uint3 gid : SV_DispatchThreadID) {\n"
+             + "  if (gid.x >= p.z || gid.y >= p.w) { return; }\n"
+             + "  uint x0 = (gid.x * p.x) / p.z;\n"
+             + "  uint x1 = min(p.x, max(x0 + 1u, ((gid.x + 1u) * p.x) / p.z));\n"
+             + "  uint y0 = (gid.y * p.y) / p.w;\n"
+             + "  uint y1 = min(p.y, max(y0 + 1u, ((gid.y + 1u) * p.y) / p.w));\n"
+             + "  float dMax = 0.0;\n"
+             + "  for (uint y = y0; y < y1; ++y) {\n"
+             + "    for (uint x = x0; x < x1; ++x) {\n"
+             + "      dMax = max(dMax, depthTex.Load(int3(x, y, 0)));\n"
+             + "    }\n"
+             + "  }\n"
+             + "  hizBuf[gid.y * p.z + gid.x] = dMax;\n"
+             + "}\n"
+             + "[numthreads(8, 8, 1)]\n"
+             + "void CSHizReduce(uint3 gid : SV_DispatchThreadID) {\n"
+             + "  uint dw = max(1u, p.x >> 1u);\n"
+             + "  uint dh = max(1u, p.y >> 1u);\n"
+             + "  if (gid.x >= dw || gid.y >= dh) { return; }\n"
+             + "  uint sx0 = gid.x * 2u;\n"
+             + "  uint sx1 = min(sx0 + 1u, p.x - 1u);\n"
+             + "  uint sy0 = gid.y * 2u;\n"
+             + "  uint sy1 = min(sy0 + 1u, p.y - 1u);\n"
+             + "  float d00 = hizBuf[p.z + sy0 * p.x + sx0];\n"
+             + "  float d10 = hizBuf[p.z + sy0 * p.x + sx1];\n"
+             + "  float d01 = hizBuf[p.z + sy1 * p.x + sx0];\n"
+             + "  float d11 = hizBuf[p.z + sy1 * p.x + sx1];\n"
+             + "  hizBuf[p.w + gid.y * dw + gid.x] = max(max(d00, d10), max(d01, d11));\n"
+             + "}\n";
+    }
+
     private void CreateGpuCullPipelines(nint dev) {
-        nint crps = NativeMemory.Alloc(128); // 4 x 32B
+        nint crps = NativeMemory.Alloc(160); // 5 x 32B
         if (crps != (nint)0) {
             try {
-                D3D12Helper.WriteRootDescriptor(crps + (nint)0,  2u, 0u, 0u); // CBV b0
-                D3D12Helper.WriteRootDescriptor(crps + (nint)32, 3u, 0u, 0u); // SRV t0
-                D3D12Helper.WriteRootDescriptor(crps + (nint)64, 4u, 0u, 0u); // UAV u0
-                D3D12Helper.WriteRootDescriptor(crps + (nint)96, 4u, 1u, 0u); // UAV u1
-                this.cullRootSig = D3D12Helper.CreateRootSignature(dev, 4u, crps, 0u, (nint)0, 0u);
+                D3D12Helper.WriteRootDescriptor(crps + (nint)0,   2u, 0u, 0u); // CBV b0
+                D3D12Helper.WriteRootDescriptor(crps + (nint)32,  3u, 0u, 0u); // SRV t0
+                D3D12Helper.WriteRootDescriptor(crps + (nint)64,  4u, 0u, 0u); // UAV u0
+                D3D12Helper.WriteRootDescriptor(crps + (nint)96,  4u, 1u, 0u); // UAV u1
+                D3D12Helper.WriteRootDescriptor(crps + (nint)128, 3u, 1u, 0u); // SRV t1 (hizBuf)
+                this.cullRootSig = D3D12Helper.CreateRootSignature(dev, 5u, crps, 0u, (nint)0, 0u);
             } finally {
                 NativeMemory.Free(crps);
             }
@@ -1570,6 +1717,33 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
             string cullHlsl = BuildGpuCullHlslSource();
             this.cullResetPso = D3D12Helper.CompileCsPso(dev, this.cullRootSig, cullHlsl, "CSResetIndirect");
             this.cullComputePso = D3D12Helper.CompileCsPso(dev, this.cullRootSig, cullHlsl, "CSFrustumCull");
+        }
+        nint hrng = NativeMemory.Alloc(20);
+        nint hrps = NativeMemory.Alloc(96); // 3 x 32B
+        if (hrng != (nint)0 && hrps != (nint)0) {
+            try {
+                D3D12Helper.WriteDescRange(hrng, 0u, 1u, 0u); // t0 depthTex
+                NativeMemory.Fill(hrps, 0, 96);
+                NativeMemory.Write<uint>(hrps + (nint)0,  1u); // D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS
+                NativeMemory.Write<uint>(hrps + (nint)4,  0u); // b0
+                NativeMemory.Write<uint>(hrps + (nint)8,  0u); // space0
+                NativeMemory.Write<uint>(hrps + (nint)12, 4u); // 4 uints
+                NativeMemory.Write<uint>(hrps + (nint)24, 0u); // VISIBILITY_ALL
+                D3D12Helper.WriteRootTable(hrps + (nint)32, 1u, hrng, 0u);     // Param1: DescTable t0
+                D3D12Helper.WriteRootDescriptor(hrps + (nint)64, 4u, 0u, 0u);  // Param2: RootUAV u0
+                this.hizRootSig = D3D12Helper.CreateRootSignature(dev, 3u, hrps, 0u, (nint)0, 0u);
+            } finally {
+                NativeMemory.Free(hrps);
+                NativeMemory.Free(hrng);
+            }
+        } else {
+            if (hrps != (nint)0) { NativeMemory.Free(hrps); }
+            if (hrng != (nint)0) { NativeMemory.Free(hrng); }
+        }
+        if (this.hizRootSig != (nint)0) {
+            string hizHlsl = BuildHizHlslSource();
+            this.hizBuild0Pso = D3D12Helper.CompileCsPso(dev, this.hizRootSig, hizHlsl, "CSHizBuild0");
+            this.hizReducePso = D3D12Helper.CompileCsPso(dev, this.hizRootSig, hizHlsl, "CSHizReduce");
         }
         nint argDesc = NativeMemory.Alloc(16);
         nint csDesc = NativeMemory.Alloc(24);
@@ -1745,7 +1919,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
             if (hr < 0 || colObj == (nint)0) { return false; }
             this.colorTex = colObj;
 
-            NativeMemory.Write<uint>(rd + (nint)32, DxgiFormatD32Float);
+            NativeMemory.Write<uint>(rd + (nint)32, DxgiFormatR32Typeless);
             NativeMemory.Write<uint>(rd + (nint)48, 2u); // ALLOW_DEPTH_STENCIL
             NativeMemory.Fill(dClear, 0, 20);
             NativeMemory.Write<uint>(dClear + (nint)0, DxgiFormatD32Float);
@@ -1773,8 +1947,16 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         this.shadowDsvCpuHandle = sdsvH;
 
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 20), dev, this.colorTex, (nint)0, this.rtvCpuHandle);
-        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 21), dev, this.depthTex, (nint)0, this.dsvCpuHandle);
+        D3D12Helper.CreateDsvD32(dev, this.depthTex, this.dsvCpuHandle);
         D3D12Helper.CreateDsvD32(dev, this.shadowTex, this.shadowDsvCpuHandle);
+
+        int depthSlot = this.AllocTextureSlot();
+        if (depthSlot >= 0) {
+            ulong depthSrvCpu = this.srvCpuBase + (ulong)depthSlot * (ulong)this.srvIncrement;
+            this.depthSrvGpu = this.srvGpuBase + (ulong)depthSlot * (ulong)this.srvIncrement;
+            D3D12Helper.CreateTex2DSrv(dev, this.depthTex, DxgiFormatR32Float, depthSrvCpu);
+        }
+        this.hizRes = D3D12Helper.CreateUavBuffer(dev, (ulong)((long)HizTotalFloats * 4L), StateNonPixelShaderResource);
 
         int shadowSlot = this.AllocTextureSlot();
         if (shadowSlot < 0) { return false; }
@@ -1798,6 +1980,10 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         this.cullArgsReadbackCap = 0;
         this.lastGpuCullBatches = 0;
         this.lastGpuCullHadShadow = false;
+        D3D12Com.Release(ref this.hizRes);
+        D3D12Com.Release(ref this.hizReducePso);
+        D3D12Com.Release(ref this.hizBuild0Pso);
+        D3D12Com.Release(ref this.hizRootSig);
         D3D12Com.Release(ref this.cullVisRes);
         D3D12Com.Release(ref this.cullArgsRes);
         D3D12Com.Release(ref this.drawIndexedCmdSig);
@@ -1831,6 +2017,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         this.whiteSrvGpu = 0UL;
         this.flatNormalTexHandle = 0L;
         this.flatNormalSrvGpu = 0UL;
+        this.depthSrvGpu = 0UL;
         this.shadowSrvGpu = 0UL;
         if (this.texScratch != (nint)0) { NativeMemory.Free(this.texScratch); this.texScratch = (nint)0; }
         if (this.frameScratch != (nint)0) { NativeMemory.Free(this.frameScratch); this.frameScratch = (nint)0; }

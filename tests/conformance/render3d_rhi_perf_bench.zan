@@ -547,6 +547,116 @@ public static class Program {
         NativeMemory.Free(v2); NativeMemory.Free(i2);
     }
 
+    private static void BenchUniversalRetainedWorldHiZ(int w, int h, int side, bool enableHiZ, bool withShadows,
+                                                       int frames, bool forceSoft, nint cubeV, nint cubeI, nint texPtr) {
+        UniversalRenderer3D r = new UniversalRenderer3D();
+        bool ok = forceSoft
+            ? r.InitializeBackend(GpuBackendKind3D.Software, w, h, UniversalRenderer3D.DeviceIndexAuto)
+            : r.InitializeAuto(w, h);
+        if (!ok || !r.IsReady) {
+            Console.WriteLine("SKIP UniversalRetainedWorldHiZ " + w.ToString() + "x" + h.ToString() + " (init failed)");
+            r.Dispose();
+            return;
+        }
+        nint v0; int vc0; nint i0; int ic0;
+        nint v1; int vc1; nint i1; int ic1;
+        nint v2; int vc2; nint i2; int ic2;
+        AllocUvSphere(16, 12, out v0, out vc0, out i0, out ic0); // 384 tris
+        AllocUvSphere(8, 6, out v1, out vc1, out i1, out ic1);   // 96 tris
+        AllocUvSphere(4, 3, out v2, out vc2, out i2, out ic2);   // 24 tris
+
+        long mCube = r.CreateMesh(cubeV, 24, cubeI, 36);
+        long m0 = r.CreateMesh(v0, vc0, i0, ic0);
+        long m1 = r.CreateMesh(v1, vc1, i1, ic1);
+        long m2 = r.CreateMesh(v2, vc2, i2, ic2);
+        long tex = r.CreateTextureRgba8(64, 64, texPtr);
+
+        int count = side * side;
+        long occBatch = r.CreateRetainedBatch(mCube, tex, 1);
+        nint occMapped = occBatch != 0L ? r.MapRetainedBatch(occBatch) : (nint)0;
+        long sphereBatch = r.CreateRetainedBatch(m0, tex, count);
+        nint sphereMapped = sphereBatch != 0L ? r.MapRetainedBatch(sphereBatch) : (nint)0;
+        if (occBatch == 0L || occMapped == (nint)0 || sphereBatch == 0L || sphereMapped == (nint)0) {
+            Console.WriteLine("SKIP UniversalRetainedWorldHiZ " + w.ToString() + "x" + h.ToString() + " (batch failed)");
+            if (sphereBatch != 0L) { r.DestroyRetainedBatch(sphereBatch); }
+            if (occBatch != 0L) { r.DestroyRetainedBatch(occBatch); }
+            r.DestroyTexture(tex);
+            r.DestroyMesh(m2); r.DestroyMesh(m1); r.DestroyMesh(m0); r.DestroyMesh(mCube);
+            r.Dispose();
+            NativeMemory.Free(v0); NativeMemory.Free(i0);
+            NativeMemory.Free(v1); NativeMemory.Free(i1);
+            NativeMemory.Free(v2); NativeMemory.Free(i2);
+            return;
+        }
+        // 大型前景遮挡墙（横跨视锥前方，位于相机 (0,16,26) 与远处 10 万高模球之间）
+        UniversalRenderer3D.WriteRetainedInstanceTRS(
+            occMapped, 0,
+            0.0f, 9.0f, 16.0f,
+            34.0f, 14.0f, 1.0f,
+            0.48f, 0.52f, 0.60f,
+            0.55f, 0.10f, 1.0f);
+        r.SetRetainedBatchCount(occBatch, 1);
+
+        r.SetRetainedBatchLods(sphereBatch, m1, 28.0f, m2, 48.0f);
+        float half = (float)(side - 1) * 0.5f;
+        for (int i = 0; i < count; i = i + 1) {
+            int gx = i % side;
+            int gz = i / side;
+            UniversalRenderer3D.WriteRetainedInstanceTRS(
+                sphereMapped, i,
+                ((float)gx - half) * 1.8f, 0.0f, ((float)gz - half) * 1.8f,
+                1.0f, 1.0f, 1.0f,
+                0.70f + 0.30f * (float)(gx % 3) * 0.5f,
+                0.70f + 0.30f * (float)(gz % 3) * 0.5f,
+                0.85f,
+                0.45f, 0.15f, 1.0f);
+        }
+        r.SetRetainedBatchCount(sphereBatch, count);
+
+        long[] batches = new long[] { occBatch, sphereBatch };
+        r.HiZOcclusionEnabled = enableHiZ;
+
+        UniversalLighting3D lit = new UniversalLighting3D();
+        lit.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+            0.0f, 16.0f, 26.0f, 0.0f, 0.0f, 0.0f, 50.0f * 3.14159265f / 180.0f, (float)w / (float)h, 0.2f, 80.0f, true);
+        lit.CamPosX = 0.0f; lit.CamPosY = 16.0f; lit.CamPosZ = 26.0f;
+        lit.LightDirX = 0.45f; lit.LightDirY = 0.78f; lit.LightDirZ = 0.42f;
+        lit.ShadowsEnabled = withShadows;
+        lit.ShadowHalfExtent = 36.0f;
+        lit.ShadowStrength = 0.65f;
+
+        int warm = forceSoft ? 1 : 5;
+        for (int w0 = 0; w0 < warm; w0 = w0 + 1) {
+            r.RenderRetainedBatchesGpuCulled(batches, 2, lit, 0.05f, 0.08f, 0.14f, w0 == warm - 1);
+        }
+
+        long t0 = Stopwatch.GetMicroseconds();
+        for (int f = 0; f < frames; f = f + 1) {
+            r.RenderRetainedBatchesGpuCulled(batches, 2, lit, 0.05f, 0.08f, 0.14f, f == frames - 1);
+        }
+        long elapsedUs = Stopwatch.GetMicroseconds() - t0;
+        double avgMs = (double)elapsedUs / 1000.0 / (double)frames;
+        double fps = avgMs > 0.001 ? (1000.0 / avgMs) : 0.0;
+        string modeTag = (enableHiZ ? "retained-gpucull-hiz" : "retained-gpucull-occ") + (withShadows ? "+sh" : "");
+        string budget120 = avgMs <= 8.33 ? "ok" : "OVER";
+        string shPart = withShadows ? (" | shVis=" + r.LastRetainedShadowVisibleInstances.ToString()) : "";
+        Console.WriteLine("UniversalRaster [" + BackendName(r.ActiveBackend) + "] " + modeTag + " "
+            + count.ToString() + "xSphere384 @" + w.ToString() + "x" + h.ToString()
+            + " | " + FmtMs(avgMs) + " ms/f (" + ((long)fps).ToString() + " FPS) | vis="
+            + r.LastRetainedVisibleInstances.ToString() + shPart + " | culled="
+            + r.LastCulledMeshCount.ToString() + " | dc="
+            + r.LastRetainedDrawCalls.ToString() + " | 120Hz=" + budget120);
+
+        r.DestroyRetainedBatch(sphereBatch);
+        r.DestroyRetainedBatch(occBatch);
+        r.DestroyTexture(tex);
+        r.DestroyMesh(m2); r.DestroyMesh(m1); r.DestroyMesh(m0); r.DestroyMesh(mCube);
+        r.Dispose();
+        NativeMemory.Free(v0); NativeMemory.Free(i0);
+        NativeMemory.Free(v1); NativeMemory.Free(i1);
+        NativeMemory.Free(v2); NativeMemory.Free(i2);
+    }
+
     public static int Main(string[] args) {
         int frames = 10;
         bool forceSoft = false;
@@ -586,8 +696,13 @@ public static class Program {
             BenchUniversalRetainedWorldLod(1280, 720, 320, true, true, frames, forceSoft, texPtr);
             BenchUniversalRetainedWorldLod(1280, 720, 500, true, false, frames, forceSoft, texPtr);
             BenchUniversalRetainedWorldLod(1280, 720, 500, true, true, frames, forceSoft, texPtr);
+            BenchUniversalRetainedWorldHiZ(1280, 720, 320, false, false, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorldHiZ(1280, 720, 320, true, false, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorldHiZ(1280, 720, 320, false, true, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorldHiZ(1280, 720, 320, true, true, frames, forceSoft, vPtr, iPtr, texPtr);
         } else {
             BenchUniversalRetainedWorldLod(1280, 720, worldSide, true, false, frames, forceSoft, texPtr);
+            BenchUniversalRetainedWorldHiZ(1280, 720, worldSide, true, false, frames, forceSoft, vPtr, iPtr, texPtr);
         }
         BenchInstancedShadow(640, 360, 400, frames, forceSoft, vPtr, iPtr);
         BenchInstancedShadow(1280, 720, 400, frames, forceSoft, vPtr, iPtr);

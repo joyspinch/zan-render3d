@@ -200,11 +200,15 @@ public sealed class UniversalRenderer3D : IDisposable {
     private List<OpenGlDrawItem3D> glItemPool;
 #endif
     private float[] clipPlanes = new float[28];
+    private float[] prevViewProj = new float[16];
+    private bool hizValid;
     private int culledMeshes;
     private int lastRetainedVisibleInstances;
     private int lastRetainedShadowVisibleInstances;
     private int lastRetainedDrawCalls;
     public bool FrustumCullingEnabled = true;
+    public bool HiZOcclusionEnabled = false;
+    public void InvalidateHiZ() { this.hizValid = false; }
     public int LastCulledMeshCount { get { return this.culledMeshes; } }
     public int LastRetainedVisibleInstances { get { return this.lastRetainedVisibleInstances; } }
     public int LastRetainedShadowVisibleInstances { get { return this.lastRetainedShadowVisibleInstances; } }
@@ -2017,6 +2021,10 @@ public sealed class UniversalRenderer3D : IDisposable {
             return this.RenderRetainedBatches(batchHandles, 0, l, clearR, clearG, clearB, copyToReadback, clearA);
         }
 
+        bool buildHiZ = this.HiZOcclusionEnabled;
+        bool useHiZ = this.HiZOcclusionEnabled && this.hizValid;
+        float[] prevVpArg = useHiZ ? this.prevViewProj : null;
+
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
             MetalRasterLighting3D fl = this.FillMetalFrameLighting(l);
@@ -2027,14 +2035,23 @@ public sealed class UniversalRenderer3D : IDisposable {
                 this.batchCx, this.batchCy, this.batchCz,
                 this.batchEx, this.batchEy, this.batchEz,
                 this.batchMinDistSq, this.batchMaxDistSq, this.batchLodSpan,
-                this.clipPlanes, fl, clearR, clearG, clearB, clearA);
+                this.clipPlanes, fl, clearR, clearG, clearB, clearA,
+                useHiZ, buildHiZ, prevVpArg);
             fl.ViewProjColMajor = null;
-            if (ok && copyToReadback) {
-                if (this.mtlDev != null) { this.mtlDev.WaitIdle(); }
-                int vis = this.mtlPipe.ReadLastGpuCulledVisibleTotal();
-                this.lastRetainedVisibleInstances = vis;
-                this.lastRetainedShadowVisibleInstances = this.mtlPipe.ReadLastGpuCulledShadowVisibleTotal();
-                this.culledMeshes = totalInst > vis ? (totalInst - vis) : 0;
+            if (ok) {
+                if (buildHiZ) {
+                    for (int m = 0; m < 16; m = m + 1) { this.prevViewProj[m] = l.ViewProjColMajor[m]; }
+                    this.hizValid = true;
+                } else {
+                    this.hizValid = false;
+                }
+                if (copyToReadback) {
+                    if (this.mtlDev != null) { this.mtlDev.WaitIdle(); }
+                    int vis = this.mtlPipe.ReadLastGpuCulledVisibleTotal();
+                    this.lastRetainedVisibleInstances = vis;
+                    this.lastRetainedShadowVisibleInstances = this.mtlPipe.ReadLastGpuCulledShadowVisibleTotal();
+                    this.culledMeshes = totalInst > vis ? (totalInst - vis) : 0;
+                }
             }
             return ok;
         }
@@ -2051,12 +2068,21 @@ public sealed class UniversalRenderer3D : IDisposable {
                 this.batchEx, this.batchEy, this.batchEz,
                 this.batchMinDistSq, this.batchMaxDistSq, this.batchLodSpan,
                 this.clipPlanes, active,
-                clearR, clearG, clearB, copyToReadback, clearA);
-            if (ok && copyToReadback) {
-                int vis = this.d3dPipe.ReadLastGpuCulledVisibleTotal();
-                this.lastRetainedVisibleInstances = vis;
-                this.lastRetainedShadowVisibleInstances = this.d3dPipe.ReadLastGpuCulledShadowVisibleTotal();
-                this.culledMeshes = totalInst > vis ? (totalInst - vis) : 0;
+                clearR, clearG, clearB, copyToReadback, clearA,
+                useHiZ, buildHiZ, prevVpArg);
+            if (ok) {
+                if (buildHiZ) {
+                    for (int m = 0; m < 16; m = m + 1) { this.prevViewProj[m] = l.ViewProjColMajor[m]; }
+                    this.hizValid = true;
+                } else {
+                    this.hizValid = false;
+                }
+                if (copyToReadback) {
+                    int vis = this.d3dPipe.ReadLastGpuCulledVisibleTotal();
+                    this.lastRetainedVisibleInstances = vis;
+                    this.lastRetainedShadowVisibleInstances = this.d3dPipe.ReadLastGpuCulledShadowVisibleTotal();
+                    this.culledMeshes = totalInst > vis ? (totalInst - vis) : 0;
+                }
             }
             return ok;
         }
@@ -2073,12 +2099,21 @@ public sealed class UniversalRenderer3D : IDisposable {
                 this.batchEx, this.batchEy, this.batchEz,
                 this.batchMinDistSq, this.batchMaxDistSq, this.batchLodSpan,
                 this.clipPlanes, active,
-                clearR, clearG, clearB, copyToReadback, clearA);
-            if (ok && copyToReadback) {
-                int vis = this.vkPipe.ReadLastGpuCulledVisibleTotal();
-                this.lastRetainedVisibleInstances = vis;
-                this.lastRetainedShadowVisibleInstances = this.vkPipe.ReadLastGpuCulledShadowVisibleTotal();
-                this.culledMeshes = totalInst > vis ? (totalInst - vis) : 0;
+                clearR, clearG, clearB, copyToReadback, clearA,
+                useHiZ, buildHiZ, prevVpArg);
+            if (ok) {
+                if (buildHiZ) {
+                    for (int m = 0; m < 16; m = m + 1) { this.prevViewProj[m] = l.ViewProjColMajor[m]; }
+                    this.hizValid = true;
+                } else {
+                    this.hizValid = false;
+                }
+                if (copyToReadback) {
+                    int vis = this.vkPipe.ReadLastGpuCulledVisibleTotal();
+                    this.lastRetainedVisibleInstances = vis;
+                    this.lastRetainedShadowVisibleInstances = this.vkPipe.ReadLastGpuCulledShadowVisibleTotal();
+                    this.culledMeshes = totalInst > vis ? (totalInst - vis) : 0;
+                }
             }
             return ok;
         }
@@ -2309,6 +2344,7 @@ public sealed class UniversalRenderer3D : IDisposable {
     }
 
     public void Dispose() {
+        this.hizValid = false;
         if (this.retainedBatches != null) {
             List<UniversalRetainedBatch3D> rlist = new List<UniversalRetainedBatch3D>();
             foreach (long k in this.retainedBatches) { rlist.Add(this.retainedBatches[k]); }
