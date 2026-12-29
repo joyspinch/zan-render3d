@@ -727,11 +727,12 @@ public static class Program {
         long elapsedUs = Stopwatch.GetMicroseconds() - t0;
         double avgMs = (double)elapsedUs / 1000.0 / (double)frames;
         double fps = avgMs > 0.001 ? (1000.0 / avgMs) : 0.0;
-        string modeTag = (useMega ? "retained-gpucull-16mega" : "retained-gpucull-16sep") + (withShadows ? "+sh" : "");
+        string kStr = meshKinds.ToString();
+        string modeTag = (useMega ? ("retained-gpucull-" + kStr + "mega") : ("retained-gpucull-" + kStr + "sep")) + (withShadows ? "+sh" : "");
         string budget120 = avgMs <= 8.33 ? "ok" : "OVER";
         string shPart = withShadows ? (" | shVis=" + r.LastRetainedShadowVisibleInstances.ToString()) : "";
         Console.WriteLine("UniversalRaster [" + BackendName(r.ActiveBackend) + "] " + modeTag + " "
-            + totalCount.ToString() + "x16Mesh @" + w.ToString() + "x" + h.ToString()
+            + totalCount.ToString() + "x" + kStr + "Mesh @" + w.ToString() + "x" + h.ToString()
             + " | " + FmtMs(avgMs) + " ms/f (" + ((long)fps).ToString() + " FPS) | vis="
             + r.LastRetainedVisibleInstances.ToString() + shPart + " | culled="
             + r.LastCulledMeshCount.ToString() + " | dc="
@@ -739,6 +740,90 @@ public static class Program {
 
         for (int k = 0; k < meshKinds; k = k + 1) {
             if (batches[k] != 0L) { r.DestroyRetainedBatch(batches[k]); }
+            if (meshes[k] != 0L) { r.DestroyMesh(meshes[k]); }
+        }
+        r.DestroyTexture(tex);
+        r.Dispose();
+    }
+
+    private static void BenchUniversalRetainedMegaWorld(int w, int h, int side, int meshKinds, bool withShadows,
+                                                        int frames, bool forceSoft, nint texPtr) {
+        UniversalRenderer3D r = new UniversalRenderer3D();
+        bool ok = forceSoft
+            ? r.InitializeBackend(GpuBackendKind3D.Software, w, h, UniversalRenderer3D.DeviceIndexAuto)
+            : r.InitializeAuto(w, h);
+        if (!ok || !r.IsReady) {
+            Console.WriteLine("SKIP UniversalRetainedMegaWorld " + w.ToString() + "x" + h.ToString() + " (init failed)");
+            r.Dispose();
+            return;
+        }
+        long tex = r.CreateTextureRgba8(64, 64, texPtr);
+        long[] meshes = new long[meshKinds];
+        int[] meshCaps = new int[meshKinds];
+        int totalCount = side * side;
+        int perMesh = (totalCount + meshKinds - 1) / meshKinds;
+        for (int k = 0; k < meshKinds; k = k + 1) {
+            int segs = 6 + (k % 4) * 2;
+            int rings = 4 + (k % 3) * 2;
+            nint mv; int mvc; nint mi; int mic;
+            AllocUvSphere(segs, rings, out mv, out mvc, out mi, out mic);
+            meshes[k] = r.CreateMegaMesh(mv, mvc, mi, mic);
+            NativeMemory.Free(mv); NativeMemory.Free(mi);
+            meshCaps[k] = perMesh;
+        }
+        long world = r.CreateRetainedMegaWorldBatch(meshes, meshCaps, meshKinds, tex, 0L, 0L, true);
+        nint mapped = world != 0L ? r.MapRetainedMegaWorldBatch(world) : (nint)0;
+        float half = (float)(side - 1) * 0.5f;
+        if (mapped != (nint)0) {
+            for (int i = 0; i < totalCount; i = i + 1) {
+                int k = i % meshKinds;
+                int gx = i % side;
+                int gz = i / side;
+                UniversalRenderer3D.WriteRetainedWorldInstanceTRS(
+                    mapped, i, k,
+                    ((float)gx - half) * 1.8f, 0.0f, ((float)gz - half) * 1.8f,
+                    1.0f, 1.0f, 1.0f,
+                    0.65f + 0.35f * (float)(k % 4) * 0.33f,
+                    0.65f + 0.35f * (float)((k / 4) % 4) * 0.33f,
+                    0.85f,
+                    0.45f, 0.15f, 1.0f);
+            }
+            r.SetRetainedMegaWorldCount(world, totalCount);
+        }
+
+        UniversalLighting3D lit = new UniversalLighting3D();
+        lit.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+            0.0f, 16.0f, 26.0f, 0.0f, 0.0f, 0.0f, 50.0f * 3.14159265f / 180.0f, (float)w / (float)h, 0.2f, 80.0f, true);
+        lit.CamPosX = 0.0f; lit.CamPosY = 16.0f; lit.CamPosZ = 26.0f;
+        lit.LightDirX = 0.45f; lit.LightDirY = 0.78f; lit.LightDirZ = 0.42f;
+        lit.ShadowsEnabled = withShadows;
+        lit.ShadowHalfExtent = 36.0f;
+        lit.ShadowStrength = 0.65f;
+
+        int warm = forceSoft ? 1 : 5;
+        for (int w0 = 0; w0 < warm; w0 = w0 + 1) {
+            r.RenderRetainedMegaWorldGpuCulled(world, lit, 0.05f, 0.08f, 0.14f, w0 == warm - 1);
+        }
+        long t0 = Stopwatch.GetMicroseconds();
+        for (int f = 0; f < frames; f = f + 1) {
+            r.RenderRetainedMegaWorldGpuCulled(world, lit, 0.05f, 0.08f, 0.14f, f == frames - 1);
+        }
+        long elapsedUs = Stopwatch.GetMicroseconds() - t0;
+        double avgMs = (double)elapsedUs / 1000.0 / (double)frames;
+        double fps = avgMs > 0.001 ? (1000.0 / avgMs) : 0.0;
+        string kStr = meshKinds.ToString();
+        string modeTag = "retained-gpucull-" + kStr + "world" + (withShadows ? "+sh" : "");
+        string budget120 = avgMs <= 8.33 ? "ok" : "OVER";
+        string shPart = withShadows ? (" | shVis=" + r.LastRetainedShadowVisibleInstances.ToString()) : "";
+        Console.WriteLine("UniversalRaster [" + BackendName(r.ActiveBackend) + "] " + modeTag + " "
+            + totalCount.ToString() + "x" + kStr + "Mesh @" + w.ToString() + "x" + h.ToString()
+            + " | " + FmtMs(avgMs) + " ms/f (" + ((long)fps).ToString() + " FPS) | vis="
+            + r.LastRetainedVisibleInstances.ToString() + shPart + " | culled="
+            + r.LastCulledMeshCount.ToString() + " | dc="
+            + r.LastRetainedDrawCalls.ToString() + " | 120Hz=" + budget120);
+
+        if (world != 0L) { r.DestroyRetainedMegaWorldBatch(world); }
+        for (int k = 0; k < meshKinds; k = k + 1) {
             if (meshes[k] != 0L) { r.DestroyMesh(meshes[k]); }
         }
         r.DestroyTexture(tex);
@@ -794,12 +879,17 @@ public static class Program {
             BenchUniversalRetainedWorldHiZ(1280, 720, 320, true, true, true, frames, forceSoft, vPtr, iPtr, texPtr);
             BenchUniversalRetainedWorldMega(1280, 720, 320, 16, false, false, frames, forceSoft, texPtr);
             BenchUniversalRetainedWorldMega(1280, 720, 320, 16, true, false, frames, forceSoft, texPtr);
+            BenchUniversalRetainedMegaWorld(1280, 720, 320, 16, false, frames, forceSoft, texPtr);
             BenchUniversalRetainedWorldMega(1280, 720, 320, 16, false, true, frames, forceSoft, texPtr);
             BenchUniversalRetainedWorldMega(1280, 720, 320, 16, true, true, frames, forceSoft, texPtr);
+            BenchUniversalRetainedMegaWorld(1280, 720, 320, 16, true, frames, forceSoft, texPtr);
+            BenchUniversalRetainedMegaWorld(1280, 720, 320, 64, false, frames, forceSoft, texPtr);
+            BenchUniversalRetainedMegaWorld(1280, 720, 320, 64, true, frames, forceSoft, texPtr);
         } else {
             BenchUniversalRetainedWorldLod(1280, 720, worldSide, true, false, frames, forceSoft, texPtr);
             BenchUniversalRetainedWorldHiZ(1280, 720, worldSide, true, true, false, frames, forceSoft, vPtr, iPtr, texPtr);
             BenchUniversalRetainedWorldMega(1280, 720, worldSide, 16, true, false, frames, forceSoft, texPtr);
+            BenchUniversalRetainedMegaWorld(1280, 720, worldSide, 16, false, frames, forceSoft, texPtr);
         }
         BenchInstancedShadow(640, 360, 400, frames, forceSoft, vPtr, iPtr);
         BenchInstancedShadow(1280, 720, 400, frames, forceSoft, vPtr, iPtr);

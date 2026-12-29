@@ -133,6 +133,23 @@ internal sealed class UniversalRetainedBatch3D {
     public float Lod2StartDist;
 }
 
+internal sealed class UniversalRetainedMegaWorld3D {
+    public long Handle;
+    public long[] MeshHandles;
+    public int[] MeshMaxInstances;
+    public int[] MeshVisBases;
+    public int MeshCount;
+    public int TotalCapacity;
+    public int InstanceCount;
+    public long TextureHandle;
+    public long NormalTextureHandle;
+    public long OrmTextureHandle;
+    public bool ShadowCaster;
+    public long GpuInstBuf;
+    public nint MappedPtr;
+    public nint OwnedNativePtr;
+}
+
 public sealed class UniversalRenderer3D : IDisposable {
     public const int VertexStrideBytes = 48; // pos(12) + normal(12) + uv(8) + color(16)
     public const long RetainedInstanceStrideBytes = 112L; // uModel(64) + uAlbedoRough(16) + uMetalExpNormAo(16) + uExtra(16)
@@ -247,9 +264,11 @@ public sealed class UniversalRenderer3D : IDisposable {
     private Dictionary<long, UniversalCpuTex3D> cpuTextures;
     private UniversalCpuTex3D[] fastCpuTex;
     private Dictionary<long, UniversalRetainedBatch3D> retainedBatches;
+    private Dictionary<long, UniversalRetainedMegaWorld3D> retainedMegaWorlds;
     private long nextMeshHandle = 1L;
     private long nextCpuTexHandle = 1L;
     private long nextRetainedBatchHandle = 1L;
+    private long nextRetainedMegaWorldHandle = 1L;
 
     public UniversalRenderer3D() {
         this.activeBackend = GpuBackendKind3D.Software;
@@ -261,6 +280,7 @@ public sealed class UniversalRenderer3D : IDisposable {
         this.cpuTextures = new Dictionary<long, UniversalCpuTex3D>();
         this.fastCpuTex = new UniversalCpuTex3D[FastCpuTexCap];
         this.retainedBatches = new Dictionary<long, UniversalRetainedBatch3D>();
+        this.retainedMegaWorlds = new Dictionary<long, UniversalRetainedMegaWorld3D>();
     }
 
     [AlwaysInline]
@@ -2011,6 +2031,33 @@ public sealed class UniversalRenderer3D : IDisposable {
         NativeMemory.At<float>(dst, 27L) = 0.0f;
     }
 
+    [AlwaysInline]
+    public static void WriteRetainedWorldInstanceTRS(nint mappedPtr, int index, int meshSlot,
+                                                     float tx, float ty, float tz,
+                                                     float sx, float sy, float sz,
+                                                     float albedoR, float albedoG, float albedoB,
+                                                     float roughness, float metallic, float exposure = 1.0f,
+                                                     float normalScale = 1.0f, float aoStrength = 1.0f, float alphaCutoff = 0.0f) {
+        if (mappedPtr == (nint)0 || index < 0) { return; }
+        nint dst = mappedPtr + (nint)((long)index * RetainedInstanceStrideBytes);
+        NativeMemory.At<float>(dst, 0L) = sx;   NativeMemory.At<float>(dst, 1L) = 0.0f; NativeMemory.At<float>(dst, 2L) = 0.0f; NativeMemory.At<float>(dst, 3L) = 0.0f;
+        NativeMemory.At<float>(dst, 4L) = 0.0f; NativeMemory.At<float>(dst, 5L) = sy;   NativeMemory.At<float>(dst, 6L) = 0.0f; NativeMemory.At<float>(dst, 7L) = 0.0f;
+        NativeMemory.At<float>(dst, 8L) = 0.0f; NativeMemory.At<float>(dst, 9L) = 0.0f; NativeMemory.At<float>(dst, 10L) = sz;  NativeMemory.At<float>(dst, 11L) = 0.0f;
+        NativeMemory.At<float>(dst, 12L) = tx;  NativeMemory.At<float>(dst, 13L) = ty;  NativeMemory.At<float>(dst, 14L) = tz;  NativeMemory.At<float>(dst, 15L) = 1.0f;
+        NativeMemory.At<float>(dst, 16L) = albedoR;
+        NativeMemory.At<float>(dst, 17L) = albedoG;
+        NativeMemory.At<float>(dst, 18L) = albedoB;
+        NativeMemory.At<float>(dst, 19L) = roughness;
+        NativeMemory.At<float>(dst, 20L) = metallic;
+        NativeMemory.At<float>(dst, 21L) = exposure;
+        NativeMemory.At<float>(dst, 22L) = normalScale;
+        NativeMemory.At<float>(dst, 23L) = aoStrength;
+        NativeMemory.At<float>(dst, 24L) = alphaCutoff;
+        NativeMemory.At<uint>(dst, 25L) = (uint)(meshSlot >= 0 ? meshSlot : 0);
+        NativeMemory.At<float>(dst, 26L) = 0.0f;
+        NativeMemory.At<float>(dst, 27L) = 0.0f;
+    }
+
     public bool SupportsGpuCulling {
         get {
             if (!this.ready) { return false; }
@@ -2516,8 +2563,347 @@ public sealed class UniversalRenderer3D : IDisposable {
         b.SpatialGrid = null;
     }
 
+    // Phase 9：创建统一多 Mesh 驻留世界批次（单一 GPU 实例缓冲 + Mega-Buffer 共享几何池，每实例携带 meshSlot）。
+    public long CreateRetainedMegaWorldBatch(long[] meshHandles, int[] meshMaxInstances, int meshCount,
+                                             long textureHandle = 0L, long normalTextureHandle = 0L, long ormTextureHandle = 0L,
+                                             bool shadowCaster = true) {
+        if (!this.ready || meshHandles == null || meshMaxInstances == null || meshCount <= 0 ||
+            meshCount > meshHandles.Length || meshCount > meshMaxInstances.Length) { return 0L; }
+        long[] mh = new long[meshCount];
+        int[] mc = new int[meshCount];
+        int[] vb = new int[meshCount];
+        int totalCap = 0;
+        for (int i = 0; i < meshCount; i = i + 1) {
+            UniversalMeshEntry3D e = this.ResolveMesh(meshHandles[i]);
+            if (e == null || e.IndexCount <= 0 || (!e.IsMegaMesh && this.activeBackend != GpuBackendKind3D.Software)) { return 0L; }
+            int cap = meshMaxInstances[i] > 0 ? meshMaxInstances[i] : 0;
+            mh[i] = meshHandles[i];
+            mc[i] = cap;
+            vb[i] = totalCap;
+            totalCap = totalCap + cap;
+        }
+        if (totalCap <= 0) { return 0L; }
+        long bytes = (long)totalCap * RetainedInstanceStrideBytes;
+
+        UniversalRetainedMegaWorld3D w = new UniversalRetainedMegaWorld3D();
+        w.MeshHandles = mh;
+        w.MeshMaxInstances = mc;
+        w.MeshVisBases = vb;
+        w.MeshCount = meshCount;
+        w.TotalCapacity = totalCap;
+        w.InstanceCount = 0;
+        w.TextureHandle = textureHandle;
+        w.NormalTextureHandle = normalTextureHandle;
+        w.OrmTextureHandle = ormTextureHandle;
+        w.ShadowCaster = shadowCaster;
+
+        bool allocOk = false;
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (!allocOk && this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null) {
+            long buf = this.mtlDev.CreateBuffer(bytes, GpuBufferUsage3D.Upload);
+            if (buf == 0L) { return 0L; }
+            nint mapped = this.mtlDev.MappedPointerUnsynced(buf);
+            if (mapped == (nint)0) { this.mtlDev.DestroyBuffer(buf); return 0L; }
+            NativeMemory.Fill(mapped, 0, bytes);
+            w.GpuInstBuf = buf;
+            w.MappedPtr = mapped;
+            allocOk = true;
+        }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (!allocOk && this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null) {
+            long buf = this.d3dDev.CreateBuffer(bytes, GpuBufferUsage3D.Upload);
+            if (buf == 0L) { return 0L; }
+            nint mapped = this.d3dDev.MappedUploadPointer(buf, bytes);
+            if (mapped == (nint)0) { this.d3dDev.DestroyBuffer(buf); return 0L; }
+            NativeMemory.Fill(mapped, 0, bytes);
+            w.GpuInstBuf = buf;
+            w.MappedPtr = mapped;
+            allocOk = true;
+        }
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (!allocOk && this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null &&
+            this.vkPipe != null && this.vkPipe.SupportsInstancedPipeline) {
+            long buf = this.vkDev.CreateBuffer(bytes, GpuBufferUsage3D.Storage | GpuBufferUsage3D.Upload);
+            if (buf == 0L) { return 0L; }
+            nint mapped = this.vkDev.GetBufferMappedPtr(buf);
+            if (mapped == (nint)0) { this.vkDev.DestroyBuffer(buf); return 0L; }
+            NativeMemory.Fill(mapped, 0, bytes);
+            w.GpuInstBuf = buf;
+            w.MappedPtr = mapped;
+            allocOk = true;
+        }
+#endif
+        if (!allocOk) {
+            nint raw = NativeMemory.Alloc(bytes);
+            if (raw == (nint)0) { return 0L; }
+            NativeMemory.Fill(raw, 0, bytes);
+            w.OwnedNativePtr = raw;
+            w.MappedPtr = raw;
+        }
+
+        if (this.retainedMegaWorlds == null) { this.retainedMegaWorlds = new Dictionary<long, UniversalRetainedMegaWorld3D>(); }
+        w.Handle = this.nextRetainedMegaWorldHandle;
+        this.nextRetainedMegaWorldHandle = this.nextRetainedMegaWorldHandle + 1L;
+        this.retainedMegaWorlds[w.Handle] = w;
+        return w.Handle;
+    }
+
+    public nint MapRetainedMegaWorldBatch(long worldHandle) {
+        UniversalRetainedMegaWorld3D w = null;
+        if (worldHandle <= 0L || this.retainedMegaWorlds == null || !this.retainedMegaWorlds.TryGetValue(worldHandle, out w) || w == null) {
+            return (nint)0;
+        }
+        return w.MappedPtr;
+    }
+
+    public bool SetRetainedMegaWorldCount(long worldHandle, int instanceCount) {
+        UniversalRetainedMegaWorld3D w = null;
+        if (worldHandle <= 0L || this.retainedMegaWorlds == null || !this.retainedMegaWorlds.TryGetValue(worldHandle, out w) || w == null) {
+            return false;
+        }
+        if (instanceCount < 0 || instanceCount > w.TotalCapacity) { return false; }
+        w.InstanceCount = instanceCount;
+        return true;
+    }
+
+    public void DestroyRetainedMegaWorldBatch(long worldHandle) {
+        UniversalRetainedMegaWorld3D w = null;
+        if (worldHandle <= 0L || this.retainedMegaWorlds == null || !this.retainedMegaWorlds.TryGetValue(worldHandle, out w) || w == null) {
+            return;
+        }
+        this.retainedMegaWorlds.Remove(worldHandle);
+        this.FreeRetainedMegaWorldResources(w);
+    }
+
+    private void FreeRetainedMegaWorldResources(UniversalRetainedMegaWorld3D w) {
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null && this.mtlDev.IsReady) {
+            if (w.GpuInstBuf != 0L) { this.mtlDev.DestroyBuffer(w.GpuInstBuf); w.GpuInstBuf = 0L; }
+        }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null && this.d3dDev.IsReady) {
+            if (w.GpuInstBuf != 0L) { this.d3dDev.DestroyBuffer(w.GpuInstBuf); w.GpuInstBuf = 0L; }
+        }
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null && this.vkDev.IsReady) {
+            if (w.GpuInstBuf != 0L) {
+                this.vkDev.WaitIdle();
+                if (this.vkPipe != null) { this.vkPipe.InvalidateInstanceBufferCache(w.GpuInstBuf); }
+                this.vkDev.DestroyBuffer(w.GpuInstBuf);
+                w.GpuInstBuf = 0L;
+            }
+        }
+#endif
+        if (w.OwnedNativePtr != (nint)0) { NativeMemory.Free(w.OwnedNativePtr); w.OwnedNativePtr = (nint)0; }
+        w.MappedPtr = (nint)0;
+    }
+
+    // Phase 9：统一多 Mesh 单次 Compute Dispatch GPU 剔除 + 零重绑/硬件 MDI 渲染（Metal / D3D12 / Vulkan / Software 全后端 1:1）。
+    public bool RenderRetainedMegaWorldGpuCulled(long worldHandle, UniversalLighting3D l,
+                                                 float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
+        UniversalRetainedMegaWorld3D w = null;
+        if (!this.ready || worldHandle <= 0L || this.retainedMegaWorlds == null || !this.retainedMegaWorlds.TryGetValue(worldHandle, out w) || w == null ||
+            l == null || l.ViewProjColMajor == null || l.ViewProjColMajor.Length < 16) {
+            return false;
+        }
+        this.culledMeshes = 0;
+        this.lastRetainedVisibleInstances = 0;
+        this.lastRetainedShadowVisibleInstances = 0;
+        this.lastRetainedDrawCalls = 0;
+        if (w.InstanceCount <= 0 || w.MeshCount <= 0) { return true; }
+
+        this.UpdateClipPlanes(l.ViewProjColMajor);
+        this.FlushMegaBuffer();
+        this.EnsureBatchCap(w.MeshCount);
+        for (int m = 0; m < w.MeshCount; m = m + 1) {
+            UniversalMeshEntry3D e = this.ResolveMesh(w.MeshHandles[m]);
+            if (e == null || e.IndexCount <= 0 || (!e.IsMegaMesh && this.activeBackend != GpuBackendKind3D.Software)) { return false; }
+            this.batchIdxCnt[m] = e.IndexCount;
+            this.batchFirstIdx[m] = e.FirstIndex;
+            this.batchBaseVtx[m] = e.BaseVertex;
+            this.batchCx[m] = e.hasBounds ? e.cx : 0.0f;
+            this.batchCy[m] = e.hasBounds ? e.cy : 0.0f;
+            this.batchCz[m] = e.hasBounds ? e.cz : 0.0f;
+            this.batchEx[m] = e.hasBounds ? e.ex : 1e6f;
+            this.batchEy[m] = e.hasBounds ? e.ey : 1e6f;
+            this.batchEz[m] = e.hasBounds ? e.ez : 1e6f;
+        }
+
+        bool buildHiZ = this.HiZOcclusionEnabled;
+        bool useHiZ = this.HiZOcclusionEnabled && this.hizValid;
+        float[] prevVpArg = useHiZ ? this.prevViewProj : null;
+
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null && this.SupportsGpuCulling && w.GpuInstBuf != 0L && this.megaGpuVb != 0L && this.megaGpuIb != 0L) {
+            MetalRasterLighting3D fl = this.FillMetalFrameLighting(l);
+            bool ok = this.mtlPipe.RenderRetainedMegaWorldGpuCulled(
+                w.GpuInstBuf, w.InstanceCount,
+                this.megaGpuVb, this.megaGpuIb,
+                this.batchIdxCnt, this.batchFirstIdx, this.batchBaseVtx,
+                w.MeshVisBases,
+                this.batchCx, this.batchCy, this.batchCz,
+                this.batchEx, this.batchEy, this.batchEz,
+                w.MeshCount, w.TotalCapacity,
+                w.TextureHandle, w.NormalTextureHandle, w.OrmTextureHandle, w.ShadowCaster,
+                this.clipPlanes, fl, clearR, clearG, clearB, clearA,
+                useHiZ, buildHiZ, prevVpArg);
+            fl.ViewProjColMajor = null;
+            if (ok) {
+                if (buildHiZ) {
+                    for (int m = 0; m < 16; m = m + 1) { this.prevViewProj[m] = l.ViewProjColMajor[m]; }
+                    this.hizValid = true;
+                } else {
+                    this.hizValid = false;
+                }
+                this.lastRetainedDrawCalls = w.MeshCount;
+                if (copyToReadback) {
+                    if (this.mtlDev != null) { this.mtlDev.WaitIdle(); }
+                    int vis = this.mtlPipe.ReadLastGpuCulledVisibleTotal();
+                    this.lastRetainedVisibleInstances = vis;
+                    this.lastRetainedShadowVisibleInstances = this.mtlPipe.ReadLastGpuCulledShadowVisibleTotal();
+                    this.culledMeshes = w.InstanceCount > vis ? (w.InstanceCount - vis) : 0;
+                }
+            }
+            return ok;
+        }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null && this.SupportsGpuCulling && w.GpuInstBuf != 0L && this.megaGpuVb != 0L && this.megaGpuIb != 0L) {
+            nint fu = this.FillFrameUniforms224(l, 2048);
+            if (fu == (nint)0) { return false; }
+            bool ok = this.d3dPipe.RenderRetainedMegaWorldGpuCulled(
+                fu, w.GpuInstBuf, w.InstanceCount,
+                this.megaGpuVb, this.megaVertCount, this.megaGpuIb, this.megaIdxCount,
+                this.batchIdxCnt, this.batchFirstIdx, this.batchBaseVtx,
+                w.MeshVisBases,
+                this.batchCx, this.batchCy, this.batchCz,
+                this.batchEx, this.batchEy, this.batchEz,
+                w.MeshCount, w.TotalCapacity,
+                w.TextureHandle, w.NormalTextureHandle, w.OrmTextureHandle, w.ShadowCaster,
+                this.clipPlanes, clearR, clearG, clearB, copyToReadback, clearA,
+                useHiZ, buildHiZ, prevVpArg);
+            if (ok) {
+                if (buildHiZ) {
+                    for (int m = 0; m < 16; m = m + 1) { this.prevViewProj[m] = l.ViewProjColMajor[m]; }
+                    this.hizValid = true;
+                } else {
+                    this.hizValid = false;
+                }
+                this.lastRetainedDrawCalls = w.MeshCount;
+                if (copyToReadback) {
+                    int vis = this.d3dPipe.ReadLastGpuCulledVisibleTotal();
+                    this.lastRetainedVisibleInstances = vis;
+                    this.lastRetainedShadowVisibleInstances = this.d3dPipe.ReadLastGpuCulledShadowVisibleTotal();
+                    this.culledMeshes = w.InstanceCount > vis ? (w.InstanceCount - vis) : 0;
+                }
+            }
+            return ok;
+        }
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null && this.SupportsGpuCulling && w.GpuInstBuf != 0L && this.megaGpuVb != 0L && this.megaGpuIb != 0L) {
+            nint fu = this.FillFrameUniforms224(l, 1024);
+            if (fu == (nint)0) { return false; }
+            bool ok = this.vkPipe.RenderRetainedMegaWorldGpuCulled(
+                fu, w.GpuInstBuf, w.InstanceCount,
+                this.megaGpuVb, this.megaGpuIb,
+                this.batchIdxCnt, this.batchFirstIdx, this.batchBaseVtx,
+                w.MeshVisBases,
+                this.batchCx, this.batchCy, this.batchCz,
+                this.batchEx, this.batchEy, this.batchEz,
+                w.MeshCount, w.TotalCapacity,
+                w.TextureHandle, w.NormalTextureHandle, w.OrmTextureHandle, w.ShadowCaster,
+                this.clipPlanes, clearR, clearG, clearB, copyToReadback, clearA,
+                useHiZ, buildHiZ, prevVpArg);
+            if (ok) {
+                if (buildHiZ) {
+                    for (int m = 0; m < 16; m = m + 1) { this.prevViewProj[m] = l.ViewProjColMajor[m]; }
+                    this.hizValid = true;
+                } else {
+                    this.hizValid = false;
+                }
+                this.lastRetainedDrawCalls = 1;
+                if (copyToReadback) {
+                    int vis = this.vkPipe.ReadLastGpuCulledVisibleTotal();
+                    this.lastRetainedVisibleInstances = vis;
+                    this.lastRetainedShadowVisibleInstances = this.vkPipe.ReadLastGpuCulledShadowVisibleTotal();
+                    this.culledMeshes = w.InstanceCount > vis ? (w.InstanceCount - vis) : 0;
+                }
+            }
+            return ok;
+        }
+#endif
+        if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null && w.MappedPtr != (nint)0) {
+            int a8 = ClampByte(clearA); int r8 = ClampByte(clearR); int g8 = ClampByte(clearG); int b8 = ClampByte(clearB);
+            int clearArgb = unchecked((int)(((uint)a8 << 24) | ((uint)r8 << 16) | ((uint)g8 << 8) | (uint)b8));
+            this.softRaster.Clear(clearArgb);
+            this.softRaster.ClearLights();
+            float softAmb = l.Ambient;
+            if (l.HemiEnabled) {
+                softAmb = softAmb + ((l.HemiSkyR + l.HemiSkyG + l.HemiSkyB) + (l.HemiGroundR + l.HemiGroundG + l.HemiGroundB)) / 12.0f;
+            }
+            this.softRaster.Ambient = softAmb;
+            float lum = (l.LightR + l.LightG + l.LightB) / 3.0f;
+            this.softRaster.AddDirectionalLight(l.LightDirX, l.LightDirY, l.LightDirZ, lum > 0.0f ? lum : 1.0f, 0.0f);
+            float ySign = l.FlipYForVulkanViewProj ? -1.0f : 1.0f;
+            float[] mvpCol = this.softMvpScratch;
+            float[] mdl = this.softMdlScratch;
+            float[] mvpRow = this.softMvpRow;
+            float[] mdlRow = this.softMdlRow;
+            UniversalCpuTex3D ct = this.ResolveCpuTex(w.TextureHandle);
+            float texR = ct != null ? ((float)ct.AvgR / 255.0f) : 1.0f;
+            float texG = ct != null ? ((float)ct.AvgG / 255.0f) : 1.0f;
+            float texB = ct != null ? ((float)ct.AvgB / 255.0f) : 1.0f;
+            int softVis = 0;
+            for (int idx = 0; idx < w.InstanceCount; idx = idx + 1) {
+                nint src = w.MappedPtr + (nint)((long)idx * RetainedInstanceStrideBytes);
+                int slot = (int)NativeMemory.At<uint>(src, 25L);
+                if (slot < 0 || slot >= w.MeshCount) { continue; }
+                UniversalMeshEntry3D e = this.ResolveMesh(w.MeshHandles[slot]);
+                if (e == null || e.CpuVerts == (nint)0 || e.CpuIndices == (nint)0) { continue; }
+                NativeMemory.Copy((nint)mdl, src, 64);
+                if (this.CullMesh(e, mdl)) { continue; }
+                softVis = softVis + 1;
+                UniversalLighting3D.MatMulColMajorInto(l.ViewProjColMajor, mdl, mvpCol);
+                mvpRow[0] = mvpCol[0]; mvpRow[1] = mvpCol[4]; mvpRow[2] = mvpCol[8];  mvpRow[3] = mvpCol[12];
+                mvpRow[4] = mvpCol[1] * ySign; mvpRow[5] = mvpCol[5] * ySign; mvpRow[6] = mvpCol[9] * ySign; mvpRow[7] = mvpCol[13] * ySign;
+                mvpRow[8] = mvpCol[2]; mvpRow[9] = mvpCol[6]; mvpRow[10] = mvpCol[10]; mvpRow[11] = mvpCol[14];
+                mvpRow[12] = mvpCol[3]; mvpRow[13] = mvpCol[7]; mvpRow[14] = mvpCol[11]; mvpRow[15] = mvpCol[15];
+                mdlRow[0] = mdl[0]; mdlRow[1] = mdl[4]; mdlRow[2] = mdl[8];  mdlRow[3] = mdl[12];
+                mdlRow[4] = mdl[1]; mdlRow[5] = mdl[5]; mdlRow[6] = mdl[9];  mdlRow[7] = mdl[13];
+                mdlRow[8] = mdl[2]; mdlRow[9] = mdl[6]; mdlRow[10] = mdl[10]; mdlRow[11] = mdl[14];
+                mdlRow[12] = mdl[3]; mdlRow[13] = mdl[7]; mdlRow[14] = mdl[11]; mdlRow[15] = mdl[15];
+                this.softRaster.SetMvp(mvpRow);
+                this.softRaster.SetModel(mdlRow);
+                int tintR = ClampByte(NativeMemory.At<float>(src, 16L) * texR);
+                int tintG = ClampByte(NativeMemory.At<float>(src, 17L) * texG);
+                int tintB = ClampByte(NativeMemory.At<float>(src, 18L) * texB);
+                this.softRaster.TintArgb = unchecked((int)(0xFF000000u | ((uint)tintR << 16) | ((uint)tintG << 8) | (uint)tintB));
+                this.softRaster.DrawTriangles(e.CpuVerts, e.VertexCount, 12, 0, 3, 8, e.CpuIndices, e.IndexCount);
+            }
+            this.lastRetainedVisibleInstances = softVis;
+            this.lastRetainedDrawCalls = w.MeshCount;
+            this.softRaster.TintArgb = -1;
+            this.softRaster.Flush();
+            return true;
+        }
+        return false;
+    }
+
     public void Dispose() {
         this.hizValid = false;
+        if (this.retainedMegaWorlds != null) {
+            List<UniversalRetainedMegaWorld3D> wlist = new List<UniversalRetainedMegaWorld3D>();
+            foreach (long k in this.retainedMegaWorlds) { wlist.Add(this.retainedMegaWorlds[k]); }
+            this.retainedMegaWorlds.Clear();
+            for (int i = 0; i < wlist.Count; i = i + 1) {
+                if (wlist[i] != null) { this.FreeRetainedMegaWorldResources(wlist[i]); }
+            }
+        }
         if (this.retainedBatches != null) {
             List<UniversalRetainedBatch3D> rlist = new List<UniversalRetainedBatch3D>();
             foreach (long k in this.retainedBatches) { rlist.Add(this.retainedBatches[k]); }

@@ -86,6 +86,13 @@ public sealed class VulkanRasterPipeline3D {
     private ulong cullPipeLayout;
     private ulong cullShader;
     private ulong cullPipeline;
+    private ulong worldCullDescSetLayout;
+    private ulong worldCullDescPool;
+    private ulong worldCullPipeLayout;
+    private ulong worldCullShader;
+    private ulong worldCullPipeline;
+    private long worldMeshDescBuf;
+    private int worldMeshDescCap;
     private ulong hizDescSetLayout;
     private ulong hizDescPool;
     private ulong hizDescSet;
@@ -120,6 +127,7 @@ public sealed class VulkanRasterPipeline3D {
     private Dictionary<long, ulong> materialDescSets;
     private Dictionary<string, ulong> instDescSets;
     private Dictionary<long, ulong> cullDescSets;
+    private Dictionary<long, ulong> worldCullDescSets;
     private Dictionary<string, ulong> indDescSets;
     private VkTextureEntry[] fastTex;
     private long nextTexHandle = 1L;
@@ -130,6 +138,7 @@ public sealed class VulkanRasterPipeline3D {
         this.materialDescSets = new Dictionary<long, ulong>();
         this.instDescSets = new Dictionary<string, ulong>();
         this.cullDescSets = new Dictionary<long, ulong>();
+        this.worldCullDescSets = new Dictionary<long, ulong>();
         this.indDescSets = new Dictionary<string, ulong>();
         this.fastTex = new VkTextureEntry[FastTexCap];
         this.lightVpScratch = new float[16];
@@ -236,6 +245,20 @@ public sealed class VulkanRasterPipeline3D {
                 this.cullPipeLayout = this.vk.CreatePipelineLayout(this.cullDescSetLayout, 0x20u, 4u);
                 if (this.cullShader != 0UL && this.cullPipeLayout != 0UL) {
                     this.cullPipeline = this.vk.CreateComputePipeline(this.cullShader, this.cullPipeLayout);
+                }
+            }
+            this.worldCullDescSetLayout = this.vk.CreateDescSetLayout(
+                new uint[] { 7u, 7u, 7u, 7u, 7u, 7u },
+                new uint[] { 0x20u, 0x20u, 0x20u, 0x20u, 0x20u, 0x20u });
+            this.worldCullDescPool = this.vk.CreateDescPool(
+                256u, 0u,
+                new uint[] { 7u },
+                new uint[] { 1536u });
+            if (this.worldCullDescSetLayout != 0UL && this.worldCullDescPool != 0UL) {
+                this.worldCullShader = this.vk.CreateShaderModule(VulkanPbrShaders3D.BuildWorldGpuCullComputeSpirv());
+                this.worldCullPipeLayout = this.vk.CreatePipelineLayout(this.worldCullDescSetLayout, 0x20u, 4u);
+                if (this.worldCullShader != 0UL && this.worldCullPipeLayout != 0UL) {
+                    this.worldCullPipeline = this.vk.CreateComputePipeline(this.worldCullShader, this.worldCullPipeLayout);
                 }
             }
             this.hizBuf = this.vk.CreateBuffer((long)HizTotalFloats * 4L, GpuBufferUsage3D.Storage);
@@ -418,6 +441,7 @@ public sealed class VulkanRasterPipeline3D {
             for (int i = 0; i < stale.Count; i = i + 1) { this.instDescSets.Remove(stale[i]); }
         }
         if (this.cullDescSets != null) { this.cullDescSets.Remove(instBuf); }
+        if (this.worldCullDescSets != null) { this.worldCullDescSets.Remove(instBuf); }
         if (this.indDescSets != null && this.indDescSets.Count > 0) {
             string prefix2 = instBuf.ToString() + ":";
             List<string> stale2 = new List<string>();
@@ -948,7 +972,21 @@ public sealed class VulkanRasterPipeline3D {
             this.cullVisCap = newVis;
         }
         if (this.cullDescSets != null) { this.cullDescSets.Clear(); }
+        if (this.worldCullDescSets != null) { this.worldCullDescSets.Clear(); }
         if (this.indDescSets != null) { this.indDescSets.Clear(); }
+        return true;
+    }
+
+    private bool EnsureWorldMeshDescBuf(int meshCount) {
+        int need = meshCount > 0 ? meshCount : 1;
+        if (this.worldMeshDescBuf != 0L && this.worldMeshDescCap >= need) { return true; }
+        if (this.worldMeshDescBuf != 0L) { this.vk.DestroyBuffer(this.worldMeshDescBuf); this.worldMeshDescBuf = 0L; }
+        int newCap = this.worldMeshDescCap > 0 ? this.worldMeshDescCap : 64;
+        while (newCap < need) { newCap = newCap * 2; }
+        this.worldMeshDescBuf = this.vk.CreateBuffer((long)newCap * 48L, GpuBufferUsage3D.Storage | GpuBufferUsage3D.Upload);
+        if (this.worldMeshDescBuf == 0L) { this.worldMeshDescCap = 0; return false; }
+        this.worldMeshDescCap = newCap;
+        if (this.worldCullDescSets != null) { this.worldCullDescSets.Clear(); }
         return true;
     }
 
@@ -973,6 +1011,32 @@ public sealed class VulkanRasterPipeline3D {
         this.vk.UpdateSingleBufferDesc(dset, 3u, 7u, argsVk, 0xFFFFFFFFFFFFFFFFUL);
         this.vk.UpdateSingleBufferDesc(dset, 4u, 7u, hizVk, 0xFFFFFFFFFFFFFFFFUL);
         if (this.cullDescSets != null) { this.cullDescSets[instBuf] = dset; }
+        return dset;
+    }
+
+    private ulong ResolveWorldCullDescSet(long instBuf) {
+        if (instBuf == 0L || this.worldCullDescPool == 0UL || this.worldCullDescSetLayout == 0UL || this.worldMeshDescBuf == 0L) { return 0UL; }
+        ulong dset = 0UL;
+        if (this.worldCullDescSets != null && this.worldCullDescSets.TryGetValue(instBuf, out dset) && dset != 0UL) {
+            return dset;
+        }
+        ulong paramsVk = this.vk.GetVkBufferHandle(this.cullParamsBuf);
+        ulong instVk = this.vk.GetVkBufferHandle(instBuf);
+        ulong visVk = this.vk.GetVkBufferHandle(this.cullVisBuf);
+        ulong argsVk = this.vk.GetVkBufferHandle(this.cullArgsBuf);
+        ulong descVk = this.vk.GetVkBufferHandle(this.worldMeshDescBuf);
+        if (paramsVk == 0UL || instVk == 0UL || visVk == 0UL || argsVk == 0UL || descVk == 0UL) { return 0UL; }
+        ulong hizVk = this.hizBuf != 0L ? this.vk.GetVkBufferHandle(this.hizBuf) : 0UL;
+        if (hizVk == 0UL) { hizVk = visVk; }
+        dset = this.vk.AllocDescSet(this.worldCullDescPool, this.worldCullDescSetLayout);
+        if (dset == 0UL) { return 0UL; }
+        this.vk.UpdateSingleBufferDesc(dset, 0u, 7u, paramsVk, 0xFFFFFFFFFFFFFFFFUL);
+        this.vk.UpdateSingleBufferDesc(dset, 1u, 7u, instVk, 0xFFFFFFFFFFFFFFFFUL);
+        this.vk.UpdateSingleBufferDesc(dset, 2u, 7u, visVk, 0xFFFFFFFFFFFFFFFFUL);
+        this.vk.UpdateSingleBufferDesc(dset, 3u, 7u, argsVk, 0xFFFFFFFFFFFFFFFFUL);
+        this.vk.UpdateSingleBufferDesc(dset, 4u, 7u, hizVk, 0xFFFFFFFFFFFFFFFFUL);
+        this.vk.UpdateSingleBufferDesc(dset, 5u, 7u, descVk, 0xFFFFFFFFFFFFFFFFUL);
+        if (this.worldCullDescSets != null) { this.worldCullDescSets[instBuf] = dset; }
         return dset;
     }
 
@@ -1240,7 +1304,7 @@ public sealed class VulkanRasterPipeline3D {
                         && instBufs[b + run] == ib && vertexBufs[b + run] == sLastV && indexBufs[b + run] == sLastI) {
                         run = run + 1;
                     }
-                    NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, (ulong)((long)(batchCount + b) * IndirectArgsStrideBytes), (uint)run, 20u);
+                    NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, (ulong)((long)(batchCount + b) * IndirectArgsStrideBytes), (uint)run, (uint)IndirectArgsStrideBytes);
                     b = b + run;
                 }
                 NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
@@ -1288,12 +1352,221 @@ public sealed class VulkanRasterPipeline3D {
                     && texHandles[b + run] == aH && normTexHandles[b + run] == nH && ormTexHandles[b + run] == oH) {
                     run = run + 1;
                 }
-                NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, (ulong)((long)b * IndirectArgsStrideBytes), (uint)run, 20u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, (ulong)((long)b * IndirectArgsStrideBytes), (uint)run, (uint)IndirectArgsStrideBytes);
                 b = b + run;
             }
             NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
 
             // Pass 3：Temporal Hi-Z 深度金字塔 2-Pass 共享内存构建（Pass A: Mip 0..4, Pass B: Mip 4..8）
+            if (runBuildHiZ) {
+                this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0400u, 0x0800u, 0x0400u, 0x0020u);
+                NativeMemory.Write<ulong>(dsArr, this.hizDescSet);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.hizPipeLayout, 0u, 1u, dsArr, 0u, (nint)0);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.hizBuild0Pipeline);
+                NativeMemory.At<uint>(pcBuf, 0L) = (uint)this.width;
+                NativeMemory.At<uint>(pcBuf, 1L) = (uint)this.height;
+                NativeMemory.At<uint>(pcBuf, 2L) = (uint)HizWidth;
+                NativeMemory.At<uint>(pcBuf, 3L) = (uint)HizHeight;
+                NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.hizPipeLayout, 0x20u, 0u, 16u, pcBuf);
+                NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, 16u, 8u, 1u);
+                this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0800u, 0x0800u, 0x0040u, 0x0020u);
+
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.hizReducePipeline);
+                NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, 1u, 1u, 1u);
+                this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0800u, 0x0800u, 0x0040u, 0x0020u);
+            }
+
+            if (copyToReadback && rbVkBuf != 0UL) {
+                this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0100u, 0x0800u, 0x0400u, 0x1000u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdCopyImageToBuffer, cmd, this.colorImage, 6u, rbVkBuf, 1u, copyRegion);
+                this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x1000u, 0x2000u, 0x1000u, 0x4000u);
+            }
+        });
+        if (ok) { this.shadowClearedValid = true; }
+        return ok;
+    }
+
+    // Phase 9：统一多 Mesh 单次 Compute Dispatch GPU 剔除 + 单次硬件 Multi-Draw Indirect（1:1 对齐 Metal / D3D12）
+    public bool RenderRetainedMegaWorldGpuCulled(nint frameUniforms224, long worldInstBuf, int instCount,
+                                                 long megaVb, long megaIb,
+                                                 int[] meshIdxCounts, int[] meshFirstIndices, int[] meshBaseVertices,
+                                                 int[] meshVisBases,
+                                                 float[] boundsCx, float[] boundsCy, float[] boundsCz,
+                                                 float[] boundsEx, float[] boundsEy, float[] boundsEz,
+                                                 int meshCount, int totalVisCapacity,
+                                                 long texHandle, long normTexHandle, long ormTexHandle, bool shadowCaster,
+                                                 float[] frustumPlanes24,
+                                                 float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f,
+                                                 bool useHiZ = false, bool buildHiZ = false, float[] prevVp16 = null) {
+        if (!this.SupportsGpuCulling || this.worldCullPipeline == 0UL || frameUniforms224 == (nint)0 ||
+            worldInstBuf == 0L || megaVb == 0L || megaIb == 0L || meshCount <= 0 || instCount <= 0 ||
+            frustumPlanes24 == null || frustumPlanes24.Length < 24) { return false; }
+        if (!this.vk.UploadBuffer(this.frameUboBuf, frameUniforms224, FrameUboBytes, 0L)) { return false; }
+        nint scratch = this.EnsureFrameScratch();
+        if (scratch == (nint)0) { return false; }
+
+        bool doShadow = shadowCaster && NativeMemory.At<float>(frameUniforms224, 52L) > 0.5f && this.indShadowPipeline != 0UL;
+        bool needClearShadowLayout = !doShadow && !this.shadowClearedValid;
+        int totalArgsSlots = doShadow ? (meshCount * 2) : meshCount;
+        int needBatches = totalArgsSlots >= 2 ? totalArgsSlots : 2;
+        int visCap = totalVisCapacity >= instCount ? totalVisCapacity : instCount;
+        int totalVisSlots = doShadow ? (visCap * 2) : visCap;
+        if (!this.EnsureGpuCullBuffers(needBatches, totalVisSlots)) { return false; }
+        if (!this.EnsureWorldMeshDescBuf(meshCount)) { return false; }
+
+        nint paramsPtr = this.vk.GetBufferMappedPtr(this.cullParamsBuf);
+        nint argsPtr = this.vk.GetBufferMappedPtr(this.cullArgsBuf);
+        nint descPtr = this.vk.GetBufferMappedPtr(this.worldMeshDescBuf);
+        ulong argsVk = this.vk.GetVkBufferHandle(this.cullArgsBuf);
+        ulong megaVbVk = this.vk.GetVkBufferHandle(megaVb);
+        ulong megaIbVk = this.vk.GetVkBufferHandle(megaIb);
+        if (paramsPtr == (nint)0 || argsPtr == (nint)0 || descPtr == (nint)0 || argsVk == 0UL || megaVbVk == 0UL || megaIbVk == 0UL) { return false; }
+
+        bool canHiZ = this.hizBuild0Pipeline != 0UL && this.hizReducePipeline != 0UL && this.hizDescSet != 0UL && this.hizBuf != 0L;
+        bool activeHiZ = canHiZ && useHiZ && prevVp16 != null && prevVp16.Length >= 16;
+        bool runBuildHiZ = canHiZ && buildHiZ;
+        float camX = NativeMemory.At<float>(frameUniforms224, 36L);
+        float camY = NativeMemory.At<float>(frameUniforms224, 37L);
+        float camZ = NativeMemory.At<float>(frameUniforms224, 38L);
+
+        for (int p = 0; p < 24; p = p + 1) { NativeMemory.At<float>(paramsPtr, (long)p) = frustumPlanes24[p]; }
+        NativeMemory.At<uint>(paramsPtr, 32L) = (uint)instCount;
+        NativeMemory.At<uint>(paramsPtr, 33L) = (uint)meshCount;
+        NativeMemory.At<uint>(paramsPtr, 34L) = 0u;
+        NativeMemory.At<uint>(paramsPtr, 35L) = 0u;
+        NativeMemory.At<float>(paramsPtr, 36L) = camX;
+        NativeMemory.At<float>(paramsPtr, 37L) = camY;
+        NativeMemory.At<float>(paramsPtr, 38L) = camZ;
+        NativeMemory.At<float>(paramsPtr, 39L) = 1.0f;
+        if (activeHiZ) {
+            for (int m = 0; m < 16; m = m + 1) { NativeMemory.At<float>(paramsPtr, (long)(40 + m)) = prevVp16[m]; }
+        } else {
+            for (int m = 0; m < 16; m = m + 1) { NativeMemory.At<float>(paramsPtr, (long)(40 + m)) = 0.0f; }
+        }
+        NativeMemory.At<float>(paramsPtr, 56L) = activeHiZ ? 1.0f : 0.0f;
+        NativeMemory.At<float>(paramsPtr, 57L) = 0.5f;
+        NativeMemory.At<float>(paramsPtr, 58L) = (float)HizWidth;
+        NativeMemory.At<float>(paramsPtr, 59L) = (float)HizHeight;
+
+        if (doShadow) {
+            nint sp = paramsPtr + (nint)CullParamsStrideBytes;
+            WriteClipPlanes24FromPtr(frameUniforms224 + (nint)64, sp);
+            NativeMemory.At<uint>(sp, 32L) = (uint)instCount;
+            NativeMemory.At<uint>(sp, 33L) = (uint)meshCount;
+            NativeMemory.At<uint>(sp, 34L) = (uint)visCap;
+            NativeMemory.At<uint>(sp, 35L) = (uint)(meshCount * 16);
+            NativeMemory.At<float>(sp, 36L) = camX;
+            NativeMemory.At<float>(sp, 37L) = camY;
+            NativeMemory.At<float>(sp, 38L) = camZ;
+            NativeMemory.At<float>(sp, 39L) = 1.0f;
+            for (int m = 0; m < 16; m = m + 1) { NativeMemory.At<float>(sp, (long)(40 + m)) = 0.0f; }
+            NativeMemory.At<float>(sp, 56L) = 0.0f;
+            NativeMemory.At<float>(sp, 57L) = 0.5f;
+            NativeMemory.At<float>(sp, 58L) = (float)HizWidth;
+            NativeMemory.At<float>(sp, 59L) = (float)HizHeight;
+        }
+
+        for (int m = 0; m < meshCount; m = m + 1) {
+            nint dp = descPtr + (nint)((long)m * 48L);
+            NativeMemory.At<float>(dp, 0L) = boundsCx[m];
+            NativeMemory.At<float>(dp, 1L) = boundsCy[m];
+            NativeMemory.At<float>(dp, 2L) = boundsCz[m];
+            NativeMemory.At<float>(dp, 3L) = 0.0f;
+            NativeMemory.At<float>(dp, 4L) = boundsEx[m];
+            NativeMemory.At<float>(dp, 5L) = boundsEy[m];
+            NativeMemory.At<float>(dp, 6L) = boundsEz[m];
+            NativeMemory.At<float>(dp, 7L) = 0.0f;
+            NativeMemory.At<uint>(dp, 8L) = (uint)meshVisBases[m];
+            NativeMemory.At<uint>(dp, 9L) = (uint)meshIdxCounts[m];
+            NativeMemory.At<uint>(dp, 10L) = (uint)meshFirstIndices[m];
+            NativeMemory.At<int>(dp, 11L) = meshBaseVertices[m];
+
+            nint ap = argsPtr + (nint)((long)m * IndirectArgsStrideBytes);
+            NativeMemory.At<uint>(ap, 0L) = (uint)meshIdxCounts[m];
+            NativeMemory.At<uint>(ap, 1L) = 0u;
+            NativeMemory.At<uint>(ap, 2L) = (uint)meshFirstIndices[m];
+            NativeMemory.At<int>(ap, 3L) = meshBaseVertices[m];
+            NativeMemory.At<uint>(ap, 4L) = (uint)meshVisBases[m];
+
+            if (doShadow) {
+                nint sap = argsPtr + (nint)((long)(meshCount + m) * IndirectArgsStrideBytes);
+                NativeMemory.At<uint>(sap, 0L) = (uint)meshIdxCounts[m];
+                NativeMemory.At<uint>(sap, 1L) = 0u;
+                NativeMemory.At<uint>(sap, 2L) = (uint)meshFirstIndices[m];
+                NativeMemory.At<int>(sap, 3L) = meshBaseVertices[m];
+                NativeMemory.At<uint>(sap, 4L) = (uint)(visCap + meshVisBases[m]);
+            }
+        }
+        this.lastGpuCullBatches = meshCount;
+        this.lastGpuCullHadShadow = doShadow;
+
+        ulong wCullSet = this.ResolveWorldCullDescSet(worldInstBuf);
+        ulong indSet = this.ResolveIndirectDescSet(worldInstBuf, texHandle, normTexHandle, ormTexHandle);
+        if (wCullSet == 0UL || indSet == 0UL) { return false; }
+
+        NativeMemory.Write<float>(scratch + (nint)0, clearR);
+        NativeMemory.Write<float>(scratch + (nint)4, clearG);
+        NativeMemory.Write<float>(scratch + (nint)8, clearB);
+        NativeMemory.Write<float>(scratch + (nint)12, clearA);
+        nint rpbi = scratch + (nint)32;
+        nint vpStruct = scratch + (nint)96;
+        nint scStruct = scratch + (nint)120;
+        nint pcBuf = scratch + (nint)136;
+        nint vbArr = scratch + (nint)264;
+        nint vbOff = scratch + (nint)272;
+        nint dsArr = scratch + (nint)280;
+        nint copyRegion = scratch + (nint)288;
+        nint shRpbi = scratch + (nint)360;
+        nint shVp = scratch + (nint)424;
+        nint shSc = scratch + (nint)448;
+        ulong rbVkBuf = copyToReadback ? this.vk.EnsureReadbackVkBuffer(ref this.readbackBuf, this.width, this.height) : 0UL;
+        if (copyToReadback && rbVkBuf == 0UL) { return false; }
+        uint groups = (uint)((instCount + 63) / 64);
+
+        nint cmd = this.vk.RawCommandBuffer;
+        bool ok = this.vk.SubmitCommandInternal(() => {
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.worldCullPipeline);
+            NativeMemory.Write<ulong>(dsArr, wCullSet);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.worldCullPipeLayout, 0u, 1u, dsArr, 0u, (nint)0);
+            NativeMemory.Write<uint>(pcBuf, 0u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.worldCullPipeLayout, 0x20u, 0u, 4u, pcBuf);
+            NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, groups, 1u, 1u);
+            if (doShadow) {
+                NativeMemory.Write<uint>(pcBuf, 1u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.worldCullPipeLayout, 0x20u, 0u, 4u, pcBuf);
+                NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, groups, 1u, 1u);
+            }
+            this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0800u, 0x0082u, 0x0040u, 0x0021u);
+
+            if (doShadow) {
+                NativeMemory.InvokeVoid(this.vk.FnCmdBeginRenderPass, cmd, shRpbi, 0u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 0u, this.indShadowPipeline);
+                NativeMemory.InvokeVoid(this.vk.FnCmdSetViewport, cmd, 0u, 1u, shVp);
+                NativeMemory.InvokeVoid(this.vk.FnCmdSetScissor, cmd, 0u, 1u, shSc);
+                NativeMemory.Write<ulong>(dsArr, indSet);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 0u, this.indPipeLayout, 0u, 1u, dsArr, 0u, (nint)0);
+                NativeMemory.Write<ulong>(vbArr, megaVbVk);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindVertexBuffers, cmd, 0u, 1u, vbArr, vbOff);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindIndexBuffer, cmd, megaIbVk, 0UL, 1u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, (ulong)((long)meshCount * IndirectArgsStrideBytes), (uint)meshCount, (uint)IndirectArgsStrideBytes);
+                NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
+            } else if (needClearShadowLayout) {
+                NativeMemory.InvokeVoid(this.vk.FnCmdBeginRenderPass, cmd, shRpbi, 0u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
+            }
+
+            NativeMemory.InvokeVoid(this.vk.FnCmdBeginRenderPass, cmd, rpbi, 0u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 0u, this.indGraphicsPipeline);
+            NativeMemory.InvokeVoid(this.vk.FnCmdSetViewport, cmd, 0u, 1u, vpStruct);
+            NativeMemory.InvokeVoid(this.vk.FnCmdSetScissor, cmd, 0u, 1u, scStruct);
+            NativeMemory.Write<ulong>(dsArr, indSet);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 0u, this.indPipeLayout, 0u, 1u, dsArr, 0u, (nint)0);
+            NativeMemory.Write<ulong>(vbArr, megaVbVk);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindVertexBuffers, cmd, 0u, 1u, vbArr, vbOff);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindIndexBuffer, cmd, megaIbVk, 0UL, 1u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, 0UL, (uint)meshCount, (uint)IndirectArgsStrideBytes);
+            NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
+
             if (runBuildHiZ) {
                 this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0400u, 0x0800u, 0x0400u, 0x0020u);
                 NativeMemory.Write<ulong>(dsArr, this.hizDescSet);
@@ -1400,11 +1673,19 @@ public sealed class VulkanRasterPipeline3D {
             this.vk.DestroyDescPool(ref this.hizDescPool);
             this.vk.DestroyDescSetLayout(ref this.hizDescSetLayout);
             this.hizDescSet = 0UL;
+            if (this.worldMeshDescBuf != 0L) { this.vk.DestroyBuffer(this.worldMeshDescBuf); this.worldMeshDescBuf = 0L; }
+            this.worldMeshDescCap = 0;
+            this.vk.DestroyPipeline(ref this.worldCullPipeline);
+            this.vk.DestroyPipelineLayout(ref this.worldCullPipeLayout);
+            this.vk.DestroyShaderModule(ref this.worldCullShader);
+            this.vk.DestroyDescPool(ref this.worldCullDescPool);
+            this.vk.DestroyDescSetLayout(ref this.worldCullDescSetLayout);
             this.vk.DestroyPipeline(ref this.cullPipeline);
             this.vk.DestroyPipelineLayout(ref this.cullPipeLayout);
             this.vk.DestroyShaderModule(ref this.cullShader);
             this.vk.DestroyDescPool(ref this.cullDescPool);
             this.vk.DestroyDescSetLayout(ref this.cullDescSetLayout);
+            if (this.worldCullDescSets != null) { this.worldCullDescSets.Clear(); }
             this.vk.DestroyPipeline(ref this.instGraphicsPipeline);
             this.vk.DestroyPipeline(ref this.instShadowPipeline);
             this.vk.DestroyPipelineLayout(ref this.instPipeLayout);
