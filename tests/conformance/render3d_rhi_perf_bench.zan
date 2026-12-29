@@ -321,7 +321,8 @@ public static class Program {
         r.Dispose();
     }
 
-    private static void BenchUniversalRetainedWorld(int w, int h, int side, bool packGrid, int frames, bool forceSoft, nint vPtr, nint iPtr, nint texPtr) {
+    // mode: 0 = retained-unpacked, 1 = retained-grid (CPU 32x32), 2 = retained-gpucull (GPU Compute + Indirect dc=1)
+    private static void BenchUniversalRetainedWorld(int w, int h, int side, int mode, int frames, bool forceSoft, nint vPtr, nint iPtr, nint texPtr) {
         UniversalRenderer3D r = new UniversalRenderer3D();
         bool ok = forceSoft
             ? r.InitializeBackend(GpuBackendKind3D.Software, w, h, UniversalRenderer3D.DeviceIndexAuto)
@@ -357,7 +358,7 @@ public static class Program {
                 0.45f, 0.15f, 1.0f);
         }
         r.SetRetainedBatchCount(batch, count);
-        if (packGrid) {
+        if (mode == 1) {
             r.PackRetainedBatchSpatialGrid(batch);
         }
 
@@ -369,16 +370,20 @@ public static class Program {
 
         // Warmup
         int warm = forceSoft ? 1 : 5;
-        for (int w0 = 0; w0 < warm; w0 = w0 + 1) { r.RenderRetainedBatch(batch, lit, 0.05f, 0.08f, 0.14f, w0 == warm - 1); }
+        for (int w0 = 0; w0 < warm; w0 = w0 + 1) {
+            if (mode == 2) { r.RenderRetainedBatchGpuCulled(batch, lit, 0.05f, 0.08f, 0.14f, w0 == warm - 1); }
+            else { r.RenderRetainedBatch(batch, lit, 0.05f, 0.08f, 0.14f, w0 == warm - 1); }
+        }
 
         long t0 = Stopwatch.GetMicroseconds();
         for (int f = 0; f < frames; f = f + 1) {
-            r.RenderRetainedBatch(batch, lit, 0.05f, 0.08f, 0.14f, f == frames - 1);
+            if (mode == 2) { r.RenderRetainedBatchGpuCulled(batch, lit, 0.05f, 0.08f, 0.14f, f == frames - 1); }
+            else { r.RenderRetainedBatch(batch, lit, 0.05f, 0.08f, 0.14f, f == frames - 1); }
         }
         long elapsedUs = Stopwatch.GetMicroseconds() - t0;
         double avgMs = (double)elapsedUs / 1000.0 / (double)frames;
         double fps = avgMs > 0.001 ? (1000.0 / avgMs) : 0.0;
-        string modeTag = packGrid ? "retained-grid" : "retained-unpacked";
+        string modeTag = mode == 2 ? "retained-gpucull" : (mode == 1 ? "retained-grid" : "retained-unpacked");
         string budget120 = avgMs <= 8.33 ? "ok" : "OVER";
         Console.WriteLine("UniversalRaster [" + BackendName(r.ActiveBackend) + "] " + modeTag + " "
             + count.ToString() + "xCube @" + w.ToString() + "x" + h.ToString()
@@ -418,8 +423,13 @@ public static class Program {
         BenchUniversalRetained(640, 360, 400, frames, forceSoft, vPtr, iPtr, texPtr);
         BenchUniversalRetained(1280, 720, 400, frames, forceSoft, vPtr, iPtr, texPtr);
         int worldSide = forceSoft ? 40 : 160;
-        BenchUniversalRetainedWorld(1280, 720, worldSide, false, frames, forceSoft, vPtr, iPtr, texPtr);
-        BenchUniversalRetainedWorld(1280, 720, worldSide, true, frames, forceSoft, vPtr, iPtr, texPtr);
+        BenchUniversalRetainedWorld(1280, 720, worldSide, 0, frames, forceSoft, vPtr, iPtr, texPtr);
+        BenchUniversalRetainedWorld(1280, 720, worldSide, 1, frames, forceSoft, vPtr, iPtr, texPtr);
+        BenchUniversalRetainedWorld(1280, 720, worldSide, 2, frames, forceSoft, vPtr, iPtr, texPtr);
+        if (!forceSoft) {
+            BenchUniversalRetainedWorld(1280, 720, 320, 0, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorld(1280, 720, 320, 2, frames, forceSoft, vPtr, iPtr, texPtr);
+        }
         BenchInstancedShadow(640, 360, 400, frames, forceSoft, vPtr, iPtr);
         BenchInstancedShadow(1280, 720, 400, frames, forceSoft, vPtr, iPtr);
         BenchSoftRaster(640, 360, 4000, frames, true);

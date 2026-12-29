@@ -177,6 +177,12 @@ public sealed class UniversalRenderer3D : IDisposable {
     private long[] batchNorm;
     private long[] batchOrm;
     private bool[] batchShadowOk;
+    private float[] batchCx;
+    private float[] batchCy;
+    private float[] batchCz;
+    private float[] batchEx;
+    private float[] batchEy;
+    private float[] batchEz;
     private nint frameUniformScratch;
     private float[] shadowLightVpScratch;
 #if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
@@ -955,6 +961,12 @@ public sealed class UniversalRenderer3D : IDisposable {
         long[] nNorm = new long[nextCap];
         long[] nOrm = new long[nextCap];
         bool[] nSh = new bool[nextCap];
+        float[] nCx = new float[nextCap];
+        float[] nCy = new float[nextCap];
+        float[] nCz = new float[nextCap];
+        float[] nEx = new float[nextCap];
+        float[] nEy = new float[nextCap];
+        float[] nEz = new float[nextCap];
         for (int i = 0; i < this.batchCap; i = i + 1) {
             nStart[i] = this.batchStart[i];
             nCount[i] = this.batchCount[i];
@@ -967,6 +979,12 @@ public sealed class UniversalRenderer3D : IDisposable {
             nNorm[i] = this.batchNorm[i];
             nOrm[i] = this.batchOrm[i];
             nSh[i] = this.batchShadowOk[i];
+            nCx[i] = this.batchCx[i];
+            nCy[i] = this.batchCy[i];
+            nCz[i] = this.batchCz[i];
+            nEx[i] = this.batchEx[i];
+            nEy[i] = this.batchEy[i];
+            nEz[i] = this.batchEz[i];
         }
         this.batchStart = nStart;
         this.batchCount = nCount;
@@ -979,6 +997,12 @@ public sealed class UniversalRenderer3D : IDisposable {
         this.batchNorm = nNorm;
         this.batchOrm = nOrm;
         this.batchShadowOk = nSh;
+        this.batchCx = nCx;
+        this.batchCy = nCy;
+        this.batchCz = nCz;
+        this.batchEx = nEx;
+        this.batchEy = nEy;
+        this.batchEz = nEz;
         this.batchCap = nextCap;
     }
 
@@ -1806,6 +1830,154 @@ public sealed class UniversalRenderer3D : IDisposable {
         NativeMemory.At<float>(dst, 25L) = 0.0f;
         NativeMemory.At<float>(dst, 26L) = 0.0f;
         NativeMemory.At<float>(dst, 27L) = 0.0f;
+    }
+
+    public bool SupportsGpuCulling {
+        get {
+            if (!this.ready) { return false; }
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+            if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
+                return this.mtlPipe.SupportsGpuCulling;
+            }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+            if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) {
+                return this.d3dPipe.SupportsGpuCulling;
+            }
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+            if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) {
+                return this.vkPipe.SupportsGpuCulling;
+            }
+#endif
+            return false;
+        }
+    }
+
+    public bool RenderRetainedBatchGpuCulled(long batchHandle, UniversalLighting3D l,
+                                             float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
+        if (this.singleRetainedBatch == null) { this.singleRetainedBatch = new long[1]; }
+        this.singleRetainedBatch[0] = batchHandle;
+        return this.RenderRetainedBatchesGpuCulled(this.singleRetainedBatch, 1, l, clearR, clearG, clearB, copyToReadback, clearA);
+    }
+
+    private int PrepareRetainedGpuCullBatches(long[] batchHandles, int batchCount, out int outTotalInstances) {
+        this.EnsureBatchCap(batchCount > 0 ? batchCount : 1);
+        int active = 0;
+        int totalInst = 0;
+        for (int i = 0; i < batchCount; i = i + 1) {
+            UniversalRetainedBatch3D b = null;
+            if (this.retainedBatches == null || !this.retainedBatches.TryGetValue(batchHandles[i], out b) || b == null) { continue; }
+            if (b.InstanceCount <= 0 || b.GpuInstBuf == 0L || b.IndexCount <= 0) { continue; }
+            this.EnsureBatchCap(active + 1);
+            UniversalMeshEntry3D e = this.ResolveMesh(b.MeshHandle);
+            this.batchInstBuf[active] = b.GpuInstBuf;
+            this.batchStart[active] = 0;
+            this.batchCount[active] = b.InstanceCount;
+            this.batchVb[active] = b.GpuVb;
+            this.batchVc[active] = b.VertexCount;
+            this.batchIb[active] = b.GpuIb;
+            this.batchIdxCnt[active] = b.IndexCount;
+            this.batchTex[active] = b.TextureHandle;
+            this.batchNorm[active] = b.NormalTextureHandle;
+            this.batchOrm[active] = b.OrmTextureHandle;
+            this.batchShadowOk[active] = b.ShadowCaster;
+            if (e != null && e.hasBounds) {
+                this.batchCx[active] = e.cx; this.batchCy[active] = e.cy; this.batchCz[active] = e.cz;
+                this.batchEx[active] = e.ex; this.batchEy[active] = e.ey; this.batchEz[active] = e.ez;
+            } else {
+                this.batchCx[active] = 0.0f; this.batchCy[active] = 0.0f; this.batchCz[active] = 0.0f;
+                this.batchEx[active] = 1e6f; this.batchEy[active] = 1e6f; this.batchEz[active] = 1e6f;
+            }
+            totalInst = totalInst + b.InstanceCount;
+            active = active + 1;
+        }
+        outTotalInstances = totalInst;
+        this.lastRetainedDrawCalls = active;
+        return active;
+    }
+
+    // GPU-Driven Compute 视锥剔除 + 间接绘制（Metal / D3D12 / Vulkan 1:1 原生 dc=1/批，静态与全动态场景均适用）。
+    public bool RenderRetainedBatchesGpuCulled(long[] batchHandles, int batchCount, UniversalLighting3D l,
+                                               float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
+        if (!this.ready || batchHandles == null || batchCount < 0 || batchCount > batchHandles.Length ||
+            l == null || l.ViewProjColMajor == null || l.ViewProjColMajor.Length < 16) {
+            return false;
+        }
+        if (!this.SupportsGpuCulling || !this.FrustumCullingEnabled) {
+            return this.RenderRetainedBatches(batchHandles, batchCount, l, clearR, clearG, clearB, copyToReadback, clearA);
+        }
+        this.culledMeshes = 0;
+        this.lastRetainedVisibleInstances = 0;
+        this.lastRetainedDrawCalls = 0;
+        this.UpdateClipPlanes(l.ViewProjColMajor);
+        int totalInst = 0;
+        int active = this.PrepareRetainedGpuCullBatches(batchHandles, batchCount, out totalInst);
+        if (active <= 0) {
+            return this.RenderRetainedBatches(batchHandles, 0, l, clearR, clearG, clearB, copyToReadback, clearA);
+        }
+
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
+            MetalRasterLighting3D fl = this.FillMetalFrameLighting(l);
+            bool ok = this.mtlPipe.RenderRetainedBatchesGpuCulled(active,
+                this.batchInstBuf, this.batchCount,
+                this.batchVb, this.batchIb, this.batchIdxCnt,
+                this.batchTex, this.batchNorm, this.batchOrm, this.batchShadowOk,
+                this.batchCx, this.batchCy, this.batchCz,
+                this.batchEx, this.batchEy, this.batchEz,
+                this.clipPlanes, fl, clearR, clearG, clearB, clearA);
+            fl.ViewProjColMajor = null;
+            if (ok && copyToReadback) {
+                if (this.mtlDev != null) { this.mtlDev.WaitIdle(); }
+                int vis = this.mtlPipe.ReadLastGpuCulledVisibleTotal();
+                this.lastRetainedVisibleInstances = vis;
+                this.culledMeshes = totalInst > vis ? (totalInst - vis) : 0;
+            }
+            return ok;
+        }
+#endif
+#if WINDOWS || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) {
+            nint fu = this.FillFrameUniforms224(l, 1024);
+            if (fu == (nint)0) { return false; }
+            bool ok = this.d3dPipe.RenderRetainedBatchesGpuCulled(fu,
+                this.batchInstBuf, this.batchCount,
+                this.batchVb, this.batchVc, this.batchIb, this.batchIdxCnt,
+                this.batchTex, this.batchNorm, this.batchOrm,
+                this.batchCx, this.batchCy, this.batchCz,
+                this.batchEx, this.batchEy, this.batchEz,
+                this.clipPlanes, active,
+                clearR, clearG, clearB, copyToReadback, clearA);
+            if (ok && copyToReadback) {
+                int vis = this.d3dPipe.ReadLastGpuCulledVisibleTotal();
+                this.lastRetainedVisibleInstances = vis;
+                this.culledMeshes = totalInst > vis ? (totalInst - vis) : 0;
+            }
+            return ok;
+        }
+#endif
+#if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) {
+            nint fu = this.FillFrameUniforms224(l, 1024);
+            if (fu == (nint)0) { return false; }
+            bool ok = this.vkPipe.RenderRetainedBatchesGpuCulled(fu,
+                this.batchInstBuf, this.batchCount,
+                this.batchVb, this.batchVc, this.batchIb, this.batchIdxCnt,
+                this.batchTex, this.batchNorm, this.batchOrm,
+                this.batchCx, this.batchCy, this.batchCz,
+                this.batchEx, this.batchEy, this.batchEz,
+                this.clipPlanes, active,
+                clearR, clearG, clearB, copyToReadback, clearA);
+            if (ok && copyToReadback) {
+                int vis = this.vkPipe.ReadLastGpuCulledVisibleTotal();
+                this.lastRetainedVisibleInstances = vis;
+                this.culledMeshes = totalInst > vis ? (totalInst - vis) : 0;
+            }
+            return ok;
+        }
+#endif
+        return this.RenderRetainedBatches(batchHandles, batchCount, l, clearR, clearG, clearB, copyToReadback, clearA);
     }
 
     public bool RenderRetainedBatch(long batchHandle, UniversalLighting3D l,
