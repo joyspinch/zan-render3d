@@ -2511,7 +2511,9 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                         NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, (ulong)((long)meshCount * IndirectArgsStrideBytes), 3UL);
                         NativeMemory.InvokeVoid(fnSend, cenc, selDispatchThreadgroups, this.cullSizeScratch + (nint)24, this.cullSizeScratch + (nint)48);
                     }
-                    bool useIcb = this.EnsureWorldIcbRing(slot, totalArgsSlots);
+                    // Apple Silicon 实测：ICB 有 ~0.12ms/Pass 固定命令处理器开销，直接 drawIndexedIndirect 每条仅 ~0.2us；
+                    // 网格种类 >= 512 时切 ICB 保持 O(1) 平坦扩展，< 512 走直接间接绘制获得最高帧率。
+                    bool useIcb = (meshCount >= 512) && this.EnsureWorldIcbRing(slot, totalArgsSlots);
                     nint icbObj = useIcb ? this.worldIcbRing[slot] : (nint)0;
                     nint icbArgObj = useIcb ? this.mtl.GetBufferObj(this.worldIcbArgBufRing[slot]) : (nint)0;
                     if (icbObj == (nint)0 || icbArgObj == (nint)0) { useIcb = false; }
