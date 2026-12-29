@@ -1032,7 +1032,8 @@ public sealed class VulkanRasterPipeline3D {
                                                float[] minDistSq, float[] maxDistSq, int[] lodSpan,
                                                float[] frustumPlanes24, int batchCount,
                                                float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f,
-                                               bool useHiZ = false, bool buildHiZ = false, float[] prevVp16 = null) {
+                                               bool useHiZ = false, bool buildHiZ = false, float[] prevVp16 = null,
+                                               int[] firstIndices = null, int[] baseVertices = null) {
         if (!this.SupportsGpuCulling || frameUniforms224 == (nint)0 || frustumPlanes24 == null || frustumPlanes24.Length < 24 || batchCount <= 0) {
             return false;
         }
@@ -1098,8 +1099,8 @@ public sealed class VulkanRasterPipeline3D {
             nint ap = argsPtr + (nint)((long)b * IndirectArgsStrideBytes);
             NativeMemory.At<uint>(ap, 0L) = (uint)ic;
             NativeMemory.At<uint>(ap, 1L) = 0u;
-            NativeMemory.At<uint>(ap, 2L) = 0u;
-            NativeMemory.At<uint>(ap, 3L) = 0u;
+            NativeMemory.At<uint>(ap, 2L) = (uint)(firstIndices != null ? firstIndices[b] : 0);
+            NativeMemory.At<int>(ap, 3L) = baseVertices != null ? baseVertices[b] : 0;
             NativeMemory.At<uint>(ap, 4L) = (uint)visCursor;
             visCursor = visCursor + cnt;
         }
@@ -1137,8 +1138,8 @@ public sealed class VulkanRasterPipeline3D {
                 nint ap = argsPtr + (nint)((long)sb * IndirectArgsStrideBytes);
                 NativeMemory.At<uint>(ap, 0L) = (uint)ic;
                 NativeMemory.At<uint>(ap, 1L) = 0u;
-                NativeMemory.At<uint>(ap, 2L) = 0u;
-                NativeMemory.At<uint>(ap, 3L) = 0u;
+                NativeMemory.At<uint>(ap, 2L) = (uint)(firstIndices != null ? firstIndices[b] : 0);
+                NativeMemory.At<int>(ap, 3L) = baseVertices != null ? baseVertices[b] : 0;
                 NativeMemory.At<uint>(ap, 4L) = (uint)sVisCursor;
                 sVisCursor = sVisCursor + cnt;
             }
@@ -1210,11 +1211,11 @@ public sealed class VulkanRasterPipeline3D {
                 ulong sLastSet = 0UL; long sLastInst = 0L;
                 ulong sLastVb = 0UL; ulong sLastIb = 0UL;
                 long sLastV = 0L; long sLastI = 0L;
-                for (int b = 0; b < batchCount; b = b + 1) {
-                    if (instCounts[b] <= 0 || indexCounts[b] <= 0 || (shadowOk != null && !shadowOk[b])) { continue; }
+                for (int b = 0; b < batchCount; ) {
+                    if (instCounts[b] <= 0 || indexCounts[b] <= 0 || (shadowOk != null && !shadowOk[b])) { b = b + 1; continue; }
                     long ib = instBufs[b];
                     ulong dset = (sLastSet != 0UL && ib == sLastInst) ? sLastSet : this.ResolveIndirectDescSet(ib, 0L, 0L, 0L);
-                    if (dset == 0UL) { continue; }
+                    if (dset == 0UL) { b = b + 1; continue; }
                     if (dset != sLastSet) {
                         NativeMemory.Write<ulong>(dsArr, dset);
                         NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 0u, this.indPipeLayout, 0u, 1u, dsArr, 0u, (nint)0);
@@ -1222,7 +1223,7 @@ public sealed class VulkanRasterPipeline3D {
                     }
                     ulong vbuf = (sLastVb != 0UL && vertexBufs[b] == sLastV) ? sLastVb : this.vk.GetVkBufferHandle(vertexBufs[b]);
                     ulong ibuf = (sLastIb != 0UL && indexBufs[b] == sLastI) ? sLastIb : this.vk.GetVkBufferHandle(indexBufs[b]);
-                    if (vbuf == 0UL || ibuf == 0UL) { continue; }
+                    if (vbuf == 0UL || ibuf == 0UL) { b = b + 1; continue; }
                     sLastV = vertexBufs[b]; sLastI = indexBufs[b];
                     if (vbuf != sLastVb) {
                         NativeMemory.Write<ulong>(vbArr, vbuf);
@@ -1233,7 +1234,14 @@ public sealed class VulkanRasterPipeline3D {
                         NativeMemory.InvokeVoid(this.vk.FnCmdBindIndexBuffer, cmd, ibuf, 0UL, 1u);
                         sLastIb = ibuf;
                     }
-                    NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, (ulong)((long)(batchCount + b) * IndirectArgsStrideBytes), 1u, 20u);
+                    int run = 1;
+                    while (b + run < batchCount && instCounts[b + run] > 0 && indexCounts[b + run] > 0
+                        && (shadowOk == null || shadowOk[b + run])
+                        && instBufs[b + run] == ib && vertexBufs[b + run] == sLastV && indexBufs[b + run] == sLastI) {
+                        run = run + 1;
+                    }
+                    NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, (ulong)((long)(batchCount + b) * IndirectArgsStrideBytes), (uint)run, 20u);
+                    b = b + run;
                 }
                 NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
             } else if (needClearShadowLayout) {
@@ -1248,14 +1256,14 @@ public sealed class VulkanRasterPipeline3D {
             NativeMemory.InvokeVoid(this.vk.FnCmdSetScissor, cmd, 0u, 1u, scStruct);
             ulong lastSet = 0UL; long lastInst = 0L; long lastAlb = -1L; long lastNrm = -1L; long lastOrm = -1L;
             ulong lastVb = 0UL; ulong lastIb = 0UL; long lastV = 0L; long lastI = 0L;
-            for (int b = 0; b < batchCount; b = b + 1) {
-                if (instCounts[b] <= 0 || indexCounts[b] <= 0) { continue; }
+            for (int b = 0; b < batchCount; ) {
+                if (instCounts[b] <= 0 || indexCounts[b] <= 0) { b = b + 1; continue; }
                 long ib = instBufs[b];
                 long aH = texHandles[b]; long nH = normTexHandles[b]; long oH = ormTexHandles[b];
                 ulong dset = (lastSet != 0UL && ib == lastInst && aH == lastAlb && nH == lastNrm && oH == lastOrm)
                     ? lastSet
                     : this.ResolveIndirectDescSet(ib, aH, nH, oH);
-                if (dset == 0UL) { continue; }
+                if (dset == 0UL) { b = b + 1; continue; }
                 if (dset != lastSet) {
                     NativeMemory.Write<ulong>(dsArr, dset);
                     NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 0u, this.indPipeLayout, 0u, 1u, dsArr, 0u, (nint)0);
@@ -1263,7 +1271,7 @@ public sealed class VulkanRasterPipeline3D {
                 }
                 ulong vbuf = (lastVb != 0UL && vertexBufs[b] == lastV) ? lastVb : this.vk.GetVkBufferHandle(vertexBufs[b]);
                 ulong ibuf = (lastIb != 0UL && indexBufs[b] == lastI) ? lastIb : this.vk.GetVkBufferHandle(indexBufs[b]);
-                if (vbuf == 0UL || ibuf == 0UL) { continue; }
+                if (vbuf == 0UL || ibuf == 0UL) { b = b + 1; continue; }
                 lastV = vertexBufs[b]; lastI = indexBufs[b];
                 if (vbuf != lastVb) {
                     NativeMemory.Write<ulong>(vbArr, vbuf);
@@ -1274,7 +1282,14 @@ public sealed class VulkanRasterPipeline3D {
                     NativeMemory.InvokeVoid(this.vk.FnCmdBindIndexBuffer, cmd, ibuf, 0UL, 1u);
                     lastIb = ibuf;
                 }
-                NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, (ulong)((long)b * IndirectArgsStrideBytes), 1u, 20u);
+                int run = 1;
+                while (b + run < batchCount && instCounts[b + run] > 0 && indexCounts[b + run] > 0
+                    && instBufs[b + run] == ib && vertexBufs[b + run] == lastV && indexBufs[b + run] == lastI
+                    && texHandles[b + run] == aH && normTexHandles[b + run] == nH && ormTexHandles[b + run] == oH) {
+                    run = run + 1;
+                }
+                NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, (ulong)((long)b * IndirectArgsStrideBytes), (uint)run, 20u);
+                b = b + run;
             }
             NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
 

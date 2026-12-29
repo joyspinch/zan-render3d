@@ -528,14 +528,14 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "};\n"
              + "constant uint HIZ_MIP_OFF[9] = { 0u, 32768u, 40960u, 43008u, 43520u, 43648u, 43680u, 43688u, 43690u };\n"
              + "kernel void CSResetIndirect(device uint* args [[buffer(0)]],\n"
-             + "                            constant uint4& counts [[buffer(1)]],\n"
+             + "                            constant uint4& meta [[buffer(1)]],\n"
              + "                            uint tid [[thread_position_in_grid]]) {\n"
              + "  if (tid == 0u) {\n"
-             + "    args[0] = counts.y;\n"
+             + "    args[0] = meta.x;\n"
              + "    args[1] = 0u;\n"
-             + "    args[2] = 0u;\n"
-             + "    args[3] = 0u;\n"
-             + "    args[4] = 0u;\n"
+             + "    args[2] = meta.y;\n"
+             + "    args[3] = meta.z;\n"
+             + "    args[4] = meta.w;\n"
              + "  }\n"
              + "}\n"
              + "kernel void CSHizBuild0(depth2d<float, access::read> depthTex [[texture(0)]],\n"
@@ -1755,7 +1755,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                                                  float[] frustumPlanes24,
                                                  MetalRasterLighting3D frameLighting,
                                                  float clearR, float clearG, float clearB, float clearA = 1.0f,
-                                                 bool useHiZ = false, bool buildHiZ = false, float[] prevVp16 = null) {
+                                                 bool useHiZ = false, bool buildHiZ = false, float[] prevVp16 = null,
+                                                 int[] firstIndices = null, int[] baseVertices = null) {
 #if (MACOS || IOS) && ARM64
         if (!this.SupportsGpuCulling || frameLighting == null || frustumPlanes24 == null || frustumPlanes24.Length < 24) { return false; }
         int slot = this.cbIdx;
@@ -1813,14 +1814,16 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                 nint cenc = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
                 if (cenc != (nint)0) {
                     NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.resetComputePso);
+                    int rVisOff = 0;
                     for (int b = 0; b < batchCount; b = b + 1) {
                         int cnt = instCounts[b];
                         if (cnt <= 0 || idxCounts[b] <= 0) { continue; }
                         ulong argsOff = (ulong)((long)b * IndirectArgsStrideBytes);
-                        NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)cnt;
-                        NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)idxCounts[b];
-                        NativeMemory.At<uint>(this.cullParamsScratch, 34L) = 0u;
-                        NativeMemory.At<uint>(this.cullParamsScratch, 35L) = 0u;
+                        NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)idxCounts[b];
+                        NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)(firstIndices != null ? firstIndices[b] : 0);
+                        NativeMemory.At<uint>(this.cullParamsScratch, 34L) = (uint)(baseVertices != null ? baseVertices[b] : 0);
+                        NativeMemory.At<uint>(this.cullParamsScratch, 35L) = (uint)rVisOff;
+                        rVisOff = rVisOff + cnt;
                         NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, argsOff, 0UL);
                         NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch + (nint)128, 16UL, 1UL);
                         NativeMemory.InvokeVoid(fnSend, cenc, selDispatchThreadgroups, this.cullSizeScratch, this.cullSizeScratch);
@@ -1866,11 +1869,14 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                         for (int b = 0; b < batchCount; b = b + 1) {
                             int cnt = instCounts[b];
                             if (cnt <= 0 || idxCounts[b] <= 0) { continue; }
-                            ulong visByteOff = (ulong)((long)sVisOff * 4L);
+                            int curSVis = sVisOff;
+                            ulong visByteOff = (ulong)((long)curSVis * 4L);
                             sVisOff = sVisOff + cnt;
                             ulong argsOff = (ulong)((long)(batchCount + b) * IndirectArgsStrideBytes);
-                            NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)cnt;
-                            NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)idxCounts[b];
+                            NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)idxCounts[b];
+                            NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)(firstIndices != null ? firstIndices[b] : 0);
+                            NativeMemory.At<uint>(this.cullParamsScratch, 34L) = (uint)(baseVertices != null ? baseVertices[b] : 0);
+                            NativeMemory.At<uint>(this.cullParamsScratch, 35L) = (uint)curSVis;
                             NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.resetComputePso);
                             NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, argsOff, 0UL);
                             NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch + (nint)128, 16UL, 1UL);
@@ -1878,6 +1884,10 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                             if (!shadowOk[b]) { continue; }
                             nint instObj = this.mtl.GetBufferObj(instBufs[b]);
                             if (instObj == (nint)0) { continue; }
+                            NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)cnt;
+                            NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)idxCounts[b];
+                            NativeMemory.At<uint>(this.cullParamsScratch, 34L) = 0u;
+                            NativeMemory.At<uint>(this.cullParamsScratch, 35L) = 0u;
                             NativeMemory.At<float>(this.cullParamsScratch, 24L) = boundsCx[b];
                             NativeMemory.At<float>(this.cullParamsScratch, 25L) = boundsCy[b];
                             NativeMemory.At<float>(this.cullParamsScratch, 26L) = boundsCz[b];
@@ -1910,22 +1920,16 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                         NativeMemory.InvokeVoid(fnSend, senc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
                         nint sLastVb = (nint)0;
                         nint sLastInst = (nint)0;
-                        bool sVisBound = false;
-                        int sVisOff = totalInst;
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetVb, visObj, 0UL, 3UL);
                         for (int b = 0; b < batchCount; b = b + 1) {
                             int cnt = instCounts[b];
-                            if (cnt <= 0 || idxCounts[b] <= 0) { continue; }
-                            ulong visByteOff = (ulong)((long)sVisOff * 4L);
-                            sVisOff = sVisOff + cnt;
-                            if (!shadowOk[b]) { continue; }
+                            if (cnt <= 0 || idxCounts[b] <= 0 || !shadowOk[b]) { continue; }
                             nint vbObj = this.mtl.GetBufferObj(vbs[b]);
                             nint ibObj = this.mtl.GetBufferObj(ibs[b]);
                             nint instObj = this.mtl.GetBufferObj(instBufs[b]);
                             if (vbObj == (nint)0 || ibObj == (nint)0 || instObj == (nint)0) { continue; }
                             if (vbObj != sLastVb) { NativeMemory.InvokeVoid(fnSend, senc, selSetVb, vbObj, 0UL, 0UL); sLastVb = vbObj; }
                             if (instObj != sLastInst) { NativeMemory.InvokeVoid(fnSend, senc, selSetVb, instObj, 0UL, 1UL); sLastInst = instObj; }
-                            if (!sVisBound) { NativeMemory.InvokeVoid(fnSend, senc, selSetVb, visObj, visByteOff, 3UL); sVisBound = true; }
-                            else { NativeMemory.InvokeVoid(fnSend, senc, selSetVbOff, visByteOff, 3UL); }
                             ulong argsOff = (ulong)((long)(batchCount + b) * IndirectArgsStrideBytes);
                             NativeMemory.InvokeVoid(fnSend, senc, selDrawIndexedIndirect, 3UL, 1UL, ibObj, 0UL, argsObj, argsOff);
                         }
@@ -1950,21 +1954,16 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                     nint lastOrmTex = (nint)0;
                     nint lastVb = (nint)0;
                     nint lastInst = (nint)0;
-                    bool visBound = false;
-                    int visOff = 0;
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetVb, visObj, 0UL, 3UL);
                     for (int b = 0; b < batchCount; b = b + 1) {
                         int cnt = instCounts[b];
                         if (cnt <= 0 || idxCounts[b] <= 0) { continue; }
-                        ulong visByteOff = (ulong)((long)visOff * 4L);
-                        visOff = visOff + cnt;
                         nint vbObj = this.mtl.GetBufferObj(vbs[b]);
                         nint ibObj = this.mtl.GetBufferObj(ibs[b]);
                         nint instObj = this.mtl.GetBufferObj(instBufs[b]);
                         if (vbObj == (nint)0 || ibObj == (nint)0 || instObj == (nint)0) { continue; }
                         if (vbObj != lastVb) { NativeMemory.InvokeVoid(fnSend, enc, selSetVb, vbObj, 0UL, 0UL); lastVb = vbObj; }
                         if (instObj != lastInst) { NativeMemory.InvokeVoid(fnSend, enc, selSetVb, instObj, 0UL, 1UL); lastInst = instObj; }
-                        if (!visBound) { NativeMemory.InvokeVoid(fnSend, enc, selSetVb, visObj, visByteOff, 3UL); visBound = true; }
-                        else { NativeMemory.InvokeVoid(fnSend, enc, selSetVbOff, visByteOff, 3UL); }
                         nint texObj = this.ResolveTexObj(texs[b]);
                         if (texObj != (nint)0 && texObj != lastTex) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, texObj, 0UL); lastTex = texObj; }
                         nint normObj = this.ResolveNormalTexObj(norms[b]);

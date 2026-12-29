@@ -971,7 +971,8 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                                                float[] minDistSq, float[] maxDistSq, int[] lodSpan,
                                                float[] frustumPlanes24, int batchCount,
                                                float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f,
-                                               bool useHiZ = false, bool buildHiZ = false, float[] prevVp16 = null) {
+                                               bool useHiZ = false, bool buildHiZ = false, float[] prevVp16 = null,
+                                               int[] ibTotalCounts = null, int[] firstIndices = null, int[] baseVertices = null) {
         if (!this.SupportsGpuCulling || frameUniforms224 == (nint)0 || frustumPlanes24 == null || frustumPlanes24.Length < 24) { return false; }
         ulong frameCbGpu = 0UL;
         if (!this.UploadFrameCbRaw(frameUniforms224, out frameCbGpu)) { return false; }
@@ -1038,6 +1039,10 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                 NativeMemory.At<float>(bp, 57L) = -0.5f;
                 NativeMemory.At<float>(bp, 58L) = (float)HizWidth;
                 NativeMemory.At<float>(bp, 59L) = (float)HizHeight;
+                NativeMemory.At<uint>(bp, 60L) = (uint)(firstIndices != null ? firstIndices[b] : 0);
+                NativeMemory.At<uint>(bp, 61L) = (uint)(baseVertices != null ? baseVertices[b] : 0);
+                NativeMemory.At<uint>(bp, 62L) = 0u;
+                NativeMemory.At<uint>(bp, 63L) = 0u;
             }
             if (runShadowPass) {
                 nint lightVpPtr = frameUniforms224 + (nint)64;
@@ -1065,6 +1070,10 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                     NativeMemory.At<float>(bp, 57L) = -0.5f;
                     NativeMemory.At<float>(bp, 58L) = (float)HizWidth;
                     NativeMemory.At<float>(bp, 59L) = (float)HizHeight;
+                    NativeMemory.At<uint>(bp, 60L) = (uint)(firstIndices != null ? firstIndices[b] : 0);
+                    NativeMemory.At<uint>(bp, 61L) = (uint)(baseVertices != null ? baseVertices[b] : 0);
+                    NativeMemory.At<uint>(bp, 62L) = 0u;
+                    NativeMemory.At<uint>(bp, 63L) = 0u;
                 }
             }
             if (cbStaging && !this.d3d.UploadBuffer(this.cullCbBuf, cbPtr, cbTotal, 0L)) { return false; }
@@ -1171,7 +1180,8 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                     if (shadowOk != null && !shadowOk[b]) { continue; }
                     ulong instGpu = this.d3d.GetGpuVirtualAddress(instBufs[b]);
                     if (instGpu == 0UL) { continue; }
-                    if (vertexBufs[b] != sLastV || indexBufs[b] != sLastI || vc != sLastVc || ic != sLastIc) {
+                    int ibTot = (ibTotalCounts != null && ibTotalCounts[b] > 0) ? ibTotalCounts[b] : ic;
+                    if (vertexBufs[b] != sLastV || indexBufs[b] != sLastI || vc != sLastVc || ibTot != sLastIc) {
                         ulong vbGpu = this.d3d.GetGpuVirtualAddress(vertexBufs[b]);
                         ulong ibGpu = this.d3d.GetGpuVirtualAddress(indexBufs[b]);
                         if (vbGpu == 0UL || ibGpu == 0UL) { continue; }
@@ -1179,11 +1189,11 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                         NativeMemory.Write<uint>(vbv + (nint)8, (uint)(vc * VertexStrideBytes));
                         NativeMemory.Write<uint>(vbv + (nint)12, (uint)VertexStrideBytes);
                         NativeMemory.Write<ulong>(ibv + (nint)0, ibGpu);
-                        NativeMemory.Write<uint>(ibv + (nint)8, (uint)(ic * 4));
+                        NativeMemory.Write<uint>(ibv + (nint)8, (uint)(ibTot * 4));
                         NativeMemory.Write<uint>(ibv + (nint)12, 42u);
                         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 44), cl, 0u, 1u, vbv);
                         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 43), cl, ibv);
-                        sLastV = vertexBufs[b]; sLastI = indexBufs[b]; sLastVc = vc; sLastIc = ic;
+                        sLastV = vertexBufs[b]; sLastI = indexBufs[b]; sLastVc = vc; sLastIc = ibTot;
                     }
                     NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 40), cl, 0u, instGpu);
                     NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 40), cl, 6u, visGpu + visByteOff);
@@ -1217,7 +1227,8 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                 mVisOff = mVisOff + cnt;
                 ulong instGpu = this.d3d.GetGpuVirtualAddress(instBufs[b]);
                 if (instGpu == 0UL) { continue; }
-                if (vertexBufs[b] != lastV || indexBufs[b] != lastI || vc != lastVc || ic != lastIc) {
+                int ibTot = (ibTotalCounts != null && ibTotalCounts[b] > 0) ? ibTotalCounts[b] : ic;
+                if (vertexBufs[b] != lastV || indexBufs[b] != lastI || vc != lastVc || ibTot != lastIc) {
                     ulong vbGpu = this.d3d.GetGpuVirtualAddress(vertexBufs[b]);
                     ulong ibGpu = this.d3d.GetGpuVirtualAddress(indexBufs[b]);
                     if (vbGpu == 0UL || ibGpu == 0UL) { continue; }
@@ -1225,11 +1236,11 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                     NativeMemory.Write<uint>(vbv + (nint)8, (uint)(vc * VertexStrideBytes));
                     NativeMemory.Write<uint>(vbv + (nint)12, (uint)VertexStrideBytes);
                     NativeMemory.Write<ulong>(ibv + (nint)0, ibGpu);
-                    NativeMemory.Write<uint>(ibv + (nint)8, (uint)(ic * 4));
+                    NativeMemory.Write<uint>(ibv + (nint)8, (uint)(ibTot * 4));
                     NativeMemory.Write<uint>(ibv + (nint)12, 42u);
                     NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 44), cl, 0u, 1u, vbv);
                     NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 43), cl, ibv);
-                    lastV = vertexBufs[b]; lastI = indexBufs[b]; lastVc = vc; lastIc = ic;
+                    lastV = vertexBufs[b]; lastI = indexBufs[b]; lastVc = vc; lastIc = ibTot;
                 }
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 40), cl, 0u, instGpu);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 40), cl, 6u, visGpu + visByteOff);
@@ -1542,6 +1553,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "  float4 camPos;\n"
              + "  float4 prevVp[4];\n"
              + "  float4 hizInfo;\n"
+             + "  uint4 megaInfo;\n"
              + "};\n"
              + "static const uint HIZ_MIP_OFF[9] = { 0u, 32768u, 40960u, 43008u, 43520u, 43648u, 43680u, 43688u, 43690u };\n"
              + "struct InstanceData {\n"
@@ -1562,8 +1574,8 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
              + "  if (tid.x == 0u) {\n"
              + "    indirectArgs[0] = counts.y;\n"
              + "    indirectArgs[1] = 0u;\n"
-             + "    indirectArgs[2] = 0u;\n"
-             + "    indirectArgs[3] = 0u;\n"
+             + "    indirectArgs[2] = megaInfo.x;\n"
+             + "    indirectArgs[3] = megaInfo.y;\n"
              + "    indirectArgs[4] = 0u;\n"
              + "  }\n"
              + "}\n"
