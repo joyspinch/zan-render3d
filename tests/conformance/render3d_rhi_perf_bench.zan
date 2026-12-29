@@ -133,8 +133,8 @@ public static class Program {
             items.Add(it);
         }
 
-        // Warmup
-        r.RenderFrame(items, lit, 0.05f, 0.08f, 0.14f, true);
+        // Warmup（避开首帧 GPU 频率爬坡）
+        for (int w0 = 0; w0 < 5; w0 = w0 + 1) { r.RenderFrame(items, lit, 0.05f, 0.08f, 0.14f, w0 == 4); }
 
         long t0 = Stopwatch.GetMicroseconds();
         for (int f = 0; f < frames; f = f + 1) {
@@ -199,7 +199,7 @@ public static class Program {
         lit.LightDirX = 0.45f; lit.LightDirY = 0.78f; lit.LightDirZ = 0.42f;
 
         // Warmup
-        r.RenderRetainedBatch(batch, lit, 0.05f, 0.08f, 0.14f, true);
+        for (int w0 = 0; w0 < 5; w0 = w0 + 1) { r.RenderRetainedBatch(batch, lit, 0.05f, 0.08f, 0.14f, w0 == 4); }
 
         long t0 = Stopwatch.GetMicroseconds();
         for (int f = 0; f < frames; f = f + 1) {

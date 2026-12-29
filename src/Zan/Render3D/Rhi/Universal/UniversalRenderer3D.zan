@@ -458,6 +458,25 @@ public sealed class UniversalRenderer3D : IDisposable {
         this.sharedNativeDevice = nativeDevice;
     }
 
+    // 配置硬件 MSAA 采样数（支持 1 或 4；默认 1 以与各平台 RHI 及 Apple TBDR HSR 保持一致）。
+    public bool SetMsaaSamples(int samples) {
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
+            return this.mtlPipe.SetMsaaSamples(samples);
+        }
+#endif
+        return samples <= 1;
+    }
+
+    // 显式开关半透明 Alpha 混合（默认关闭以启用硬件 HSR 隐藏面消除，透明画布或 AlphaCutoff 会自动切回混合管线）。
+    public void SetAlphaBlendingEnabled(bool enabled) {
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
+            this.mtlPipe.AlphaBlendingEnabled = enabled;
+        }
+#endif
+    }
+
     // 自动按当前平台与硬件探测并初始化最优 3D 渲染后端（任何环境均可成功就绪，永不因无 GPU 失败）。
     public bool InitializeAuto(int targetWidth, int targetHeight) {
         if (targetWidth <= 0 || targetHeight <= 0) { return false; }
