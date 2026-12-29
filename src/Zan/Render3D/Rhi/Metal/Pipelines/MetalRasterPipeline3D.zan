@@ -49,6 +49,11 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     private nint resetBatchComputePso;
     private nint cullComputePso;
     private nint worldCullComputePso;
+    private nint worldOpaqueIcbPso;
+    private nint worldBlendIcbPso;
+    private nint worldShadowIcbPso;
+    private nint fragTexArgEncoder;
+    private ulong fragTexArgEncodedLen;
     private nint worldIcbEncodePso;
     private nint worldIcbArgEncoder;
     private ulong worldIcbArgEncodedLen;
@@ -86,6 +91,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     private int[] worldMeshDescCap;
     private nint[] worldIcbRing;
     private long[] worldIcbArgBufRing;
+    private long[] fragTexArgBufRing;
     private int[] worldIcbCap;
     private int lastGpuCullSlot = -1;
     private int lastGpuCullBatches;
@@ -194,6 +200,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     private static nint selSetIcbAtIdx;
     private static nint selExecCmdsInBuf;
     private static nint selUseResourceUsage;
+    private static nint selSetFragBuf;
+    private static nint selSetTexAtIdx;
 
     private static nint RegSel(string name) {
         nint p = Marshal.StringToHGlobalUtf8(name);
@@ -325,6 +333,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         selSetIcbAtIdx = RegSel("setIndirectCommandBuffer:atIndex:");
         selExecCmdsInBuf = RegSel("executeCommandsInBuffer:withRange:");
         selUseResourceUsage = RegSel("useResource:usage:");
+        selSetFragBuf = RegSel("setFragmentBuffer:offset:atIndex:");
+        selSetTexAtIdx = RegSel("setTexture:atIndex:");
         return true;
     }
 #endif
@@ -558,6 +568,30 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  float outA = i.col.a * texCol.a;\n"
              + "  if (i.alphaCutoff > 0.001 && outA < i.alphaCutoff) { discard_fragment(); }\n"
              + "  return ShadePbr(i, frame, texCol, outA, uNormalTex, uOrmTex, uShadowTex, uLinearSamp, uShadowSamp);\n"
+             + "}\n"
+             + "struct FragTexArgBuf {\n"
+             + "  texture2d<float> uAlbedoTex [[id(0)]];\n"
+             + "  texture2d<float> uNormalTex [[id(1)]];\n"
+             + "  texture2d<float> uOrmTex [[id(2)]];\n"
+             + "  depth2d<float> uShadowTex [[id(3)]];\n"
+             + "};\n"
+             + "fragment float4 PSMainOpaqueIcb(VSOut i [[stage_in]],\n"
+             + "                                constant FrameUniforms& frame [[buffer(2)]],\n"
+             + "                                constant FragTexArgBuf& texs [[buffer(4)]]) {\n"
+             + "  constexpr sampler uLinearSamp(mag_filter::linear, min_filter::linear, mip_filter::linear, max_anisotropy(8), address::repeat);\n"
+             + "  constexpr sampler uShadowSamp(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::less_equal);\n"
+             + "  float4 texCol = texs.uAlbedoTex.sample(uLinearSamp, i.uv);\n"
+             + "  return ShadePbr(i, frame, texCol, 1.0, texs.uNormalTex, texs.uOrmTex, texs.uShadowTex, uLinearSamp, uShadowSamp);\n"
+             + "}\n"
+             + "fragment float4 PSMainIcb(VSOut i [[stage_in]],\n"
+             + "                          constant FrameUniforms& frame [[buffer(2)]],\n"
+             + "                          constant FragTexArgBuf& texs [[buffer(4)]]) {\n"
+             + "  constexpr sampler uLinearSamp(mag_filter::linear, min_filter::linear, mip_filter::linear, max_anisotropy(8), address::repeat);\n"
+             + "  constexpr sampler uShadowSamp(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::less_equal);\n"
+             + "  float4 texCol = texs.uAlbedoTex.sample(uLinearSamp, i.uv);\n"
+             + "  float outA = i.col.a * texCol.a;\n"
+             + "  if (i.alphaCutoff > 0.001 && outA < i.alphaCutoff) { discard_fragment(); }\n"
+             + "  return ShadePbr(i, frame, texCol, outA, texs.uNormalTex, texs.uOrmTex, texs.uShadowTex, uLinearSamp, uShadowSamp);\n"
              + "}\n"
              + "struct GpuCullParams {\n"
              + "  float4 planes[6];\n"
@@ -821,7 +855,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
              + "  uint cmdBaseSlot;\n"
              + "  uint pad0;\n"
              + "};\n"
-             + "kernel void CSEncodeWorldIcb(device WorldIcbArgBuf& argBuf [[buffer(0)]],\n"
+             + "kernel void CSEncodeWorldIcb(constant WorldIcbArgBuf& argBuf [[buffer(0)]],\n"
              + "                             const device uint* indirectArgs [[buffer(1)]],\n"
              + "                             const device uint* megaIdxBuf [[buffer(2)]],\n"
              + "                             constant WorldIcbEncodeParams& ep [[buffer(3)]],\n"
@@ -898,7 +932,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         ulong sc = this.sampleCount >= 4 ? 4UL : 1UL;
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
         nint vsFn = (nint)0; nint psFn = (nint)0; nint psOpaqueFn = (nint)0; nint svsFn = (nint)0;
-        nint vsIndFn = (nint)0; nint svsIndFn = (nint)0; nint csResetFn = (nint)0; nint csResetBatchFn = (nint)0;
+        nint vsIndFn = (nint)0; nint svsIndFn = (nint)0; nint psOpaqueIcbFn = (nint)0; nint psIcbFn = (nint)0;
+        nint csResetFn = (nint)0; nint csResetBatchFn = (nint)0;
         nint csCullFn = (nint)0; nint csWorldCullFn = (nint)0; nint csWorldIcbFn = (nint)0;
         nint csHizBuild0Fn = (nint)0; nint csHizReduceFn = (nint)0;
         nint rpd = (nint)0; nint srpd = (nint)0; nint dsd = (nint)0;
@@ -916,6 +951,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
             svsFn = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("VSShadow"));
             vsIndFn = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("VSMainIndirect"));
             svsIndFn = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("VSShadowIndirect"));
+            psOpaqueIcbFn = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("PSMainOpaqueIcb"));
+            psIcbFn = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("PSMainIcb"));
             csResetFn = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("CSResetIndirect"));
             csResetBatchFn = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("CSResetIndirectBatch"));
             csCullFn = NativeMemory.Invoke<nint>(fnSend, lib, selNewFuncName, MakeNsString("CSFrustumCull"));
@@ -967,10 +1004,6 @@ public sealed class MetalRasterPipeline3D : IDisposable {
 
             // GPU-Driven Compute 剔除 + Indirect Draw + Temporal Hi-Z 深度金字塔管线（可选升级，失败不影响常规路径）
             if (vsIndFn != (nint)0 && svsIndFn != (nint)0 && csResetFn != (nint)0 && csCullFn != (nint)0) {
-                if (selSetSupportIcb != (nint)0) {
-                    NativeMemory.InvokeVoid(fnSend, rpd, selSetSupportIcb, 1);
-                    NativeMemory.InvokeVoid(fnSend, srpd, selSetSupportIcb, 1);
-                }
                 NativeMemory.InvokeVoid(fnSend, rpd, selSetVertexFunc, vsIndFn);
                 NativeMemory.InvokeVoid(fnSend, rpd, selSetFragFunc, psOpaqueFn);
                 NativeMemory.InvokeVoid(fnSend, ca0, selSetBlendEnabled, 0);
@@ -995,7 +1028,25 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                     nint cwcErr = (nint)0;
                     this.worldCullComputePso = NativeMemory.Invoke<nint>(fnSend, dev, selNewComputePso, csWorldCullFn, ref cwcErr);
                 }
-                if (csWorldIcbFn != (nint)0 && clsIcbDesc != (nint)0 && selNewArgEnc != (nint)0) {
+                if (csWorldIcbFn != (nint)0 && psOpaqueIcbFn != (nint)0 && psIcbFn != (nint)0 && clsIcbDesc != (nint)0 && selNewArgEnc != (nint)0 && selSetSupportIcb != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, rpd, selSetSupportIcb, 1);
+                    NativeMemory.InvokeVoid(fnSend, rpd, selSetVertexFunc, vsIndFn);
+                    NativeMemory.InvokeVoid(fnSend, rpd, selSetFragFunc, psOpaqueIcbFn);
+                    NativeMemory.InvokeVoid(fnSend, ca0, selSetBlendEnabled, 0);
+                    nint wOpErr = (nint)0;
+                    this.worldOpaqueIcbPso = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, rpd, ref wOpErr);
+                    NativeMemory.InvokeVoid(fnSend, rpd, selSetFragFunc, psIcbFn);
+                    NativeMemory.InvokeVoid(fnSend, ca0, selSetBlendEnabled, 1);
+                    nint wBlErr = (nint)0;
+                    this.worldBlendIcbPso = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, rpd, ref wBlErr);
+                    NativeMemory.InvokeVoid(fnSend, srpd, selSetSupportIcb, 1);
+                    NativeMemory.InvokeVoid(fnSend, srpd, selSetVertexFunc, svsIndFn);
+                    nint wShErr = (nint)0;
+                    this.worldShadowIcbPso = NativeMemory.Invoke<nint>(fnSend, dev, selNewPso, srpd, ref wShErr);
+                    this.fragTexArgEncoder = NativeMemory.Invoke<nint>(fnSend, psOpaqueIcbFn, selNewArgEnc, 4UL);
+                    if (this.fragTexArgEncoder != (nint)0) {
+                        this.fragTexArgEncodedLen = NativeMemory.Invoke<ulong>(fnSend, this.fragTexArgEncoder, selEncodedLength);
+                    }
                     nint icbErr = (nint)0;
                     this.worldIcbEncodePso = NativeMemory.Invoke<nint>(fnSend, dev, selNewComputePso, csWorldIcbFn, ref icbErr);
                     this.worldIcbArgEncoder = NativeMemory.Invoke<nint>(fnSend, csWorldIcbFn, selNewArgEnc, 0UL);
@@ -1103,6 +1154,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
             if (csCullFn != (nint)0) { NativeMemory.InvokeVoid(fnSend, csCullFn, selRelease); }
             if (csResetBatchFn != (nint)0) { NativeMemory.InvokeVoid(fnSend, csResetBatchFn, selRelease); }
             if (csResetFn != (nint)0) { NativeMemory.InvokeVoid(fnSend, csResetFn, selRelease); }
+            if (psIcbFn != (nint)0) { NativeMemory.InvokeVoid(fnSend, psIcbFn, selRelease); }
+            if (psOpaqueIcbFn != (nint)0) { NativeMemory.InvokeVoid(fnSend, psOpaqueIcbFn, selRelease); }
             if (svsIndFn != (nint)0) { NativeMemory.InvokeVoid(fnSend, svsIndFn, selRelease); }
             if (vsIndFn != (nint)0) { NativeMemory.InvokeVoid(fnSend, vsIndFn, selRelease); }
             if (svsFn != (nint)0) { NativeMemory.InvokeVoid(fnSend, svsFn, selRelease); }
@@ -1147,6 +1200,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         this.worldMeshDescCap = new int[CbRing];
         this.worldIcbRing = new nint[CbRing];
         this.worldIcbArgBufRing = new long[CbRing];
+        this.fragTexArgBufRing = new long[CbRing];
         this.worldIcbCap = new int[CbRing];
         this.lastGpuCullSlot = -1;
         this.lastGpuCullBatches = 0;
@@ -1942,6 +1996,14 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     private bool EnsureWorldIcbRing(int slot, int totalCmdSlots) {
 #if (MACOS || IOS) && ARM64
         if (this.worldIcbEncodePso == (nint)0 || this.worldIcbArgEncoder == (nint)0 || this.worldIcbArgEncodedLen == 0UL || clsIcbDesc == (nint)0) { return false; }
+        if (this.worldOpaqueIcbPso == (nint)0 || this.worldBlendIcbPso == (nint)0 || this.worldShadowIcbPso == (nint)0 || this.fragTexArgEncoder == (nint)0 || this.fragTexArgEncodedLen == 0UL) { return false; }
+        if (this.fragTexArgBufRing[slot] == 0L) {
+            long fBytes = (long)this.fragTexArgEncodedLen;
+            if (fBytes < 64L) { fBytes = 64L; }
+            long fBuf = this.mtl.CreateBuffer(fBytes, GpuBufferUsage3D.Storage | GpuBufferUsage3D.Upload);
+            if (fBuf == 0L) { return false; }
+            this.fragTexArgBufRing[slot] = fBuf;
+        }
         int need = totalCmdSlots > 0 ? totalCmdSlots : 1;
         if (this.worldIcbRing[slot] != (nint)0 && this.worldIcbArgBufRing[slot] != 0L && this.worldIcbCap[slot] >= need) { return true; }
         int newCap = need < 64 ? 64 : need;
@@ -2455,7 +2517,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                     if (icbObj == (nint)0 || icbArgObj == (nint)0) { useIcb = false; }
                     this.lastWorldUsedIcb = useIcb;
                     if (useIcb) {
-                        NativeMemory.InvokeVoid(fnSend, cenc, selUseResourceUsage, icbObj, 2UL); // MTLResourceUsageWrite
+                        NativeMemory.InvokeVoid(fnSend, cenc, selUseResourceUsage, icbObj, 3UL); // MTLResourceUsageRead | Write
                         NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.worldIcbEncodePso);
                         NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, icbArgObj, 0UL, 0UL);
                         NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, 0UL, 1UL);
@@ -2478,7 +2540,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                 if (runShadow) {
                     nint senc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.shadowPassDesc);
                     if (senc != (nint)0) {
-                        NativeMemory.InvokeVoid(fnSend, senc, selSetPso, this.shadowIndirectPso);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetPso, execIcb ? this.worldShadowIcbPso : this.shadowIndirectPso);
                         NativeMemory.InvokeVoid(fnSend, senc, selSetDss, this.depthStencilState);
                         NativeMemory.InvokeVoid(fnSend, senc, selSetCullMode, 0UL);
                         NativeMemory.InvokeVoid(fnSend, senc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
@@ -2498,29 +2560,50 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                     }
                 }
 
-                // Pass 2: 主 PBR 通道（Mega VB/IB + 单 World InstBuf + 单 VisBuf + 纹理一次绑定，单次 ICB executeCommandsInBuffer）
+                // Pass 2: 主 PBR 通道（Mega VB/IB + 单 World InstBuf + 单 VisBuf + ArgumentBuffer 纹理一次绑定，单次 ICB executeCommandsInBuffer）
                 nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.passDesc);
                 if (enc != (nint)0) {
                     bool useBlend = (clearA < 0.999f) || this.alphaBlendingEnabled;
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetPso, useBlend ? this.blendIndirectPso : this.opaqueIndirectPso);
                     NativeMemory.InvokeVoid(fnSend, enc, selSetDss, this.depthStencilState);
                     NativeMemory.InvokeVoid(fnSend, enc, selSetCullMode, 0UL);
-                    if (this.shadowTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, this.shadowTex, 3UL); }
                     NativeMemory.InvokeVoid(fnSend, enc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
                     NativeMemory.InvokeVoid(fnSend, enc, selSetFragmentBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
                     NativeMemory.InvokeVoid(fnSend, enc, selSetVb, megaVbObj, 0UL, 0UL);
                     NativeMemory.InvokeVoid(fnSend, enc, selSetVb, instObj, 0UL, 1UL);
                     NativeMemory.InvokeVoid(fnSend, enc, selSetVb, visObj, 0UL, 3UL);
                     nint texObj = this.ResolveTexObj(texHandle);
-                    if (texObj != (nint)0) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, texObj, 0UL); }
                     nint normObj = this.ResolveNormalTexObj(normTexHandle);
-                    if (normObj != (nint)0) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, normObj, 1UL); }
                     nint ormObj = this.ResolveTexObj(ormTexHandle);
-                    if (ormObj != (nint)0) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, ormObj, 2UL); }
-                    if (execIcb) {
+                    nint fragArgObj = execIcb && this.fragTexArgBufRing[slot] != 0L ? this.mtl.GetBufferObj(this.fragTexArgBufRing[slot]) : (nint)0;
+                    if (execIcb && fragArgObj != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetPso, useBlend ? this.worldBlendIcbPso : this.worldOpaqueIcbPso);
+                        NativeMemory.InvokeVoid(fnSend, this.fragTexArgEncoder, selSetArgBuf, fragArgObj, 0UL);
+                        if (texObj != (nint)0) {
+                            NativeMemory.InvokeVoid(fnSend, this.fragTexArgEncoder, selSetTexAtIdx, texObj, 0UL);
+                            NativeMemory.InvokeVoid(fnSend, enc, selUseResourceUsage, texObj, 1UL);
+                        }
+                        if (normObj != (nint)0) {
+                            NativeMemory.InvokeVoid(fnSend, this.fragTexArgEncoder, selSetTexAtIdx, normObj, 1UL);
+                            NativeMemory.InvokeVoid(fnSend, enc, selUseResourceUsage, normObj, 1UL);
+                        }
+                        if (ormObj != (nint)0) {
+                            NativeMemory.InvokeVoid(fnSend, this.fragTexArgEncoder, selSetTexAtIdx, ormObj, 2UL);
+                            NativeMemory.InvokeVoid(fnSend, enc, selUseResourceUsage, ormObj, 1UL);
+                        }
+                        if (this.shadowTex != (nint)0) {
+                            NativeMemory.InvokeVoid(fnSend, this.fragTexArgEncoder, selSetTexAtIdx, this.shadowTex, 3UL);
+                            NativeMemory.InvokeVoid(fnSend, enc, selUseResourceUsage, this.shadowTex, 1UL);
+                        }
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetFragBuf, fragArgObj, 0UL, 4UL);
                         NativeMemory.InvokeVoid(fnSend, enc, selUseResourceUsage, megaIbObj, 1UL);
                         NativeMemory.InvokeVoid(fnSend, enc, selExecCmdsInBuf, execIcbObj, 0UL, (ulong)meshCount);
                     } else {
+                        this.lastWorldUsedIcb = false;
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetPso, useBlend ? this.blendIndirectPso : this.opaqueIndirectPso);
+                        if (this.shadowTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, this.shadowTex, 3UL); }
+                        if (texObj != (nint)0) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, texObj, 0UL); }
+                        if (normObj != (nint)0) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, normObj, 1UL); }
+                        if (ormObj != (nint)0) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, ormObj, 2UL); }
                         for (int m = 0; m < meshCount; m = m + 1) {
                             ulong argsOff = (ulong)((long)m * IndirectArgsStrideBytes);
                             NativeMemory.InvokeVoid(fnSend, enc, selDrawIndexedIndirect, 3UL, 1UL, megaIbObj, 0UL, argsObj, argsOff);
@@ -2670,6 +2753,11 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                     this.worldIcbCap[r] = 0;
                 }
             }
+            if (this.fragTexArgBufRing != null) {
+                for (int r = 0; r < CbRing; r = r + 1) {
+                    if (this.fragTexArgBufRing[r] != 0L) { this.mtl.DestroyBuffer(this.fragTexArgBufRing[r]); this.fragTexArgBufRing[r] = 0L; }
+                }
+            }
         }
 #if (MACOS || IOS) && ARM64
         if (this.worldIcbRing != null) {
@@ -2680,6 +2768,11 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         if (this.worldIcbArgEncoder != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.worldIcbArgEncoder, selRelease); this.worldIcbArgEncoder = (nint)0; }
         this.worldIcbArgEncodedLen = 0UL;
         if (this.worldIcbEncodePso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.worldIcbEncodePso, selRelease); this.worldIcbEncodePso = (nint)0; }
+        if (this.fragTexArgEncoder != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.fragTexArgEncoder, selRelease); this.fragTexArgEncoder = (nint)0; }
+        this.fragTexArgEncodedLen = 0UL;
+        if (this.worldShadowIcbPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.worldShadowIcbPso, selRelease); this.worldShadowIcbPso = (nint)0; }
+        if (this.worldBlendIcbPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.worldBlendIcbPso, selRelease); this.worldBlendIcbPso = (nint)0; }
+        if (this.worldOpaqueIcbPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.worldOpaqueIcbPso, selRelease); this.worldOpaqueIcbPso = (nint)0; }
         this.lastWorldUsedIcb = false;
         if (this.textures != null) {
             foreach (long k in this.textures) {
