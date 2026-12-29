@@ -107,8 +107,26 @@ internal sealed class UniversalCpuTex3D {
     public int AvgB;
 }
 
+internal sealed class UniversalRetainedBatch3D {
+    public long Handle;
+    public long MeshHandle;
+    public long GpuVb;
+    public long GpuIb;
+    public int IndexCount;
+    public long TextureHandle;
+    public long NormalTextureHandle;
+    public long OrmTextureHandle;
+    public int MaxInstances;
+    public int InstanceCount;
+    public bool ShadowCaster;
+    public long GpuInstBuf;
+    public nint MappedPtr;
+    public nint OwnedNativePtr;
+}
+
 public sealed class UniversalRenderer3D : IDisposable {
     public const int VertexStrideBytes = 48; // pos(12) + normal(12) + uv(8) + color(16)
+    public const long RetainedInstanceStrideBytes = 112L; // uModel(64) + uAlbedoRough(16) + uMetalExpNormAo(16) + uExtra(16)
     public const int DeviceIndexAuto = -1;
     public const int DeviceIndexSoftwareWarp = -2;
     private const int FastMeshCap = 4096;
@@ -142,9 +160,18 @@ public sealed class UniversalRenderer3D : IDisposable {
     private MetalDevice3D mtlDev;
     private MetalRasterPipeline3D mtlPipe;
     private MetalSwapchain3D mtlSwap;
-    private List<MetalDrawItem3D> mtlFrameList;
-    private List<MetalDrawItem3D> mtlItemPool;
     private MetalRasterLighting3D mtlFrameLighting;
+    private int mtlBatchCap;
+    private int[] mtlBatchStart;
+    private int[] mtlBatchCount;
+    private long[] mtlBatchInstBuf;
+    private long[] mtlBatchVb;
+    private long[] mtlBatchIb;
+    private int[] mtlBatchIdxCnt;
+    private long[] mtlBatchTex;
+    private long[] mtlBatchNorm;
+    private long[] mtlBatchOrm;
+    private bool[] mtlBatchShadowOk;
 #endif
 #if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
     private OpenGlLighting3D glLighting;
@@ -158,9 +185,11 @@ public sealed class UniversalRenderer3D : IDisposable {
     public bool FrustumCullingEnabled = true;
     public int LastCulledMeshCount { get { return this.culledMeshes; } }
     private float[] softMvpScratch = new float[16];
+    private float[] softMdlScratch = new float[16];
     private float[] softMvpRow = new float[16];
     private float[] softMdlRow = new float[16];
     private List<UniversalDrawItem3D> singleMesh;
+    private long[] singleRetainedBatch;
     private SoftRaster3D softRaster;
     private nint softWinHwnd;
     private long presentCount;
@@ -173,8 +202,10 @@ public sealed class UniversalRenderer3D : IDisposable {
     private UniversalMeshEntry3D[] fastMeshes;
     private Dictionary<long, UniversalCpuTex3D> cpuTextures;
     private UniversalCpuTex3D[] fastCpuTex;
+    private Dictionary<long, UniversalRetainedBatch3D> retainedBatches;
     private long nextMeshHandle = 1L;
     private long nextCpuTexHandle = 1L;
+    private long nextRetainedBatchHandle = 1L;
 
     public UniversalRenderer3D() {
         this.activeBackend = GpuBackendKind3D.Software;
@@ -185,6 +216,7 @@ public sealed class UniversalRenderer3D : IDisposable {
         this.fastMeshes = new UniversalMeshEntry3D[FastMeshCap];
         this.cpuTextures = new Dictionary<long, UniversalCpuTex3D>();
         this.fastCpuTex = new UniversalCpuTex3D[FastCpuTexCap];
+        this.retainedBatches = new Dictionary<long, UniversalRetainedBatch3D>();
     }
 
     [AlwaysInline]
@@ -1000,8 +1032,46 @@ public sealed class UniversalRenderer3D : IDisposable {
 #endif
 
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
-    private bool RenderMetalFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb, float ca = 1.0f) {
-        if (this.mtlFrameList == null) { this.mtlFrameList = new List<MetalDrawItem3D>(); this.mtlItemPool = new List<MetalDrawItem3D>(); }
+    private void EnsureMtlBatchCap(int needed) {
+        if (needed <= this.mtlBatchCap && this.mtlBatchStart != null) { return; }
+        int nextCap = this.mtlBatchCap > 0 ? this.mtlBatchCap : 32;
+        while (nextCap < needed) { nextCap = nextCap * 2; }
+        int[] nStart = new int[nextCap];
+        int[] nCount = new int[nextCap];
+        long[] nInst = new long[nextCap];
+        long[] nVb = new long[nextCap];
+        long[] nIb = new long[nextCap];
+        int[] nIdx = new int[nextCap];
+        long[] nTex = new long[nextCap];
+        long[] nNorm = new long[nextCap];
+        long[] nOrm = new long[nextCap];
+        bool[] nSh = new bool[nextCap];
+        for (int i = 0; i < this.mtlBatchCap; i = i + 1) {
+            nStart[i] = this.mtlBatchStart[i];
+            nCount[i] = this.mtlBatchCount[i];
+            nInst[i] = this.mtlBatchInstBuf[i];
+            nVb[i] = this.mtlBatchVb[i];
+            nIb[i] = this.mtlBatchIb[i];
+            nIdx[i] = this.mtlBatchIdxCnt[i];
+            nTex[i] = this.mtlBatchTex[i];
+            nNorm[i] = this.mtlBatchNorm[i];
+            nOrm[i] = this.mtlBatchOrm[i];
+            nSh[i] = this.mtlBatchShadowOk[i];
+        }
+        this.mtlBatchStart = nStart;
+        this.mtlBatchCount = nCount;
+        this.mtlBatchInstBuf = nInst;
+        this.mtlBatchVb = nVb;
+        this.mtlBatchIb = nIb;
+        this.mtlBatchIdxCnt = nIdx;
+        this.mtlBatchTex = nTex;
+        this.mtlBatchNorm = nNorm;
+        this.mtlBatchOrm = nOrm;
+        this.mtlBatchShadowOk = nSh;
+        this.mtlBatchCap = nextCap;
+    }
+
+    private MetalRasterLighting3D FillMetalFrameLighting(UniversalLighting3D l) {
         if (this.mtlFrameLighting == null) { this.mtlFrameLighting = new MetalRasterLighting3D(); }
         MetalRasterLighting3D fl = this.mtlFrameLighting;
         fl.ViewProjColMajor = l.ViewProjColMajor;
@@ -1020,44 +1090,88 @@ public sealed class UniversalRenderer3D : IDisposable {
         fl.ShadowCenterY = l.ShadowCenterY;
         fl.ShadowCenterZ = l.ShadowCenterZ;
         fl.FlipYForVulkanViewProj = l.FlipYForVulkanViewProj;
+        return fl;
+    }
 
-        List<MetalDrawItem3D> list = this.mtlFrameList;
-        list.Clear();
+    private bool RenderMetalFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb, float ca = 1.0f) {
+        int itemCount = items.Count;
+        int slot = -1;
+        nint cbPtr = this.mtlPipe.BeginDirectInstanceWrite(itemCount > 0 ? itemCount : 1, out slot);
+        if (cbPtr == (nint)0 || slot < 0) { return false; }
+        this.EnsureMtlBatchCap(1);
+
+        MetalRasterLighting3D fl = this.FillMetalFrameLighting(l);
+        int instIdx = 0;
+        int batchCount = 0;
+        long curVb = 0L; long curIb = 0L; int curIdxCnt = 0;
+        long curTex = 0L; long curNorm = 0L; long curOrm = 0L;
+        bool curShOk = false;
         UniversalMeshEntry3D e = null;
-        for (int i = 0; i < items.Count; i = i + 1) {
+        float defRough = l.Roughness;
+        float defMetal = l.Metallic;
+        float exposure = l.Exposure;
+        float[] defMdl = l.ModelColMajor;
+
+        for (int i = 0; i < itemCount; i = i + 1) {
             UniversalDrawItem3D u = items[i];
             if (u == null) { continue; }
             if (e == null || e.Handle != u.MeshHandle) {
                 e = this.ResolveMesh(u.MeshHandle);
                 if (e == null) { continue; }
             }
-            float[] mdl = (u.ModelColMajor != null && u.ModelColMajor.Length >= 16) ? u.ModelColMajor : l.ModelColMajor;
+            if (e.VertexCount <= 0 || e.IndexCount <= 0) { continue; }
+            float[] mdl = (u.ModelColMajor != null && u.ModelColMajor.Length >= 16) ? u.ModelColMajor : defMdl;
             if (this.CullMesh(e, mdl)) { continue; }
 
-            MetalDrawItem3D it;
-            if (list.Count < this.mtlItemPool.Count) { it = this.mtlItemPool[list.Count]; }
-            else { it = new MetalDrawItem3D(); it.Lighting = new MetalRasterLighting3D(); this.mtlItemPool.Add(it); }
-            MetalRasterLighting3D ml = it.Lighting;
-            ml.ModelColMajor = mdl;
-            ml.Roughness = (u.Roughness >= 0.0f || u.Roughness < -1.5f) ? u.Roughness : l.Roughness;
-            ml.Metallic = u.Metallic >= 0.0f ? u.Metallic : l.Metallic;
-            ml.Exposure = l.Exposure;
-            ml.AlbedoR = u.AlbedoR;     ml.AlbedoG = u.AlbedoG;     ml.AlbedoB = u.AlbedoB;
-            ml.NormalScale = u.NormalScale;
-            ml.AoStrength = u.AoStrength;
-            ml.AlphaCutoff = u.AlphaCutoff;
+            nint dst = cbPtr + (nint)((long)instIdx * MetalRasterPipeline3D.InstanceStrideBytes);
+            if (mdl != null && mdl.Length >= 16) {
+                NativeMemory.Copy(dst, (nint)mdl, 64);
+            } else {
+                NativeMemory.Fill(dst, 0, 64);
+            }
+            float rough = (u.Roughness >= 0.0f || u.Roughness < -1.5f) ? u.Roughness : defRough;
+            float metal = u.Metallic >= 0.0f ? u.Metallic : defMetal;
+            NativeMemory.At<float>(dst, 16L) = u.AlbedoR;
+            NativeMemory.At<float>(dst, 17L) = u.AlbedoG;
+            NativeMemory.At<float>(dst, 18L) = u.AlbedoB;
+            NativeMemory.At<float>(dst, 19L) = rough;
+            NativeMemory.At<float>(dst, 20L) = metal;
+            NativeMemory.At<float>(dst, 21L) = exposure;
+            NativeMemory.At<float>(dst, 22L) = u.NormalScale;
+            NativeMemory.At<float>(dst, 23L) = u.AoStrength;
+            NativeMemory.At<float>(dst, 24L) = u.AlphaCutoff;
+            NativeMemory.At<float>(dst, 25L) = 0.0f;
+            NativeMemory.At<float>(dst, 26L) = 0.0f;
+            NativeMemory.At<float>(dst, 27L) = 0.0f;
 
-            it.VertexBuffer = e.GpuVb;
-            it.VertexCount = e.VertexCount;
-            it.IndexBuffer = e.GpuIb;
-            it.IndexCount = e.IndexCount;
-            it.TextureHandle = u.TextureHandle;
-            it.NormalTextureHandle = u.NormalTextureHandle;
-            it.OrmTextureHandle = u.OrmTextureHandle;
-            it.Lighting = ml;
-            list.Add(it);
+            bool shOk = !(u.AlphaCutoff > 0.001f || rough < -1.5f);
+            if (batchCount > 0 && e.GpuVb == curVb && e.GpuIb == curIb && e.IndexCount == curIdxCnt &&
+                u.TextureHandle == curTex && u.NormalTextureHandle == curNorm && u.OrmTextureHandle == curOrm &&
+                shOk == curShOk) {
+                this.mtlBatchCount[batchCount - 1] = this.mtlBatchCount[batchCount - 1] + 1;
+            } else {
+                if (batchCount >= this.mtlBatchCap) { this.EnsureMtlBatchCap(batchCount + 1); }
+                this.mtlBatchStart[batchCount] = instIdx;
+                this.mtlBatchCount[batchCount] = 1;
+                this.mtlBatchVb[batchCount] = e.GpuVb;
+                this.mtlBatchIb[batchCount] = e.GpuIb;
+                this.mtlBatchIdxCnt[batchCount] = e.IndexCount;
+                this.mtlBatchTex[batchCount] = u.TextureHandle;
+                this.mtlBatchNorm[batchCount] = u.NormalTextureHandle;
+                this.mtlBatchOrm[batchCount] = u.OrmTextureHandle;
+                this.mtlBatchShadowOk[batchCount] = shOk;
+                curVb = e.GpuVb; curIb = e.GpuIb; curIdxCnt = e.IndexCount;
+                curTex = u.TextureHandle; curNorm = u.NormalTextureHandle; curOrm = u.OrmTextureHandle;
+                curShOk = shOk;
+                batchCount = batchCount + 1;
+            }
+            instIdx = instIdx + 1;
         }
-        bool ok = this.mtlPipe.RenderFrame(list, fl, cr, cg, cb, ca);
+
+        bool ok = this.mtlPipe.CommitDirectBatches(slot, batchCount,
+            this.mtlBatchStart, this.mtlBatchCount, this.mtlBatchVb, this.mtlBatchIb, this.mtlBatchIdxCnt,
+            this.mtlBatchTex, this.mtlBatchNorm, this.mtlBatchOrm, this.mtlBatchShadowOk,
+            fl, cr, cg, cb, ca);
         fl.ViewProjColMajor = null;
         return ok;
     }
@@ -1355,7 +1469,261 @@ public sealed class UniversalRenderer3D : IDisposable {
         return this.nativeBitmapHdr;
     }
 
+    // 创建常驻 GPU 显存的持久化扁平实例批次（静态/半静态物体每帧零逐物体循环、零内存拷贝直出）。
+    public long CreateRetainedBatch(long meshHandle, long textureHandle, int maxInstances,
+                                    long normalTextureHandle = 0L, long ormTextureHandle = 0L, bool shadowCaster = true) {
+        if (!this.ready || maxInstances <= 0) { return 0L; }
+        UniversalMeshEntry3D e = this.ResolveMesh(meshHandle);
+        if (e == null || e.VertexCount <= 0 || e.IndexCount <= 0) { return 0L; }
+        long bytes = (long)maxInstances * RetainedInstanceStrideBytes;
+
+        UniversalRetainedBatch3D b = new UniversalRetainedBatch3D();
+        b.MeshHandle = meshHandle;
+        b.GpuVb = e.GpuVb;
+        b.GpuIb = e.GpuIb;
+        b.IndexCount = e.IndexCount;
+        b.TextureHandle = textureHandle;
+        b.NormalTextureHandle = normalTextureHandle;
+        b.OrmTextureHandle = ormTextureHandle;
+        b.MaxInstances = maxInstances;
+        b.InstanceCount = maxInstances;
+        b.ShadowCaster = shadowCaster;
+
+        bool allocOk = false;
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null) {
+            long buf = this.mtlDev.CreateBuffer(bytes, GpuBufferUsage3D.Upload);
+            if (buf == 0L) { return 0L; }
+            nint mapped = this.mtlDev.MappedPointerUnsynced(buf);
+            if (mapped == (nint)0) { this.mtlDev.DestroyBuffer(buf); return 0L; }
+            NativeMemory.Fill(mapped, 0, bytes);
+            b.GpuInstBuf = buf;
+            b.MappedPtr = mapped;
+            allocOk = true;
+        }
+#endif
+        if (!allocOk) {
+            nint raw = NativeMemory.Alloc(bytes);
+            if (raw == (nint)0) { return 0L; }
+            NativeMemory.Fill(raw, 0, bytes);
+            b.OwnedNativePtr = raw;
+            b.MappedPtr = raw;
+        }
+
+        if (this.retainedBatches == null) { this.retainedBatches = new Dictionary<long, UniversalRetainedBatch3D>(); }
+        b.Handle = this.nextRetainedBatchHandle;
+        this.nextRetainedBatchHandle = this.nextRetainedBatchHandle + 1L;
+        this.retainedBatches[b.Handle] = b;
+        return b.Handle;
+    }
+
+    public nint MapRetainedBatch(long batchHandle) {
+        UniversalRetainedBatch3D b = null;
+        if (batchHandle <= 0L || this.retainedBatches == null || !this.retainedBatches.TryGetValue(batchHandle, out b) || b == null) {
+            return (nint)0;
+        }
+        return b.MappedPtr;
+    }
+
+    public bool SetRetainedBatchCount(long batchHandle, int instanceCount) {
+        UniversalRetainedBatch3D b = null;
+        if (batchHandle <= 0L || this.retainedBatches == null || !this.retainedBatches.TryGetValue(batchHandle, out b) || b == null) {
+            return false;
+        }
+        if (instanceCount < 0 || instanceCount > b.MaxInstances) { return false; }
+        b.InstanceCount = instanceCount;
+        return true;
+    }
+
+    public bool SetRetainedBatchShadowCaster(long batchHandle, bool shadowCaster) {
+        UniversalRetainedBatch3D b = null;
+        if (batchHandle <= 0L || this.retainedBatches == null || !this.retainedBatches.TryGetValue(batchHandle, out b) || b == null) {
+            return false;
+        }
+        b.ShadowCaster = shadowCaster;
+        return true;
+    }
+
+    [AlwaysInline]
+    public static void WriteRetainedInstance(nint mappedPtr, int index, float[] modelColMajor16,
+                                             float albedoR, float albedoG, float albedoB,
+                                             float roughness, float metallic, float exposure = 1.0f,
+                                             float normalScale = 1.0f, float aoStrength = 1.0f, float alphaCutoff = 0.0f) {
+        if (mappedPtr == (nint)0 || index < 0) { return; }
+        nint dst = mappedPtr + (nint)((long)index * RetainedInstanceStrideBytes);
+        if (modelColMajor16 != null && modelColMajor16.Length >= 16) {
+            NativeMemory.Copy(dst, (nint)modelColMajor16, 64);
+        } else {
+            NativeMemory.Fill(dst, 0, 64);
+        }
+        NativeMemory.At<float>(dst, 16L) = albedoR;
+        NativeMemory.At<float>(dst, 17L) = albedoG;
+        NativeMemory.At<float>(dst, 18L) = albedoB;
+        NativeMemory.At<float>(dst, 19L) = roughness;
+        NativeMemory.At<float>(dst, 20L) = metallic;
+        NativeMemory.At<float>(dst, 21L) = exposure;
+        NativeMemory.At<float>(dst, 22L) = normalScale;
+        NativeMemory.At<float>(dst, 23L) = aoStrength;
+        NativeMemory.At<float>(dst, 24L) = alphaCutoff;
+        NativeMemory.At<float>(dst, 25L) = 0.0f;
+        NativeMemory.At<float>(dst, 26L) = 0.0f;
+        NativeMemory.At<float>(dst, 27L) = 0.0f;
+    }
+
+    [AlwaysInline]
+    public static void WriteRetainedInstanceTRS(nint mappedPtr, int index,
+                                                float tx, float ty, float tz,
+                                                float sx, float sy, float sz,
+                                                float albedoR, float albedoG, float albedoB,
+                                                float roughness, float metallic, float exposure = 1.0f,
+                                                float normalScale = 1.0f, float aoStrength = 1.0f, float alphaCutoff = 0.0f) {
+        if (mappedPtr == (nint)0 || index < 0) { return; }
+        nint dst = mappedPtr + (nint)((long)index * RetainedInstanceStrideBytes);
+        NativeMemory.At<float>(dst, 0L) = sx;   NativeMemory.At<float>(dst, 1L) = 0.0f; NativeMemory.At<float>(dst, 2L) = 0.0f; NativeMemory.At<float>(dst, 3L) = 0.0f;
+        NativeMemory.At<float>(dst, 4L) = 0.0f; NativeMemory.At<float>(dst, 5L) = sy;   NativeMemory.At<float>(dst, 6L) = 0.0f; NativeMemory.At<float>(dst, 7L) = 0.0f;
+        NativeMemory.At<float>(dst, 8L) = 0.0f; NativeMemory.At<float>(dst, 9L) = 0.0f; NativeMemory.At<float>(dst, 10L) = sz;  NativeMemory.At<float>(dst, 11L) = 0.0f;
+        NativeMemory.At<float>(dst, 12L) = tx;  NativeMemory.At<float>(dst, 13L) = ty;  NativeMemory.At<float>(dst, 14L) = tz;  NativeMemory.At<float>(dst, 15L) = 1.0f;
+        NativeMemory.At<float>(dst, 16L) = albedoR;
+        NativeMemory.At<float>(dst, 17L) = albedoG;
+        NativeMemory.At<float>(dst, 18L) = albedoB;
+        NativeMemory.At<float>(dst, 19L) = roughness;
+        NativeMemory.At<float>(dst, 20L) = metallic;
+        NativeMemory.At<float>(dst, 21L) = exposure;
+        NativeMemory.At<float>(dst, 22L) = normalScale;
+        NativeMemory.At<float>(dst, 23L) = aoStrength;
+        NativeMemory.At<float>(dst, 24L) = alphaCutoff;
+        NativeMemory.At<float>(dst, 25L) = 0.0f;
+        NativeMemory.At<float>(dst, 26L) = 0.0f;
+        NativeMemory.At<float>(dst, 27L) = 0.0f;
+    }
+
+    public bool RenderRetainedBatch(long batchHandle, UniversalLighting3D l,
+                                    float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
+        if (this.singleRetainedBatch == null) { this.singleRetainedBatch = new long[1]; }
+        this.singleRetainedBatch[0] = batchHandle;
+        return this.RenderRetainedBatches(this.singleRetainedBatch, 1, l, clearR, clearG, clearB, copyToReadback, clearA);
+    }
+
+    public bool RenderRetainedBatches(long[] batchHandles, int batchCount, UniversalLighting3D l,
+                                      float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
+        this.culledMeshes = 0;
+        if (!this.ready || batchHandles == null || batchCount < 0 || batchCount > batchHandles.Length ||
+            l == null || l.ViewProjColMajor == null || l.ViewProjColMajor.Length < 16) {
+            return false;
+        }
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
+            this.EnsureMtlBatchCap(batchCount > 0 ? batchCount : 1);
+            int active = 0;
+            for (int i = 0; i < batchCount; i = i + 1) {
+                UniversalRetainedBatch3D b = null;
+                if (this.retainedBatches == null || !this.retainedBatches.TryGetValue(batchHandles[i], out b) || b == null) { continue; }
+                if (b.InstanceCount <= 0 || b.GpuInstBuf == 0L || b.IndexCount <= 0) { continue; }
+                this.mtlBatchInstBuf[active] = b.GpuInstBuf;
+                this.mtlBatchCount[active] = b.InstanceCount;
+                this.mtlBatchVb[active] = b.GpuVb;
+                this.mtlBatchIb[active] = b.GpuIb;
+                this.mtlBatchIdxCnt[active] = b.IndexCount;
+                this.mtlBatchTex[active] = b.TextureHandle;
+                this.mtlBatchNorm[active] = b.NormalTextureHandle;
+                this.mtlBatchOrm[active] = b.OrmTextureHandle;
+                this.mtlBatchShadowOk[active] = b.ShadowCaster;
+                active = active + 1;
+            }
+            MetalRasterLighting3D fl = this.FillMetalFrameLighting(l);
+            bool ok = this.mtlPipe.RenderRetainedBatches(active,
+                this.mtlBatchInstBuf, this.mtlBatchCount, this.mtlBatchVb, this.mtlBatchIb, this.mtlBatchIdxCnt,
+                this.mtlBatchTex, this.mtlBatchNorm, this.mtlBatchOrm, this.mtlBatchShadowOk,
+                fl, clearR, clearG, clearB, clearA);
+            fl.ViewProjColMajor = null;
+            return ok;
+        }
+#endif
+        if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null) {
+            int a8 = ClampByte(clearA); int r8 = ClampByte(clearR); int g8 = ClampByte(clearG); int b8 = ClampByte(clearB);
+            int argb = unchecked((int)(((uint)a8 << 24) | ((uint)r8 << 16) | ((uint)g8 << 8) | (uint)b8));
+            this.softRaster.Clear(argb);
+            this.softRaster.ClearLights();
+            float softAmb = l.Ambient;
+            if (l.HemiEnabled) {
+                softAmb = softAmb + ((l.HemiSkyR + l.HemiSkyG + l.HemiSkyB) + (l.HemiGroundR + l.HemiGroundG + l.HemiGroundB)) / 12.0f;
+            }
+            this.softRaster.Ambient = softAmb;
+            float lum = (l.LightR + l.LightG + l.LightB) / 3.0f;
+            this.softRaster.AddDirectionalLight(l.LightDirX, l.LightDirY, l.LightDirZ, lum > 0.0f ? lum : 1.0f, 0.0f);
+            if (this.FrustumCullingEnabled) { this.UpdateClipPlanes(l.ViewProjColMajor); }
+            float[] mvpRow = this.softMvpRow;
+            float[] mdlRow = this.softMdlRow;
+            float[] mvpCol = this.softMvpScratch;
+            float[] mdl = this.softMdlScratch;
+            float ySign = l.FlipYForVulkanViewProj ? -1.0f : 1.0f;
+            for (int bi = 0; bi < batchCount; bi = bi + 1) {
+                UniversalRetainedBatch3D rb = null;
+                if (this.retainedBatches == null || !this.retainedBatches.TryGetValue(batchHandles[bi], out rb) || rb == null) { continue; }
+                if (rb.InstanceCount <= 0 || rb.MappedPtr == (nint)0) { continue; }
+                UniversalMeshEntry3D e = this.ResolveMesh(rb.MeshHandle);
+                if (e == null || e.CpuVerts == (nint)0 || e.CpuIndices == (nint)0) { continue; }
+                UniversalCpuTex3D ct = this.ResolveCpuTex(rb.TextureHandle);
+                float texR = ct != null ? ((float)ct.AvgR / 255.0f) : 1.0f;
+                float texG = ct != null ? ((float)ct.AvgG / 255.0f) : 1.0f;
+                float texB = ct != null ? ((float)ct.AvgB / 255.0f) : 1.0f;
+                for (int idx = 0; idx < rb.InstanceCount; idx = idx + 1) {
+                    nint src = rb.MappedPtr + (nint)((long)idx * RetainedInstanceStrideBytes);
+                    NativeMemory.Copy((nint)mdl, src, 64);
+                    if (this.CullMesh(e, mdl)) { continue; }
+                    UniversalLighting3D.MatMulColMajorInto(l.ViewProjColMajor, mdl, mvpCol);
+                    mvpRow[0] = mvpCol[0]; mvpRow[1] = mvpCol[4]; mvpRow[2] = mvpCol[8];  mvpRow[3] = mvpCol[12];
+                    mvpRow[4] = mvpCol[1] * ySign; mvpRow[5] = mvpCol[5] * ySign; mvpRow[6] = mvpCol[9] * ySign; mvpRow[7] = mvpCol[13] * ySign;
+                    mvpRow[8] = mvpCol[2]; mvpRow[9] = mvpCol[6]; mvpRow[10] = mvpCol[10]; mvpRow[11] = mvpCol[14];
+                    mvpRow[12] = mvpCol[3]; mvpRow[13] = mvpCol[7]; mvpRow[14] = mvpCol[11]; mvpRow[15] = mvpCol[15];
+                    mdlRow[0] = mdl[0]; mdlRow[1] = mdl[4]; mdlRow[2] = mdl[8];  mdlRow[3] = mdl[12];
+                    mdlRow[4] = mdl[1]; mdlRow[5] = mdl[5]; mdlRow[6] = mdl[9];  mdlRow[7] = mdl[13];
+                    mdlRow[8] = mdl[2]; mdlRow[9] = mdl[6]; mdlRow[10] = mdl[10]; mdlRow[11] = mdl[14];
+                    mdlRow[12] = mdl[3]; mdlRow[13] = mdl[7]; mdlRow[14] = mdl[11]; mdlRow[15] = mdl[15];
+                    this.softRaster.SetMvp(mvpRow);
+                    this.softRaster.SetModel(mdlRow);
+                    int tintR = ClampByte(NativeMemory.At<float>(src, 16L) * texR);
+                    int tintG = ClampByte(NativeMemory.At<float>(src, 17L) * texG);
+                    int tintB = ClampByte(NativeMemory.At<float>(src, 18L) * texB);
+                    this.softRaster.TintArgb = unchecked((int)(0xFF000000u | ((uint)tintR << 16) | ((uint)tintG << 8) | (uint)tintB));
+                    this.softRaster.DrawTriangles(e.CpuVerts, e.VertexCount, 12, 0, 3, 8, e.CpuIndices, e.IndexCount);
+                }
+            }
+            this.softRaster.TintArgb = -1;
+            this.softRaster.Flush();
+            return true;
+        }
+        return false;
+    }
+
+    public void DestroyRetainedBatch(long batchHandle) {
+        UniversalRetainedBatch3D b = null;
+        if (batchHandle <= 0L || this.retainedBatches == null || !this.retainedBatches.TryGetValue(batchHandle, out b) || b == null) {
+            return;
+        }
+        this.retainedBatches.Remove(batchHandle);
+        this.FreeRetainedBatchResources(b);
+    }
+
+    private void FreeRetainedBatchResources(UniversalRetainedBatch3D b) {
+#if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null && this.mtlDev.IsReady) {
+            if (b.GpuInstBuf != 0L) { this.mtlDev.DestroyBuffer(b.GpuInstBuf); b.GpuInstBuf = 0L; }
+        }
+#endif
+        if (b.OwnedNativePtr != (nint)0) { NativeMemory.Free(b.OwnedNativePtr); b.OwnedNativePtr = (nint)0; }
+        b.MappedPtr = (nint)0;
+    }
+
     public void Dispose() {
+        if (this.retainedBatches != null) {
+            List<UniversalRetainedBatch3D> rlist = new List<UniversalRetainedBatch3D>();
+            foreach (long k in this.retainedBatches) { rlist.Add(this.retainedBatches[k]); }
+            this.retainedBatches.Clear();
+            for (int i = 0; i < rlist.Count; i = i + 1) {
+                if (rlist[i] != null) { this.FreeRetainedBatchResources(rlist[i]); }
+            }
+        }
         if (this.meshes != null) {
             List<UniversalMeshEntry3D> list = new List<UniversalMeshEntry3D>();
             foreach (long k in this.meshes) { list.Add(this.meshes[k]); }
