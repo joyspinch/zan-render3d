@@ -1278,7 +1278,7 @@ public sealed class VulkanRasterPipeline3D {
             }
             NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
 
-            // Pass 3：Temporal Hi-Z 深度金字塔构建（256x128 9-Mip 最大深度归约，depthImage 已在 DEPTH_STENCIL_READ_ONLY_OPTIMAL）
+            // Pass 3：Temporal Hi-Z 深度金字塔 2-Pass 共享内存构建（Pass A: Mip 0..4, Pass B: Mip 4..8）
             if (runBuildHiZ) {
                 this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0400u, 0x0800u, 0x0400u, 0x0020u);
                 NativeMemory.Write<ulong>(dsArr, this.hizDescSet);
@@ -1289,28 +1289,12 @@ public sealed class VulkanRasterPipeline3D {
                 NativeMemory.At<uint>(pcBuf, 2L) = (uint)HizWidth;
                 NativeMemory.At<uint>(pcBuf, 3L) = (uint)HizHeight;
                 NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.hizPipeLayout, 0x20u, 0u, 16u, pcBuf);
-                NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, (uint)((HizWidth + 7) / 8), (uint)((HizHeight + 7) / 8), 1u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, 16u, 8u, 1u);
                 this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0800u, 0x0800u, 0x0040u, 0x0020u);
 
                 NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.hizReducePipeline);
-                int sw = HizWidth;
-                int sh = HizHeight;
-                uint srcOff = 0u;
-                for (int mip = 1; mip < 9; mip = mip + 1) {
-                    int dw = sw > 1 ? (sw / 2) : 1;
-                    int dh = sh > 1 ? (sh / 2) : 1;
-                    uint dstOff = srcOff + (uint)(sw * sh);
-                    NativeMemory.At<uint>(pcBuf, 0L) = (uint)sw;
-                    NativeMemory.At<uint>(pcBuf, 1L) = (uint)sh;
-                    NativeMemory.At<uint>(pcBuf, 2L) = srcOff;
-                    NativeMemory.At<uint>(pcBuf, 3L) = dstOff;
-                    NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.hizPipeLayout, 0x20u, 0u, 16u, pcBuf);
-                    NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, (uint)((dw + 7) / 8), (uint)((dh + 7) / 8), 1u);
-                    this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0800u, 0x0800u, 0x0040u, 0x0020u);
-                    sw = dw;
-                    sh = dh;
-                    srcOff = dstOff;
-                }
+                NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, 1u, 1u, 1u);
+                this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0800u, 0x0800u, 0x0040u, 0x0020u);
             }
 
             if (copyToReadback && rbVkBuf != 0UL) {

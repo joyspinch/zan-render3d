@@ -1249,7 +1249,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 59), cl, this.drawIndexedCmdSig, 1u, this.cullArgsRes, aOff, (nint)0, 0UL);
             }
 
-            // Pass 3: Temporal Hi-Z 深度金字塔构建（256x128 9-Mip 最大深度归约，供下一帧保守遮挡剔除使用）
+            // Pass 3: Temporal Hi-Z 深度金字塔 2-Pass 共享内存构建（Pass A: Mip 0..4, Pass B: Mip 4..8）
             if (runBuildHiZ) {
                 D3D12Helper.EmitTransition(cl, bar, this.depthTex, StateDepthWrite, StateNonPixelShaderResource);
                 D3D12Helper.EmitTransition(cl, bar, this.hizRes, StateNonPixelShaderResource, StateUnorderedAccess);
@@ -1263,28 +1263,11 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                 NativeMemory.At<uint>(hizConsts, 2L) = (uint)HizWidth;
                 NativeMemory.At<uint>(hizConsts, 3L) = (uint)HizHeight;
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 35), cl, 0u, 4u, hizConsts, 0u);
-                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, (uint)((HizWidth + 7) / 8), (uint)((HizHeight + 7) / 8), 1u);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, 16u, 8u, 1u);
                 D3D12Helper.EmitUavBarrier(cl, bar, this.hizRes);
 
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.hizReducePso);
-                int sw = HizWidth;
-                int sh = HizHeight;
-                uint srcOff = 0u;
-                for (int mip = 1; mip < 9; mip = mip + 1) {
-                    int dw = sw > 1 ? (sw / 2) : 1;
-                    int dh = sh > 1 ? (sh / 2) : 1;
-                    uint dstOff = srcOff + (uint)(sw * sh);
-                    NativeMemory.At<uint>(hizConsts, 0L) = (uint)sw;
-                    NativeMemory.At<uint>(hizConsts, 1L) = (uint)sh;
-                    NativeMemory.At<uint>(hizConsts, 2L) = srcOff;
-                    NativeMemory.At<uint>(hizConsts, 3L) = dstOff;
-                    NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 35), cl, 0u, 4u, hizConsts, 0u);
-                    NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, (uint)((dw + 7) / 8), (uint)((dh + 7) / 8), 1u);
-                    D3D12Helper.EmitUavBarrier(cl, bar, this.hizRes);
-                    sw = dw;
-                    sh = dh;
-                    srcOff = dstOff;
-                }
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, 1u, 1u, 1u);
                 D3D12Helper.EmitTransition(cl, bar, this.hizRes, StateUnorderedAccess, StateNonPixelShaderResource);
                 D3D12Helper.EmitTransition(cl, bar, this.depthTex, StateNonPixelShaderResource, StateDepthWrite);
             }
@@ -1667,35 +1650,75 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         return "cbuffer HizCB : register(b0) { uint4 p; };\n"
              + "Texture2D<float> depthTex : register(t0);\n"
              + "RWStructuredBuffer<float> hizBuf : register(u0);\n"
-             + "[numthreads(8, 8, 1)]\n"
-             + "void CSHizBuild0(uint3 gid : SV_DispatchThreadID) {\n"
-             + "  if (gid.x >= p.z || gid.y >= p.w) { return; }\n"
-             + "  uint x0 = (gid.x * p.x) / p.z;\n"
-             + "  uint x1 = min(p.x, max(x0 + 1u, ((gid.x + 1u) * p.x) / p.z));\n"
-             + "  uint y0 = (gid.y * p.y) / p.w;\n"
-             + "  uint y1 = min(p.y, max(y0 + 1u, ((gid.y + 1u) * p.y) / p.w));\n"
+             + "groupshared float gsHiz[320];\n"
+             + "[numthreads(16, 16, 1)]\n"
+             + "void CSHizBuild0(uint3 gid : SV_DispatchThreadID, uint3 lid : SV_GroupThreadID, uint3 wg : SV_GroupID) {\n"
+             + "  uint x0 = (gid.x * p.x) / 256u;\n"
+             + "  uint x1 = min(p.x, max(x0 + 1u, ((gid.x + 1u) * p.x) / 256u));\n"
+             + "  uint y0 = (gid.y * p.y) / 128u;\n"
+             + "  uint y1 = min(p.y, max(y0 + 1u, ((gid.y + 1u) * p.y) / 128u));\n"
              + "  float dMax = 0.0;\n"
              + "  for (uint y = y0; y < y1; ++y) {\n"
              + "    for (uint x = x0; x < x1; ++x) {\n"
              + "      dMax = max(dMax, depthTex.Load(int3(x, y, 0)));\n"
              + "    }\n"
              + "  }\n"
-             + "  hizBuf[gid.y * p.z + gid.x] = dMax;\n"
+             + "  hizBuf[gid.y * 256u + gid.x] = dMax;\n"
+             + "  gsHiz[lid.y * 16u + lid.x] = dMax;\n"
+             + "  GroupMemoryBarrierWithGroupSync();\n"
+             + "  if (lid.x < 8u && lid.y < 8u) {\n"
+             + "    uint i0 = (lid.y * 2u) * 16u + (lid.x * 2u);\n"
+             + "    float m1 = max(max(gsHiz[i0], gsHiz[i0 + 1u]), max(gsHiz[i0 + 16u], gsHiz[i0 + 17u]));\n"
+             + "    hizBuf[32768u + (wg.y * 8u + lid.y) * 128u + (wg.x * 8u + lid.x)] = m1;\n"
+             + "    gsHiz[256u + lid.y * 8u + lid.x] = m1;\n"
+             + "  }\n"
+             + "  GroupMemoryBarrierWithGroupSync();\n"
+             + "  if (lid.x < 4u && lid.y < 4u) {\n"
+             + "    uint i1 = 256u + (lid.y * 2u) * 8u + (lid.x * 2u);\n"
+             + "    float m2 = max(max(gsHiz[i1], gsHiz[i1 + 1u]), max(gsHiz[i1 + 8u], gsHiz[i1 + 9u]));\n"
+             + "    hizBuf[40960u + (wg.y * 4u + lid.y) * 64u + (wg.x * 4u + lid.x)] = m2;\n"
+             + "    gsHiz[lid.y * 4u + lid.x] = m2;\n"
+             + "  }\n"
+             + "  GroupMemoryBarrierWithGroupSync();\n"
+             + "  if (lid.x < 2u && lid.y < 2u) {\n"
+             + "    uint i2 = (lid.y * 2u) * 4u + (lid.x * 2u);\n"
+             + "    float m3 = max(max(gsHiz[i2], gsHiz[i2 + 1u]), max(gsHiz[i2 + 4u], gsHiz[i2 + 5u]));\n"
+             + "    hizBuf[43008u + (wg.y * 2u + lid.y) * 32u + (wg.x * 2u + lid.x)] = m3;\n"
+             + "    gsHiz[256u + lid.y * 2u + lid.x] = m3;\n"
+             + "  }\n"
+             + "  GroupMemoryBarrierWithGroupSync();\n"
+             + "  if (lid.x == 0u && lid.y == 0u) {\n"
+             + "    hizBuf[43520u + wg.y * 16u + wg.x] = max(max(gsHiz[256u], gsHiz[257u]), max(gsHiz[258u], gsHiz[259u]));\n"
+             + "  }\n"
              + "}\n"
-             + "[numthreads(8, 8, 1)]\n"
-             + "void CSHizReduce(uint3 gid : SV_DispatchThreadID) {\n"
-             + "  uint dw = max(1u, p.x >> 1u);\n"
-             + "  uint dh = max(1u, p.y >> 1u);\n"
-             + "  if (gid.x >= dw || gid.y >= dh) { return; }\n"
-             + "  uint sx0 = gid.x * 2u;\n"
-             + "  uint sx1 = min(sx0 + 1u, p.x - 1u);\n"
-             + "  uint sy0 = gid.y * 2u;\n"
-             + "  uint sy1 = min(sy0 + 1u, p.y - 1u);\n"
-             + "  float d00 = hizBuf[p.z + sy0 * p.x + sx0];\n"
-             + "  float d10 = hizBuf[p.z + sy0 * p.x + sx1];\n"
-             + "  float d01 = hizBuf[p.z + sy1 * p.x + sx0];\n"
-             + "  float d11 = hizBuf[p.z + sy1 * p.x + sx1];\n"
-             + "  hizBuf[p.w + gid.y * dw + gid.x] = max(max(d00, d10), max(d01, d11));\n"
+             + "[numthreads(16, 8, 1)]\n"
+             + "void CSHizReduce(uint3 lid : SV_GroupThreadID) {\n"
+             + "  gsHiz[lid.y * 16u + lid.x] = hizBuf[43520u + lid.y * 16u + lid.x];\n"
+             + "  GroupMemoryBarrierWithGroupSync();\n"
+             + "  if (lid.x < 8u && lid.y < 4u) {\n"
+             + "    uint i0 = (lid.y * 2u) * 16u + (lid.x * 2u);\n"
+             + "    float m5 = max(max(gsHiz[i0], gsHiz[i0 + 1u]), max(gsHiz[i0 + 16u], gsHiz[i0 + 17u]));\n"
+             + "    hizBuf[43648u + lid.y * 8u + lid.x] = m5;\n"
+             + "    gsHiz[128u + lid.y * 8u + lid.x] = m5;\n"
+             + "  }\n"
+             + "  GroupMemoryBarrierWithGroupSync();\n"
+             + "  if (lid.x < 4u && lid.y < 2u) {\n"
+             + "    uint i1 = 128u + (lid.y * 2u) * 8u + (lid.x * 2u);\n"
+             + "    float m6 = max(max(gsHiz[i1], gsHiz[i1 + 1u]), max(gsHiz[i1 + 8u], gsHiz[i1 + 9u]));\n"
+             + "    hizBuf[43680u + lid.y * 4u + lid.x] = m6;\n"
+             + "    gsHiz[lid.y * 4u + lid.x] = m6;\n"
+             + "  }\n"
+             + "  GroupMemoryBarrierWithGroupSync();\n"
+             + "  if (lid.x < 2u && lid.y == 0u) {\n"
+             + "    uint i2 = lid.x * 2u;\n"
+             + "    float m7 = max(max(gsHiz[i2], gsHiz[i2 + 1u]), max(gsHiz[i2 + 4u], gsHiz[i2 + 5u]));\n"
+             + "    hizBuf[43688u + lid.x] = m7;\n"
+             + "    gsHiz[128u + lid.x] = m7;\n"
+             + "  }\n"
+             + "  GroupMemoryBarrierWithGroupSync();\n"
+             + "  if (lid.x == 0u && lid.y == 0u) {\n"
+             + "    hizBuf[43690u] = max(gsHiz[128u], gsHiz[129u]);\n"
+             + "  }\n"
              + "}\n";
     }
 

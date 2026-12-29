@@ -547,7 +547,7 @@ public static class Program {
         NativeMemory.Free(v2); NativeMemory.Free(i2);
     }
 
-    private static void BenchUniversalRetainedWorldHiZ(int w, int h, int side, bool enableHiZ, bool withShadows,
+    private static void BenchUniversalRetainedWorldHiZ(int w, int h, int side, bool useLod, bool enableHiZ, bool withShadows,
                                                        int frames, bool forceSoft, nint cubeV, nint cubeI, nint texPtr) {
         UniversalRenderer3D r = new UniversalRenderer3D();
         bool ok = forceSoft
@@ -597,7 +597,7 @@ public static class Program {
             0.55f, 0.10f, 1.0f);
         r.SetRetainedBatchCount(occBatch, 1);
 
-        r.SetRetainedBatchLods(sphereBatch, m1, 28.0f, m2, 48.0f);
+        if (useLod) { r.SetRetainedBatchLods(sphereBatch, m1, 28.0f, m2, 48.0f); }
         float half = (float)(side - 1) * 0.5f;
         for (int i = 0; i < count; i = i + 1) {
             int gx = i % side;
@@ -637,7 +637,8 @@ public static class Program {
         long elapsedUs = Stopwatch.GetMicroseconds() - t0;
         double avgMs = (double)elapsedUs / 1000.0 / (double)frames;
         double fps = avgMs > 0.001 ? (1000.0 / avgMs) : 0.0;
-        string modeTag = (enableHiZ ? "retained-gpucull-hiz" : "retained-gpucull-occ") + (withShadows ? "+sh" : "");
+        string lodPart = useLod ? "" : "-lod0";
+        string modeTag = (enableHiZ ? "retained-gpucull-hiz" : "retained-gpucull-occ") + lodPart + (withShadows ? "+sh" : "");
         string budget120 = avgMs <= 8.33 ? "ok" : "OVER";
         string shPart = withShadows ? (" | shVis=" + r.LastRetainedShadowVisibleInstances.ToString()) : "";
         Console.WriteLine("UniversalRaster [" + BackendName(r.ActiveBackend) + "] " + modeTag + " "
@@ -696,13 +697,17 @@ public static class Program {
             BenchUniversalRetainedWorldLod(1280, 720, 320, true, true, frames, forceSoft, texPtr);
             BenchUniversalRetainedWorldLod(1280, 720, 500, true, false, frames, forceSoft, texPtr);
             BenchUniversalRetainedWorldLod(1280, 720, 500, true, true, frames, forceSoft, texPtr);
-            BenchUniversalRetainedWorldHiZ(1280, 720, 320, false, false, frames, forceSoft, vPtr, iPtr, texPtr);
-            BenchUniversalRetainedWorldHiZ(1280, 720, 320, true, false, frames, forceSoft, vPtr, iPtr, texPtr);
-            BenchUniversalRetainedWorldHiZ(1280, 720, 320, false, true, frames, forceSoft, vPtr, iPtr, texPtr);
-            BenchUniversalRetainedWorldHiZ(1280, 720, 320, true, true, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorldHiZ(1280, 720, 320, false, false, false, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorldHiZ(1280, 720, 320, false, true, false, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorldHiZ(1280, 720, 320, false, false, true, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorldHiZ(1280, 720, 320, false, true, true, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorldHiZ(1280, 720, 320, true, false, false, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorldHiZ(1280, 720, 320, true, true, false, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorldHiZ(1280, 720, 320, true, false, true, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorldHiZ(1280, 720, 320, true, true, true, frames, forceSoft, vPtr, iPtr, texPtr);
         } else {
             BenchUniversalRetainedWorldLod(1280, 720, worldSide, true, false, frames, forceSoft, texPtr);
-            BenchUniversalRetainedWorldHiZ(1280, 720, worldSide, true, false, frames, forceSoft, vPtr, iPtr, texPtr);
+            BenchUniversalRetainedWorldHiZ(1280, 720, worldSide, true, true, false, frames, forceSoft, vPtr, iPtr, texPtr);
         }
         BenchInstancedShadow(640, 360, 400, frames, forceSoft, vPtr, iPtr);
         BenchInstancedShadow(1280, 720, 400, frames, forceSoft, vPtr, iPtr);
