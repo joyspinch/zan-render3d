@@ -93,6 +93,15 @@ public sealed class VulkanRasterPipeline3D {
     private ulong worldCullPipeline;
     private long worldMeshDescBuf;
     private int worldMeshDescCap;
+    private ulong worldCompactDescSetLayout;
+    private ulong worldCompactDescPool;
+    private ulong worldCompactDescSet;
+    private ulong worldCompactPipeLayout;
+    private ulong worldCompactShader;
+    private ulong worldCompactPipeline;
+    private long worldCompactArgsBuf;
+    private long worldCompactCountBuf;
+    private int worldCompactCap;
     private ulong hizDescSetLayout;
     private ulong hizDescPool;
     private ulong hizDescSet;
@@ -259,6 +268,23 @@ public sealed class VulkanRasterPipeline3D {
                 this.worldCullPipeLayout = this.vk.CreatePipelineLayout(this.worldCullDescSetLayout, 0x20u, 4u);
                 if (this.worldCullShader != 0UL && this.worldCullPipeLayout != 0UL) {
                     this.worldCullPipeline = this.vk.CreateComputePipeline(this.worldCullShader, this.worldCullPipeLayout);
+                }
+            }
+            if (this.vk.FnCmdDrawIndexedIndirectCount != (nint)0) {
+                this.worldCompactDescSetLayout = this.vk.CreateDescSetLayout(
+                    new uint[] { 7u, 7u, 7u },
+                    new uint[] { 0x20u, 0x20u, 0x20u });
+                this.worldCompactDescPool = this.vk.CreateDescPool(
+                    2u, 0u,
+                    new uint[] { 7u },
+                    new uint[] { 6u });
+                if (this.worldCompactDescSetLayout != 0UL && this.worldCompactDescPool != 0UL) {
+                    this.worldCompactDescSet = this.vk.AllocDescSet(this.worldCompactDescPool, this.worldCompactDescSetLayout);
+                    this.worldCompactShader = this.vk.CreateShaderModule(VulkanPbrShaders3D.BuildCompactWorldIndirectSpirv());
+                    this.worldCompactPipeLayout = this.vk.CreatePipelineLayout(this.worldCompactDescSetLayout, 0x20u, 16u);
+                    if (this.worldCompactDescSet != 0UL && this.worldCompactShader != 0UL && this.worldCompactPipeLayout != 0UL) {
+                        this.worldCompactPipeline = this.vk.CreateComputePipeline(this.worldCompactShader, this.worldCompactPipeLayout);
+                    }
                 }
             }
             this.hizBuf = this.vk.CreateBuffer((long)HizTotalFloats * 4L, GpuBufferUsage3D.Storage);
@@ -971,6 +997,10 @@ public sealed class VulkanRasterPipeline3D {
             if (this.cullVisBuf == 0L) { this.cullVisCap = 0; return false; }
             this.cullVisCap = newVis;
         }
+        if (needReallocBatch && this.worldCompactDescSet != 0UL && this.cullArgsBuf != 0L) {
+            ulong cArgsVk = this.vk.GetVkBufferHandle(this.cullArgsBuf);
+            if (cArgsVk != 0UL) { this.vk.UpdateSingleBufferDesc(this.worldCompactDescSet, 0u, 7u, cArgsVk, 0xFFFFFFFFFFFFFFFFUL); }
+        }
         if (this.cullDescSets != null) { this.cullDescSets.Clear(); }
         if (this.worldCullDescSets != null) { this.worldCullDescSets.Clear(); }
         if (this.indDescSets != null) { this.indDescSets.Clear(); }
@@ -987,6 +1017,37 @@ public sealed class VulkanRasterPipeline3D {
         if (this.worldMeshDescBuf == 0L) { this.worldMeshDescCap = 0; return false; }
         this.worldMeshDescCap = newCap;
         if (this.worldCullDescSets != null) { this.worldCullDescSets.Clear(); }
+        return true;
+    }
+
+    private bool EnsureWorldCompactBuf(int totalArgsSlots) {
+        if (this.worldCompactDescSet == 0UL || this.cullArgsBuf == 0L) { return false; }
+        int need = totalArgsSlots > 0 ? totalArgsSlots : 1;
+        bool updated = false;
+        if (this.worldCompactCountBuf == 0L) {
+            this.worldCompactCountBuf = this.vk.CreateBuffer(64L, GpuBufferUsage3D.Storage | GpuBufferUsage3D.Indirect | GpuBufferUsage3D.Upload);
+            if (this.worldCompactCountBuf == 0L) { return false; }
+            updated = true;
+        }
+        if (this.worldCompactArgsBuf == 0L || this.worldCompactCap < need) {
+            this.vk.WaitIdle();
+            if (this.worldCompactArgsBuf != 0L) { this.vk.DestroyBuffer(this.worldCompactArgsBuf); this.worldCompactArgsBuf = 0L; }
+            int newCap = this.worldCompactCap > 0 ? this.worldCompactCap : 64;
+            while (newCap < need) { newCap = newCap * 2; }
+            this.worldCompactArgsBuf = this.vk.CreateBuffer((long)newCap * 20L, GpuBufferUsage3D.Storage | GpuBufferUsage3D.Indirect);
+            if (this.worldCompactArgsBuf == 0L) { this.worldCompactCap = 0; return false; }
+            this.worldCompactCap = newCap;
+            updated = true;
+        }
+        if (updated) {
+            ulong cArgsVk = this.vk.GetVkBufferHandle(this.cullArgsBuf);
+            ulong compArgsVk = this.vk.GetVkBufferHandle(this.worldCompactArgsBuf);
+            ulong compCntVk = this.vk.GetVkBufferHandle(this.worldCompactCountBuf);
+            if (cArgsVk == 0UL || compArgsVk == 0UL || compCntVk == 0UL) { return false; }
+            this.vk.UpdateSingleBufferDesc(this.worldCompactDescSet, 0u, 7u, cArgsVk, 0xFFFFFFFFFFFFFFFFUL);
+            this.vk.UpdateSingleBufferDesc(this.worldCompactDescSet, 1u, 7u, compArgsVk, 0xFFFFFFFFFFFFFFFFUL);
+            this.vk.UpdateSingleBufferDesc(this.worldCompactDescSet, 2u, 7u, compCntVk, 0xFFFFFFFFFFFFFFFFUL);
+        }
         return true;
     }
 
@@ -1523,6 +1584,22 @@ public sealed class VulkanRasterPipeline3D {
         if (copyToReadback && rbVkBuf == 0UL) { return false; }
         uint groups = (uint)((instCount + 63) / 64);
 
+        bool useCompactCount = this.vk.FnCmdDrawIndexedIndirectCount != (nint)0 && this.worldCompactPipeline != 0UL && this.worldCompactDescSet != 0UL && this.EnsureWorldCompactBuf(totalArgsSlots);
+        ulong compactArgsVk = 0UL;
+        ulong compactCountVk = 0UL;
+        if (useCompactCount) {
+            nint compactCntPtr = this.vk.GetBufferMappedPtr(this.worldCompactCountBuf);
+            compactArgsVk = this.vk.GetVkBufferHandle(this.worldCompactArgsBuf);
+            compactCountVk = this.vk.GetVkBufferHandle(this.worldCompactCountBuf);
+            if (compactCntPtr == (nint)0 || compactArgsVk == 0UL || compactCountVk == 0UL) {
+                useCompactCount = false;
+            } else {
+                NativeMemory.At<uint>(compactCntPtr, 0L) = 0u;
+                NativeMemory.At<uint>(compactCntPtr, 1L) = 0u;
+            }
+        }
+        uint compactGroups = (uint)((meshCount + 63) / 64);
+
         nint cmd = this.vk.RawCommandBuffer;
         bool ok = this.vk.SubmitCommandInternal(() => {
             NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.worldCullPipeline);
@@ -1536,6 +1613,26 @@ public sealed class VulkanRasterPipeline3D {
                 NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.worldCullPipeLayout, 0x20u, 0u, 4u, pcBuf);
                 NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, groups, 1u, 1u);
             }
+            if (useCompactCount) {
+                this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0800u, 0x0800u, 0x0040u, 0x0020u);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 1u, this.worldCompactPipeline);
+                NativeMemory.Write<ulong>(dsArr, this.worldCompactDescSet);
+                NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.worldCompactPipeLayout, 0u, 1u, dsArr, 0u, (nint)0);
+                NativeMemory.At<uint>(pcBuf, 0L) = 0u;
+                NativeMemory.At<uint>(pcBuf, 1L) = (uint)meshCount;
+                NativeMemory.At<uint>(pcBuf, 2L) = 0u;
+                NativeMemory.At<uint>(pcBuf, 3L) = 0u;
+                NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.worldCompactPipeLayout, 0x20u, 0u, 16u, pcBuf);
+                NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, compactGroups, 1u, 1u);
+                if (doShadow) {
+                    NativeMemory.At<uint>(pcBuf, 0L) = (uint)meshCount;
+                    NativeMemory.At<uint>(pcBuf, 1L) = (uint)meshCount;
+                    NativeMemory.At<uint>(pcBuf, 2L) = (uint)(meshCount * 5);
+                    NativeMemory.At<uint>(pcBuf, 3L) = 1u;
+                    NativeMemory.InvokeVoid(this.vk.FnCmdPushConstants, cmd, this.worldCompactPipeLayout, 0x20u, 0u, 16u, pcBuf);
+                    NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, compactGroups, 1u, 1u);
+                }
+            }
             this.vk.EmitMemoryBarrier(cmd, pcBuf, 0x0800u, 0x0082u, 0x0040u, 0x0021u);
 
             if (doShadow) {
@@ -1548,7 +1645,11 @@ public sealed class VulkanRasterPipeline3D {
                 NativeMemory.Write<ulong>(vbArr, megaVbVk);
                 NativeMemory.InvokeVoid(this.vk.FnCmdBindVertexBuffers, cmd, 0u, 1u, vbArr, vbOff);
                 NativeMemory.InvokeVoid(this.vk.FnCmdBindIndexBuffer, cmd, megaIbVk, 0UL, 1u);
-                NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, (ulong)((long)meshCount * IndirectArgsStrideBytes), (uint)meshCount, (uint)IndirectArgsStrideBytes);
+                if (useCompactCount) {
+                    NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirectCount, cmd, compactArgsVk, (ulong)((long)meshCount * 20L), compactCountVk, 4UL, (uint)meshCount, 20u);
+                } else {
+                    NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, (ulong)((long)meshCount * IndirectArgsStrideBytes), (uint)meshCount, (uint)IndirectArgsStrideBytes);
+                }
                 NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
             } else if (needClearShadowLayout) {
                 NativeMemory.InvokeVoid(this.vk.FnCmdBeginRenderPass, cmd, shRpbi, 0u);
@@ -1564,7 +1665,11 @@ public sealed class VulkanRasterPipeline3D {
             NativeMemory.Write<ulong>(vbArr, megaVbVk);
             NativeMemory.InvokeVoid(this.vk.FnCmdBindVertexBuffers, cmd, 0u, 1u, vbArr, vbOff);
             NativeMemory.InvokeVoid(this.vk.FnCmdBindIndexBuffer, cmd, megaIbVk, 0UL, 1u);
-            NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, 0UL, (uint)meshCount, (uint)IndirectArgsStrideBytes);
+            if (useCompactCount) {
+                NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirectCount, cmd, compactArgsVk, 0UL, compactCountVk, 0UL, (uint)meshCount, 20u);
+            } else {
+                NativeMemory.InvokeVoid(this.vk.FnCmdDrawIndexedIndirect, cmd, argsVk, 0UL, (uint)meshCount, (uint)IndirectArgsStrideBytes);
+            }
             NativeMemory.InvokeVoid(this.vk.FnCmdEndRenderPass, cmd);
 
             if (runBuildHiZ) {
@@ -1673,6 +1778,15 @@ public sealed class VulkanRasterPipeline3D {
             this.vk.DestroyDescPool(ref this.hizDescPool);
             this.vk.DestroyDescSetLayout(ref this.hizDescSetLayout);
             this.hizDescSet = 0UL;
+            if (this.worldCompactArgsBuf != 0L) { this.vk.DestroyBuffer(this.worldCompactArgsBuf); this.worldCompactArgsBuf = 0L; }
+            if (this.worldCompactCountBuf != 0L) { this.vk.DestroyBuffer(this.worldCompactCountBuf); this.worldCompactCountBuf = 0L; }
+            this.worldCompactCap = 0;
+            this.worldCompactDescSet = 0UL;
+            this.vk.DestroyPipeline(ref this.worldCompactPipeline);
+            this.vk.DestroyPipelineLayout(ref this.worldCompactPipeLayout);
+            this.vk.DestroyShaderModule(ref this.worldCompactShader);
+            this.vk.DestroyDescPool(ref this.worldCompactDescPool);
+            this.vk.DestroyDescSetLayout(ref this.worldCompactDescSetLayout);
             if (this.worldMeshDescBuf != 0L) { this.vk.DestroyBuffer(this.worldMeshDescBuf); this.worldMeshDescBuf = 0L; }
             this.worldMeshDescCap = 0;
             this.vk.DestroyPipeline(ref this.worldCullPipeline);

@@ -2759,7 +2759,7 @@ public sealed class UniversalRenderer3D : IDisposable {
                 } else {
                     this.hizValid = false;
                 }
-                this.lastRetainedDrawCalls = w.MeshCount;
+                this.lastRetainedDrawCalls = this.mtlPipe.LastWorldUsedIcb ? 1 : w.MeshCount;
                 if (copyToReadback) {
                     if (this.mtlDev != null) { this.mtlDev.WaitIdle(); }
                     int vis = this.mtlPipe.ReadLastGpuCulledVisibleTotal();
@@ -2793,7 +2793,7 @@ public sealed class UniversalRenderer3D : IDisposable {
                 } else {
                     this.hizValid = false;
                 }
-                this.lastRetainedDrawCalls = w.MeshCount;
+                this.lastRetainedDrawCalls = this.d3dPipe.LastWorldUsedSingleExecuteIndirect ? 1 : w.MeshCount;
                 if (copyToReadback) {
                     int vis = this.d3dPipe.ReadLastGpuCulledVisibleTotal();
                     this.lastRetainedVisibleInstances = vis;

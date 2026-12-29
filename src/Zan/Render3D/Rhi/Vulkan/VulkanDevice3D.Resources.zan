@@ -31,6 +31,7 @@ public sealed partial class VulkanDevice3D {
     private nint fnCmdPushConstants;
     private nint fnCmdDrawIndexed;
     private nint fnCmdDrawIndexedIndirect;
+    private nint fnCmdDrawIndexedIndirectCount;
     private nint fnCmdCopyImageToBuffer;
     private nint fnCmdCopyBufferToImage;
     private nint fnCmdBlitImage;
@@ -59,6 +60,7 @@ public sealed partial class VulkanDevice3D {
     internal nint FnCmdPushConstants { get { return this.fnCmdPushConstants; } }
     internal nint FnCmdDrawIndexed { get { return this.fnCmdDrawIndexed; } }
     internal nint FnCmdDrawIndexedIndirect { get { return this.fnCmdDrawIndexedIndirect; } }
+    internal nint FnCmdDrawIndexedIndirectCount { get { return this.fnCmdDrawIndexedIndirectCount; } }
     internal nint FnCmdCopyImageToBuffer { get { return this.fnCmdCopyImageToBuffer; } }
     internal nint FnCmdCopyBufferToImage { get { return this.fnCmdCopyBufferToImage; } }
     internal nint FnCmdBlitImage { get { return this.fnCmdBlitImage; } }
@@ -107,6 +109,10 @@ public sealed partial class VulkanDevice3D {
         this.fnCmdPushConstants = VulkanLoader.GetDeviceProc(d, "vkCmdPushConstants");
         this.fnCmdDrawIndexed = VulkanLoader.GetDeviceProc(d, "vkCmdDrawIndexed");
         this.fnCmdDrawIndexedIndirect = VulkanLoader.GetDeviceProc(d, "vkCmdDrawIndexedIndirect");
+        this.fnCmdDrawIndexedIndirectCount = VulkanLoader.GetDeviceProc(d, "vkCmdDrawIndexedIndirectCount");
+        if (this.fnCmdDrawIndexedIndirectCount == (nint)0) {
+            this.fnCmdDrawIndexedIndirectCount = VulkanLoader.GetDeviceProc(d, "vkCmdDrawIndexedIndirectCountKHR");
+        }
         this.fnCmdCopyImageToBuffer = VulkanLoader.GetDeviceProc(d, "vkCmdCopyImageToBuffer");
         this.fnCmdCopyBufferToImage = VulkanLoader.GetDeviceProc(d, "vkCmdCopyBufferToImage");
         this.fnCmdBlitImage = VulkanLoader.GetDeviceProc(d, "vkCmdBlitImage");
