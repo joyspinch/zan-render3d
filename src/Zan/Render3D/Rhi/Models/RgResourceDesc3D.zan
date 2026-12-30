@@ -16,7 +16,7 @@ namespace Zan.Render3D.Rhi;
 
 public sealed class RgResourceDesc3D {
     public int Id;
-    public string Name;
+    public string Name = "";
     public RgResourceKind3D Kind;
     public RgTextureFormat3D Format;
     public int Width;

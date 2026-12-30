@@ -108,7 +108,7 @@ internal sealed class SoftGeometry3D {
     internal int Count;
     internal int Cap;
     internal bool Overflow;
-    internal weak SoftRaster3D Owner;
+    internal weak SoftRaster3D? Owner;
 
     // 512 槽每批次直接映射共享顶点变换与法线光照缓存（消除索引网格 ~80% 重复 MVP 变换、法线归一化 Sqrt 与光照求值）
     const int VCacheSize = 512;
@@ -293,8 +293,8 @@ internal sealed class SoftGeometry3D {
                 this.Overflow = true;
                 return 0;
             }
-            if (!this.Owner.TryGrowImmediate()) {
-                this.Owner.FlushImmediate();
+            if (!this.Owner!.TryGrowImmediate()) {
+                this.Owner!.FlushImmediate();
             }
             if (this.Count >= this.Cap) { return 0; }
         }

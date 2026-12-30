@@ -62,7 +62,7 @@ public sealed class D3D12PostProcess3D {
         return this.InitializeWithTransientHeap(targetWidth, targetHeight, null);
     }
 
-    public bool InitializeWithTransientHeap(int targetWidth, int targetHeight, D3D12TransientHeap3D sharedHeap) {
+    public bool InitializeWithTransientHeap(int targetWidth, int targetHeight, D3D12TransientHeap3D? sharedHeap) {
         if (this.d3d == null || !this.d3d.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
         if (D3D12Com.FnD3D12SerializeRootSignature == (nint)0 || D3D12Com.FnD3DCompile == (nint)0) { return false; }
         this.Dispose();
@@ -143,7 +143,7 @@ public sealed class D3D12PostProcess3D {
     }
 
     // 对任意同尺寸 RGBA8 ID3D12Resource 执行 4-Pass Compute 后处理。
-    public bool Execute(nint srcColorRes, uint srcCurrentState, D3D12PostConfig3D cfg, bool copyToReadback) {
+    public bool Execute(nint srcColorRes, uint srcCurrentState, D3D12PostConfig3D? cfg, bool copyToReadback) {
         if (!this.ready || srcColorRes == (nint)0 || cfg == null) { return false; }
         if (srcColorRes != this.lastBoundSrc) {
             this.BindSrcSrv(srcColorRes);
@@ -442,7 +442,7 @@ public sealed class D3D12PostProcess3D {
         return hr >= 0 ? res : (nint)0;
     }
 
-    private bool CreateTexturesAndDescriptors(D3D12TransientHeap3D sharedHeap) {
+    private bool CreateTexturesAndDescriptors(D3D12TransientHeap3D? sharedHeap) {
         nint dev = this.d3d.RawDevice;
         nint hd = NativeMemory.Alloc(16); NativeMemory.Fill(hd, 0, 16);
         NativeMemory.Write<uint>(hd + (nint)0, 0u); NativeMemory.Write<uint>(hd + (nint)4, 6u); NativeMemory.Write<uint>(hd + (nint)8, 1u);

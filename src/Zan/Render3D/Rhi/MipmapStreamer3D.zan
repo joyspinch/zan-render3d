@@ -46,7 +46,7 @@ public sealed class MipmapStreamer3D {
         }
     }
 
-    public StreamedTextureEntry3D GetEntry(int texId) {
+    public StreamedTextureEntry3D? GetEntry(int texId) {
         if (texId < 0 || texId >= this.entries.Count) { return null; }
         return this.entries[texId];
     }
@@ -108,7 +108,7 @@ public sealed class MipmapStreamer3D {
 
     // 场景每帧向流式调度器汇报某纹理的期望 Mip 与最新使用帧号。
     public void RequestMip(int texId, int desiredTopMip, long currentFrame) {
-        StreamedTextureEntry3D e = this.GetEntry(texId);
+        StreamedTextureEntry3D? e = this.GetEntry(texId);
         if (e == null) { return; }
         int clamped = desiredTopMip < 0 ? 0 : (desiredTopMip > e.TailMipStart ? e.TailMipStart : desiredTopMip);
         e.DesiredTopMip = clamped;
@@ -177,7 +177,7 @@ public sealed class MipmapStreamer3D {
             StreamedTextureEntry3D e = promoteList[i];
             int nextMip = e.ResidentTopMip - 1; // 逐级平滑流式提升（先出次清再出最高清，杜绝单帧卡顿）
             if (nextMip < 0) { continue; }
-            long mipBytes = (long)e.SourceData.Mips[nextMip].ByteSize;
+            long mipBytes = (long)e.SourceData!.Mips[nextMip].ByteSize;
             if (uploadsIssued > 0 && bytesIssued + mipBytes > maxBytes) { continue; }
 
             // 若加上本级会超出预算，尝试 LRU 驱逐更冷门纹理腾出空间
@@ -227,7 +227,7 @@ public sealed class MipmapStreamer3D {
             if (victimIdx < 0) { break; }
 
             StreamedTextureEntry3D v = this.entries[victimIdx];
-            long freed = (long)v.SourceData.Mips[v.ResidentTopMip].ByteSize;
+            long freed = (long)v.SourceData!.Mips[v.ResidentTopMip].ByteSize;
             v.ResidentTopMip = v.ResidentTopMip + 1;
             v.ResidentBytes = v.ResidentBytes - freed;
             this.totalResidentBytes = this.totalResidentBytes - freed;

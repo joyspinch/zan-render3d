@@ -96,7 +96,7 @@ public sealed class D3D12GpuCuller3D {
     }
 
     // 零 CPU 回读 GPU-Driven 辅助：上传剔除 UBO + 初始化 20B 间接参数模板（供调用方与 ExecuteIndirect 合入同一命令列表）。
-    internal bool PrepareCullForCommandList(float[] viewProjColMajor, int totalInstances, int meshIndexCount) {
+    internal bool PrepareCullForCommandList(float[]? viewProjColMajor, int totalInstances, int meshIndexCount) {
         if (!this.ready || viewProjColMajor == null || viewProjColMajor.Length < 16 || totalInstances <= 0 || totalInstances > this.maxCap) {
             return false;
         }

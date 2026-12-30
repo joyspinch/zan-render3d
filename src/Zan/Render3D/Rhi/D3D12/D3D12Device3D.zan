@@ -48,7 +48,7 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D, IDisposable {
     private Dictionary<long, D3D12BufferEntry> buffers;
     private D3D12BufferEntry[] fastBuffers;
     private long nextBufHandle = 1L;
-    private D3D12MemoryAllocator3D allocator;
+    private D3D12MemoryAllocator3D? allocator;
     // 复用的 96B 设备热路径暂存区（+0:16B readRange, +16:16B emptyWritten, +32:8B listArr, +40:32B barrier）
     private nint scratch;
     // 单帧统一 CommandList 录制模式：跨 Deferred/SSAO/SSR+TAA/PostProcess 合批为单次提交，消除帧内多次 WaitIdle 停顿。
@@ -79,30 +79,30 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D, IDisposable {
     internal nint RawCommandAllocator { get { return this.cmdAlloc; } }
     internal nint RawCommandList { get { return this.cmdList; } }
 
-    private D3D12BufferEntry ResolveBuffer(long bufferHandle) {
+    private D3D12BufferEntry? ResolveBuffer(long bufferHandle) {
         if (bufferHandle > 0L && bufferHandle < (long)FastBufferCap && this.fastBuffers != null) {
             D3D12BufferEntry fast = this.fastBuffers[(int)bufferHandle];
             if (fast != null) { return fast; }
         }
-        D3D12BufferEntry e = null;
+        D3D12BufferEntry e;
         if (this.buffers != null && this.buffers.TryGetValue(bufferHandle, out e)) { return e; }
         return null;
     }
 
     // 调用方须等 GPU 用完该缓冲。指针仅在缓冲存活期间有效，未持久映射时沿用 UploadBuffer。
     internal nint MappedUploadPointer(long bufferHandle, long bytes) {
-        D3D12BufferEntry e = this.ResolveBuffer(bufferHandle);
+        D3D12BufferEntry? e = this.ResolveBuffer(bufferHandle);
         if (e == null || bytes <= 0L || bytes > e.Size) { return (nint)0; }
         return e.MappedPtr;
     }
 
     internal nint GetResourcePtr(long bufferHandle) {
-        D3D12BufferEntry e = this.ResolveBuffer(bufferHandle);
+        D3D12BufferEntry? e = this.ResolveBuffer(bufferHandle);
         return e != null ? e.Resource : (nint)0;
     }
 
     internal ulong GetGpuVirtualAddress(long bufferHandle) {
-        D3D12BufferEntry e = this.ResolveBuffer(bufferHandle);
+        D3D12BufferEntry? e = this.ResolveBuffer(bufferHandle);
         return e != null ? e.GpuVa : 0UL;
     }
 
@@ -402,7 +402,7 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D, IDisposable {
         ulong slabAligned = 0UL;
         // 优先走 16 MiB 块池子分配（PlacedResource），大幅削减内核态 CreateCommittedResource 开销
         if (this.allocator != null && (heapType == 1 || heapType == 2)) {
-            res = this.allocator.TryCreatePlacedBuffer(heapType, (ulong)sizeBytes, resFlags, initState,
+            res = this.allocator!.TryCreatePlacedBuffer(heapType, (ulong)sizeBytes, resFlags, initState,
                                                        out slabId, out slabOff, out slabAligned);
         }
         if (res == (nint)0) {
@@ -469,7 +469,7 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D, IDisposable {
 
     public bool UploadBuffer(long bufferHandle, nint srcPtr, long sizeBytes, long dstOffset) {
         if (!this.ready || srcPtr == (nint)0 || sizeBytes <= 0L) { return false; }
-        D3D12BufferEntry e = this.ResolveBuffer(bufferHandle);
+        D3D12BufferEntry? e = this.ResolveBuffer(bufferHandle);
         if (e == null || e.HeapType != 2) { return false; }
         if (dstOffset < 0L || dstOffset + sizeBytes > e.Size) { return false; }
         if (e.MappedPtr != (nint)0) {
@@ -530,7 +530,7 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D, IDisposable {
     private bool ReadbackRows(long handle, nint dst, long offset, long rowBytes, long pitch, int rows) {
         if (!this.ready || dst == (nint)0 || offset < 0L || rowBytes <= 0L) { return false; }
         this.WaitForFrameBatch();
-        D3D12BufferEntry e = this.ResolveBuffer(handle);
+        D3D12BufferEntry? e = this.ResolveBuffer(handle);
         if (e == null || e.HeapType != 3) { return false; }
         long size = pitch * (long)rows;
         if (offset > e.Size || size > e.Size - offset) { return false; }
@@ -574,8 +574,8 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D, IDisposable {
     public bool CopyBuffer(long srcBuffer, long srcOffset, long dstBuffer, long dstOffset, long sizeBytes) {
         if (!this.ready || sizeBytes <= 0L) { return false; }
         this.WaitForFrameBatch();
-        D3D12BufferEntry src = this.ResolveBuffer(srcBuffer);
-        D3D12BufferEntry dst = this.ResolveBuffer(dstBuffer);
+        D3D12BufferEntry? src = this.ResolveBuffer(srcBuffer);
+        D3D12BufferEntry? dst = this.ResolveBuffer(dstBuffer);
         if (src == null || dst == null) {
             return false;
         }
@@ -606,7 +606,7 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D, IDisposable {
 
     public void DestroyBuffer(long bufferHandle) {
         this.WaitForFrameBatch();
-        D3D12BufferEntry e = this.ResolveBuffer(bufferHandle);
+        D3D12BufferEntry? e = this.ResolveBuffer(bufferHandle);
         if (e == null) { return; }
         this.buffers.Remove(bufferHandle);
         if (bufferHandle > 0L && bufferHandle < (long)FastBufferCap && this.fastBuffers != null) {
@@ -620,7 +620,7 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D, IDisposable {
         D3D12Com.Release(ref res);
         e.Resource = (nint)0;
         if (e.SlabId > 0 && this.allocator != null) {
-            this.allocator.FreePlacedRange(e.SlabId, e.SlabOffset, e.SlabAlignedSz);
+            this.allocator!.FreePlacedRange(e.SlabId, e.SlabOffset, e.SlabAlignedSz);
             e.SlabId = 0;
         }
     }
@@ -643,7 +643,7 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D, IDisposable {
         this.WaitIdle();
         if (this.buffers != null) {
             foreach (long k in this.buffers) {
-                D3D12BufferEntry e = null;
+                D3D12BufferEntry e;
                 if (this.buffers.TryGetValue(k, out e) && e != null && e.Resource != (nint)0) {
                     if (e.MappedPtr != (nint)0) {
                         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(e.Resource, 9), e.Resource, 0u, (nint)0);
@@ -659,7 +659,7 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D, IDisposable {
         if (this.fastBuffers != null) {
             for (int i = 0; i < this.fastBuffers.Length; i = i + 1) { this.fastBuffers[i] = null; }
         }
-        if (this.allocator != null) { this.allocator.Dispose(); this.allocator = null; }
+        if (this.allocator != null) { this.allocator!.Dispose(); this.allocator = null; }
         if (this.scratch != (nint)0) { NativeMemory.Free(this.scratch); this.scratch = (nint)0; }
         if (this.fenceEvent != (nint)0 && D3D12Com.FnCloseHandle != (nint)0) {
             NativeMemory.Invoke<int>(D3D12Com.FnCloseHandle, this.fenceEvent);

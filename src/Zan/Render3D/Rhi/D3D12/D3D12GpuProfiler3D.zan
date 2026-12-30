@@ -22,8 +22,8 @@ public sealed class D3D12GpuProfiler3D {
     private int maxPasses;
     private int passCount;
     private ulong tickFrequencyHz;
-    private string[] passNames;
-    private double[] passGpuMs;
+    private string[]? passNames;
+    private double[]? passGpuMs;
     private double totalGpuMs;
     private bool ready;
 

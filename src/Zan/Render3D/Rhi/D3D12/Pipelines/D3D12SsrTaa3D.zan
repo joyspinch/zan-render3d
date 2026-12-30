@@ -116,7 +116,7 @@ public sealed class D3D12SsrTaa3D {
         return this.InitializeWithTransientHeap(targetWidth, targetHeight, null);
     }
 
-    public bool InitializeWithTransientHeap(int targetWidth, int targetHeight, D3D12TransientHeap3D sharedHeap) {
+    public bool InitializeWithTransientHeap(int targetWidth, int targetHeight, D3D12TransientHeap3D? sharedHeap) {
         if (this.d3d == null || !this.d3d.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
         if (D3D12Com.FnD3D12SerializeRootSignature == (nint)0 || D3D12Com.FnD3DCompile == (nint)0) { return false; }
         this.Dispose();
@@ -512,7 +512,7 @@ public sealed class D3D12SsrTaa3D {
         return hr >= 0 ? res : (nint)0;
     }
 
-    private bool CreateTexturesAndDescriptors(D3D12TransientHeap3D sharedHeap) {
+    private bool CreateTexturesAndDescriptors(D3D12TransientHeap3D? sharedHeap) {
         nint dev = this.d3d.RawDevice;
         nint hd = NativeMemory.Alloc(16); NativeMemory.Fill(hd, 0, 16);
         NativeMemory.Write<uint>(hd + (nint)0, 0u); NativeMemory.Write<uint>(hd + (nint)4, 10u); NativeMemory.Write<uint>(hd + (nint)8, 1u);

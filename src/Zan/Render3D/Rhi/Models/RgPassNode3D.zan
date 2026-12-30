@@ -20,7 +20,7 @@ public sealed class RgPassNode3D {
     public RgQueueKind3D Queue;
     public bool HasSideEffects;
     public List<RgPassUsage3D> Usages;
-    public Action<nint> ExecuteCallback;
+    public Action<nint>? ExecuteCallback;
 
     // 编译期输出
     public bool Culled;

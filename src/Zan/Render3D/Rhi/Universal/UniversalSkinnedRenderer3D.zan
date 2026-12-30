@@ -50,10 +50,10 @@ public sealed class UniversalSkinnedRenderer3D {
     private D3D12SkinnedPipeline3D d3dPipe;
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
-    private MetalDevice3D mtlDev;
-    private MetalSkinnedPipeline3D mtlPipe;
+    private MetalDevice3D? mtlDev;
+    private MetalSkinnedPipeline3D? mtlPipe;
 #endif
-    private SoftRaster3D softRaster;
+    private SoftRaster3D? softRaster;
 
     private long gpuVb;
     private long gpuIb;
@@ -204,7 +204,7 @@ public sealed class UniversalSkinnedRenderer3D {
         if (this.d3dPipe != null) { this.d3dPipe.ResetBonePaletteToIdentity(); }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
-        if (this.mtlPipe != null) { this.mtlPipe.ResetBonePaletteToIdentity(); }
+        if (this.mtlPipe != null) { this.mtlPipe!.ResetBonePaletteToIdentity(); }
 #endif
     }
 
@@ -216,7 +216,7 @@ public sealed class UniversalSkinnedRenderer3D {
         if (this.d3dPipe != null) { this.d3dPipe.SetBoneMatrix(boneIndex, colMajor16); }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
-        if (this.mtlPipe != null) { this.mtlPipe.SetBoneMatrix(boneIndex, colMajor16); }
+        if (this.mtlPipe != null) { this.mtlPipe!.SetBoneMatrix(boneIndex, colMajor16); }
 #endif
     }
 
@@ -234,7 +234,7 @@ public sealed class UniversalSkinnedRenderer3D {
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
-            return this.mtlPipe.UploadBonePalette();
+            return this.mtlPipe!.UploadBonePalette();
         }
 #endif
         return this.activeBackend == GpuBackendKind3D.Software;
@@ -249,7 +249,7 @@ public sealed class UniversalSkinnedRenderer3D {
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) { return this.d3dPipe.SetAlbedoTextureRgba8(texW, texH, rgbaPtr); }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
-        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe.SetAlbedoTextureRgba8(texW, texH, rgbaPtr); }
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe!.SetAlbedoTextureRgba8(texW, texH, rgbaPtr); }
 #endif
         return this.activeBackend == GpuBackendKind3D.Software;
     }
@@ -263,7 +263,7 @@ public sealed class UniversalSkinnedRenderer3D {
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) { return this.d3dPipe.SetNormalTextureRgba8(texW, texH, rgbaPtr); }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
-        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe.SetNormalTextureRgba8(texW, texH, rgbaPtr); }
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe!.SetNormalTextureRgba8(texW, texH, rgbaPtr); }
 #endif
         return this.activeBackend == GpuBackendKind3D.Software;
     }
@@ -277,7 +277,7 @@ public sealed class UniversalSkinnedRenderer3D {
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) { return this.d3dPipe.SetOrmTextureRgba8(texW, texH, rgbaPtr); }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
-        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe.SetOrmTextureRgba8(texW, texH, rgbaPtr); }
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe!.SetOrmTextureRgba8(texW, texH, rgbaPtr); }
 #endif
         return this.activeBackend == GpuBackendKind3D.Software;
     }
@@ -310,11 +310,11 @@ public sealed class UniversalSkinnedRenderer3D {
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null) {
-            this.gpuVb = this.mtlDev.CreateBuffer(vBytes, GpuBufferUsage3D.Upload);
-            this.gpuIb = this.mtlDev.CreateBuffer(iBytes, GpuBufferUsage3D.Upload);
+            this.gpuVb = this.mtlDev!.CreateBuffer(vBytes, GpuBufferUsage3D.Upload);
+            this.gpuIb = this.mtlDev!.CreateBuffer(iBytes, GpuBufferUsage3D.Upload);
             return this.gpuVb != 0L && this.gpuIb != 0L
-                && this.mtlDev.UploadBuffer(this.gpuVb, verts96B, vBytes, 0L)
-                && this.mtlDev.UploadBuffer(this.gpuIb, indicesU32, iBytes, 0L);
+                && this.mtlDev!.UploadBuffer(this.gpuVb, verts96B, vBytes, 0L)
+                && this.mtlDev!.UploadBuffer(this.gpuIb, indicesU32, iBytes, 0L);
         }
 #endif
         if (this.activeBackend == GpuBackendKind3D.Software) {
@@ -384,7 +384,7 @@ public sealed class UniversalSkinnedRenderer3D {
             mm.HemiGroundR = m.HemiGroundR; mm.HemiGroundG = m.HemiGroundG; mm.HemiGroundB = m.HemiGroundB;
             mm.HemiEnabled = m.HemiEnabled; mm.RimStrength = m.RimStrength;
             mm.Exposure = m.Exposure;   mm.FlipYForVulkanViewProj = m.FlipYForVulkanViewProj;
-            return this.mtlPipe.RenderSkinned(this.gpuVb, this.vertCount, this.gpuIb, this.idxCount, mm, clearR, clearG, clearB);
+            return this.mtlPipe!.RenderSkinned(this.gpuVb, this.vertCount, this.gpuIb, this.idxCount, mm, clearR, clearG, clearB);
         }
 #endif
         if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null) {
@@ -432,7 +432,7 @@ public sealed class UniversalSkinnedRenderer3D {
         }
 
         int argb = unchecked((int)(0xFF000000u | ((uint)ClampByte(cr) << 16) | ((uint)ClampByte(cg) << 8) | (uint)ClampByte(cb)));
-        this.softRaster.Clear(argb);
+        this.softRaster!.Clear(argb);
         float[] mvpCol = UniversalLighting3D.MatMulColMajor(m.ViewProjColMajor, m.ModelColMajor);
         float[] mvpRow = new float[16]; float[] mdlRow = new float[16];
         for (int row = 0; row < 4; row = row + 1) {
@@ -442,17 +442,17 @@ public sealed class UniversalSkinnedRenderer3D {
                 mdlRow[row * 4 + col] = m.ModelColMajor[col * 4 + row];
             }
         }
-        this.softRaster.SetMvp(mvpRow);
-        this.softRaster.SetModel(mdlRow);
-        this.softRaster.ClearLights();
+        this.softRaster!.SetMvp(mvpRow);
+        this.softRaster!.SetModel(mdlRow);
+        this.softRaster!.ClearLights();
         float softAmb = m.Ambient;
         if (m.HemiEnabled) {
             softAmb = softAmb + ((m.HemiSkyR + m.HemiSkyG + m.HemiSkyB) + (m.HemiGroundR + m.HemiGroundG + m.HemiGroundB)) / 12.0f;
         }
-        this.softRaster.Ambient = softAmb;
-        this.softRaster.AddDirectionalLight(m.LightDirX, m.LightDirY, m.LightDirZ, (m.LightR + m.LightG + m.LightB) / 3.0f, 0.0f);
-        this.softRaster.DrawTriangles(this.cpuSkinnedVerts48, this.vertCount, 12, 0, 3, 8, this.cpuIndices, this.idxCount);
-        this.softRaster.Flush();
+        this.softRaster!.Ambient = softAmb;
+        this.softRaster!.AddDirectionalLight(m.LightDirX, m.LightDirY, m.LightDirZ, (m.LightR + m.LightG + m.LightB) / 3.0f, 0.0f);
+        this.softRaster!.DrawTriangles(this.cpuSkinnedVerts48, this.vertCount, 12, 0, 3, 8, this.cpuIndices, this.idxCount);
+        this.softRaster!.Flush();
         return true;
     }
 
@@ -465,10 +465,10 @@ public sealed class UniversalSkinnedRenderer3D {
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) { return this.d3dPipe.ReadbackRgba8(dstRgbaPtr); }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
-        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe.ReadbackRgba8(dstRgbaPtr); }
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe!.ReadbackRgba8(dstRgbaPtr); }
 #endif
         if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null) {
-            nint src = this.softRaster.ColorPtr;
+            nint src = this.softRaster!.ColorPtr;
             if (src == (nint)0) { return false; }
             PixelTransfer3D.SwapRedBlue(src, dstRgbaPtr, (long)this.width * (long)this.height);
             return true;
@@ -494,9 +494,9 @@ public sealed class UniversalSkinnedRenderer3D {
         }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
-        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null && this.mtlDev.IsReady) {
-            if (this.gpuIb != 0L) { this.mtlDev.DestroyBuffer(this.gpuIb); this.gpuIb = 0L; }
-            if (this.gpuVb != 0L) { this.mtlDev.DestroyBuffer(this.gpuVb); this.gpuVb = 0L; }
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null && this.mtlDev!.IsReady) {
+            if (this.gpuIb != 0L) { this.mtlDev!.DestroyBuffer(this.gpuIb); this.gpuIb = 0L; }
+            if (this.gpuVb != 0L) { this.mtlDev!.DestroyBuffer(this.gpuVb); this.gpuVb = 0L; }
         }
 #endif
         if (this.cpuSrcVerts96 != (nint)0) { NativeMemory.Free(this.cpuSrcVerts96); this.cpuSrcVerts96 = (nint)0; }
@@ -516,10 +516,10 @@ public sealed class UniversalSkinnedRenderer3D {
         if (this.d3dDev != null) { this.d3dDev.Dispose(); this.d3dDev = null; }
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
-        if (this.mtlPipe != null) { this.mtlPipe.Dispose(); this.mtlPipe = null; }
-        if (this.mtlDev != null) { this.mtlDev.Dispose(); this.mtlDev = null; }
+        if (this.mtlPipe != null) { this.mtlPipe!.Dispose(); this.mtlPipe = null; }
+        if (this.mtlDev != null) { this.mtlDev!.Dispose(); this.mtlDev = null; }
 #endif
-        if (this.softRaster != null) { this.softRaster.Dispose(); this.softRaster = null; }
+        if (this.softRaster != null) { this.softRaster!.Dispose(); this.softRaster = null; }
         this.vertCount = 0; this.idxCount = 0;
         this.ready = false;
     }

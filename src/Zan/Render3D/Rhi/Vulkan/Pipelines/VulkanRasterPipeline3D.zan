@@ -382,7 +382,7 @@ public sealed class VulkanRasterPipeline3D {
 
     public void DestroyTexture2D(long texHandle) {
         if (texHandle == 0L || texHandle == this.whiteTexHandle || texHandle == this.flatNormalTexHandle || this.textures == null) { return; }
-        VkTextureEntry te = null;
+        VkTextureEntry te;
         if (!this.textures.TryGetValue(texHandle, out te) || te == null) { return; }
         this.textures.Remove(texHandle);
         if (texHandle > 0L && texHandle < (long)FastTexCap && this.fastTex != null) {
@@ -412,7 +412,7 @@ public sealed class VulkanRasterPipeline3D {
             VkTextureEntry fast = this.fastTex[(int)h];
             if (fast != null && fast.View != 0UL) { return fast.View; }
         }
-        VkTextureEntry te = null;
+        VkTextureEntry te;
         if (this.textures != null && this.textures.TryGetValue(h, out te) && te != null && te.View != 0UL) { return te.View; }
         if (fallbackHandle > 0L && fallbackHandle < (long)FastTexCap && this.fastTex != null) {
             VkTextureEntry fb = this.fastTex[(int)fallbackHandle];
@@ -507,9 +507,9 @@ public sealed class VulkanRasterPipeline3D {
     }
 
     // 构造带纹素对齐防抖的右手正交方向光视图投影矩阵（列主序，Vulkan [0,1] 深度）。
-    public static void BuildDirectionalShadowViewProjColMajor(VulkanDrawItem3D l, float[] outMat16) {
+    public static void BuildDirectionalShadowViewProjColMajor(VulkanDrawItem3D? l, float[] outMat16) {
         if (outMat16 == null || outMat16.Length < 16) { return; }
-        float lx = l.LightX; float ly = l.LightY; float lz = l.LightZ;
+        float lx = l!.LightX; float ly = l!.LightY; float lz = l!.LightZ;
         float ll = (float)Math.Sqrt((double)(lx * lx + ly * ly + lz * lz));
         if (ll < 1e-5f) { lx = 0.35f; ly = 0.80f; lz = 0.48f; ll = (float)Math.Sqrt((double)(lx * lx + ly * ly + lz * lz)); }
         lx = lx / ll; ly = ly / ll; lz = lz / ll;
@@ -527,9 +527,9 @@ public sealed class VulkanRasterPipeline3D {
         float uy = rz * fx - rx * fz;
         float uz = rx * fy - ry * fx;
 
-        float halfExt = l.ShadowHalfExtent > 1.0f ? l.ShadowHalfExtent : 28.0f;
+        float halfExt = l!.ShadowHalfExtent > 1.0f ? l!.ShadowHalfExtent : 28.0f;
         float texelWorld = (halfExt * 2.0f) / (float)ShadowMapSize;
-        float cx = l.ShadowCenterX; float cy = l.ShadowCenterY; float cz = l.ShadowCenterZ;
+        float cx = l!.ShadowCenterX; float cy = l!.ShadowCenterY; float cz = l!.ShadowCenterZ;
         float pr = rx * cx + ry * cy + rz * cz;
         float pu = ux * cx + uy * cy + uz * cz;
         float pf = fx * cx + fy * cy + fz * cz;
@@ -613,8 +613,8 @@ public sealed class VulkanRasterPipeline3D {
         nint scratch = this.EnsureFrameScratch();
         if (scratch == (nint)0) { return false; }
 
-        VulkanDrawItem3D firstItem = null;
-        VulkanDrawItem3D shadowItem = null;
+        VulkanDrawItem3D? firstItem = null;
+        VulkanDrawItem3D? shadowItem = null;
         for (int i = 0; i < items.Count; i++) {
             VulkanDrawItem3D it = items[i];
             if (it == null || it.IndexCount <= 0) { continue; }
@@ -664,7 +664,7 @@ public sealed class VulkanRasterPipeline3D {
             NativeMemory.At<float>(uboPtr, 50L) = firstItem.HemiGroundB;
             NativeMemory.At<float>(uboPtr, 51L) = 0.0f;
             NativeMemory.At<float>(uboPtr, 52L) = doShadow ? 1.0f : 0.0f;
-            NativeMemory.At<float>(uboPtr, 53L) = doShadow ? shadowItem.ShadowStrength : 0.0f;
+            NativeMemory.At<float>(uboPtr, 53L) = doShadow ? shadowItem!.ShadowStrength : 0.0f;
             NativeMemory.At<float>(uboPtr, 54L) = 1.0f / (float)ShadowMapSize;
             NativeMemory.At<float>(uboPtr, 55L) = 0.0014f;
         }

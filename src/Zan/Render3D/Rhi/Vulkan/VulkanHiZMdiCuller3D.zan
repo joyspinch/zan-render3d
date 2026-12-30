@@ -36,7 +36,7 @@ public sealed class VulkanHiZMdiCuller3D {
     private ulong hizImg;
     private ulong hizMem;
     private ulong hizFullView;
-    private ulong[] hizMipViews;
+    private ulong[]? hizMipViews;
     private ulong nearestSampler;
     private long depthStageBuf;
 
@@ -64,7 +64,7 @@ public sealed class VulkanHiZMdiCuller3D {
     private ulong pipeCull;
     private ulong pipeCompact;
     private ulong descPool;
-    private ulong[] dsReduce;
+    private ulong[]? dsReduce;
     private ulong dsCull;
     private ulong dsCompact;
 
@@ -437,7 +437,7 @@ public sealed class VulkanHiZMdiCuller3D {
             this.vk.DestroyDescSetLayout(ref this.dslCompact);
             this.vk.DestroySampler(ref this.nearestSampler);
             if (this.hizMipViews != null) {
-                for (int i = 0; i < this.hizMipViews.Length; i++) {
+                for (int i = 0; i < this.hizMipViews!.Length; i++) {
                     this.vk.DestroyImageView(ref this.hizMipViews[i]);
                 }
             }

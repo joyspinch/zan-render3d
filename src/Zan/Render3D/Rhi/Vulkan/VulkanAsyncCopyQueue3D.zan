@@ -23,9 +23,9 @@ public sealed class VulkanAsyncCopyQueue3D {
     private nint transferQueue;
 
     private ulong cmdPool;
-    private nint[] cmdBufs;
-    private ulong[] fences;
-    private ulong[] semaphores;
+    private nint[]? cmdBufs;
+    private ulong[]? fences;
+    private ulong[]? semaphores;
     private int cursor;
 
     private long stagingBuf;
@@ -282,11 +282,11 @@ public sealed class VulkanAsyncCopyQueue3D {
         nint dev = this.vk != null ? this.vk.RawDevice : (nint)0;
         if (dev != (nint)0) {
             if (this.semaphores != null) {
-                for (int i = 0; i < this.semaphores.Length; i++) { this.vk.DestroySemaphore(ref this.semaphores[i]); }
+                for (int i = 0; i < this.semaphores!.Length; i++) { this.vk.DestroySemaphore(ref this.semaphores[i]); }
                 this.semaphores = null;
             }
             if (this.fences != null && this.vk.FnDestroyFence != (nint)0) {
-                for (int i = 0; i < this.fences.Length; i++) {
+                for (int i = 0; i < this.fences!.Length; i++) {
                     if (this.fences[i] != 0UL) { NativeMemory.InvokeVoid(this.vk.FnDestroyFence, dev, this.fences[i], (nint)0); }
                 }
                 this.fences = null;

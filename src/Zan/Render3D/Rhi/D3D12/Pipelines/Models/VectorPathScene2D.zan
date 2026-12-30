@@ -29,7 +29,7 @@ public sealed class VectorPathScene2D {
 
     private List<PathItem> paths;
     private List<float> segs; // 4 floats per segment
-    private PathItem curPath;
+    private PathItem? curPath;
     private float curX; private float curY;
     private float startX; private float startY;
     private bool hasSubpath;
@@ -132,7 +132,7 @@ public sealed class VectorPathScene2D {
     public void EndPath() {
         if (this.curPath == null) { return; }
         this.ClosePath();
-        if (this.curPath.SegCount > 0u) {
+        if (this.curPath!.SegCount > 0u) {
             this.paths.Add(this.curPath);
         }
         this.curPath = null;
@@ -186,7 +186,7 @@ public sealed class VectorPathScene2D {
     private void EmitSegment(float x0, float y0, float x1, float y1) {
         if (Math.Abs(y1 - y0) < 1e-6f) { return; } // 水平边不贡献绕数
         this.segs.Add(x0); this.segs.Add(y0); this.segs.Add(x1); this.segs.Add(y1);
-        PathItem p = this.curPath;
+        PathItem? p = this.curPath;
         if (p != null) {
             if (x0 < p.MinX) { p.MinX = x0; } if (x0 > p.MaxX) { p.MaxX = x0; }
             if (x1 < p.MinX) { p.MinX = x1; } if (x1 > p.MaxX) { p.MaxX = x1; }

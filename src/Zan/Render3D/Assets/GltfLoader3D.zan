@@ -23,9 +23,9 @@ internal sealed class GltfJsonNode {
     public int Kind; // 0=null, 1=bool, 2=num, 3=str, 4=arr, 5=obj
     public bool BoolVal;
     public double NumVal;
-    public string StrVal;
-    public List<int> ArrVal;
-    public Dictionary<string, int> ObjVal;
+    public string StrVal = "";
+    public List<int> ArrVal = new List<int>();
+    public Dictionary<string, int> ObjVal = new Dictionary<string, int>();
 }
 
 internal sealed class GltfJsonDoc {
@@ -322,13 +322,13 @@ public static class GltfLoader3D {
     private static int[] fixedLitLens;
     private static int[] fixedDistLens;
 
-    public static GltfScene3D LoadGlbFromFile(string filePath) {
+    public static GltfScene3D? LoadGlbFromFile(string filePath) {
         if (filePath == null || filePath.Length == 0 || !File.Exists(filePath)) { return null; }
         byte[] data = File.ReadAllBytes(filePath);
         return LoadGlbFromBytes(data);
     }
 
-    public static GltfScene3D LoadGlbFromBytes(byte[] data) {
+    public static GltfScene3D? LoadGlbFromBytes(byte[] data) {
         if (data == null || data.Length < 20) { return null; }
         uint magic = ReadU32(data, 0);
         uint ver   = ReadU32(data, 4);
@@ -336,7 +336,7 @@ public static class GltfLoader3D {
         if (magic != GlbMagic || ver != 2u || total < 12u || total > (uint)data.Length) { return null; }
 
         int off = 12;
-        string jsonText = null;
+        string? jsonText = null;
         int binOff = -1;
         int binLen = 0;
 
@@ -357,13 +357,13 @@ public static class GltfLoader3D {
         return ParseGltfJsonAndBin(jsonText, data, binOff, binLen);
     }
 
-    public static GltfScene3D ParseGltfJsonAndBin(string jsonText, byte[] binData, int binOffset, int binLength) {
+    public static GltfScene3D? ParseGltfJsonAndBin(string jsonText, byte[] binData, int binOffset, int binLength) {
         GltfJsonDoc doc = new GltfJsonParser(jsonText).Parse();
         if (doc == null || doc.RootId < 0 || doc.At(doc.RootId).Kind != 5) { return null; }
         int root = doc.RootId;
 
         List<GltfBufferViewInfo> bvs = ParseBufferViews(doc, doc.Get(root, "bufferViews"));
-        List<GltfAccessorInfo> accs = ParseAccessors(doc, doc.Get(root, "accessors"));
+        List<GltfAccessorInfo>? accs = ParseAccessors(doc, doc.Get(root, "accessors"));
         GltfScene3D scene = new GltfScene3D();
 
         ParseImages(doc, doc.Get(root, "images"), bvs, binData, binOffset, binLength, scene);
@@ -403,7 +403,7 @@ public static class GltfLoader3D {
         return list;
     }
 
-    private static List<GltfAccessorInfo> ParseAccessors(GltfJsonDoc doc, int arrId) {
+    private static List<GltfAccessorInfo>? ParseAccessors(GltfJsonDoc doc, int arrId) {
         GltfJsonNode arr = doc.At(arrId);
         if (arr == null || arr.Kind != 4) { return new List<GltfAccessorInfo>(); }
         List<GltfAccessorInfo> list = new List<GltfAccessorInfo>(arr.ArrVal.Count);
@@ -457,7 +457,7 @@ public static class GltfLoader3D {
         }
     }
 
-    private static void ParseMeshes(GltfJsonDoc doc, int arrId, List<GltfBufferViewInfo> bvs, List<GltfAccessorInfo> accs,
+    private static void ParseMeshes(GltfJsonDoc doc, int arrId, List<GltfBufferViewInfo> bvs, List<GltfAccessorInfo>? accs,
                                     byte[] bin, int binOff, int binLen, GltfScene3D scene) {
         GltfJsonNode arr = doc.At(arrId);
         if (arr == null || arr.Kind != 4) { return; }
@@ -468,7 +468,7 @@ public static class GltfLoader3D {
             GltfJsonNode prims = doc.At(doc.Get(mid, "primitives"));
             if (prims != null && prims.Kind == 4) {
                 for (int pi = 0; pi < prims.ArrVal.Count; pi = pi + 1) {
-                    GltfPrimitive3D prim = BuildPrimitive(doc, prims.ArrVal[pi], bvs, accs, bin, binOff, binLen, scene);
+                    GltfPrimitive3D? prim = BuildPrimitive(doc, prims.ArrVal[pi], bvs, accs, bin, binOff, binLen, scene);
                     if (prim != null) { mesh.Primitives.Add(prim); }
                 }
             }
@@ -503,12 +503,12 @@ public static class GltfLoader3D {
         return true;
     }
 
-    private static GltfPrimitive3D BuildPrimitive(GltfJsonDoc doc, int pid, List<GltfBufferViewInfo> bvs, List<GltfAccessorInfo> accs,
+    private static GltfPrimitive3D? BuildPrimitive(GltfJsonDoc doc, int pid, List<GltfBufferViewInfo> bvs, List<GltfAccessorInfo>? accs,
                                                   byte[] bin, int binOff, int binLen, GltfScene3D scene) {
         int attrsId = doc.Get(pid, "attributes");
         if (attrsId < 0) { return null; }
         int posIdx = doc.GetInt(attrsId, "POSITION", -1);
-        if (posIdx < 0 || posIdx >= accs.Count) { return null; }
+        if (posIdx < 0 || posIdx >= accs!.Count) { return null; }
 
         int vCount = accs[posIdx].Count;
         if (vCount <= 0 || vCount > MaxVertices) { return null; }
@@ -528,12 +528,12 @@ public static class GltfLoader3D {
             mr = mat.BaseColorR; mg = mat.BaseColorG; mb = mat.BaseColorB; ma = mat.BaseColorA;
         }
 
-        int iCount = (indIdx >= 0 && indIdx < accs.Count) ? accs[indIdx].Count : vCount;
+        int iCount = (indIdx >= 0 && indIdx < accs!.Count) ? accs[indIdx].Count : vCount;
         if (iCount <= 0 || iCount > MaxIndices) { return null; }
         nint iPtr = NativeMemory.Alloc((long)iCount * 4L);
         if (iPtr == (nint)0) { return null; }
         Span<uint> idxSpan = new Span<uint>(iPtr, iCount);
-        if (indIdx >= 0 && indIdx < accs.Count) {
+        if (indIdx >= 0 && indIdx < accs!.Count) {
             GltfAccessorInfo ia = accs[indIdx];
             int indBase = -1;
             int indStride = 0;
@@ -568,17 +568,17 @@ public static class GltfLoader3D {
             for (int i = 0; i < iCount; i = i + 1) { idxSpan[i] = (uint)i; }
         }
 
-        bool hasSkin = jntIdx >= 0 && jntIdx < accs.Count && wgtIdx >= 0 && wgtIdx < accs.Count;
+        bool hasSkin = jntIdx >= 0 && jntIdx < accs!.Count && wgtIdx >= 0 && wgtIdx < accs!.Count;
         nint v48 = NativeMemory.Alloc((long)vCount * 48L);
         if (v48 == (nint)0) { NativeMemory.Free(iPtr); return null; }
         nint v96 = hasSkin ? NativeMemory.Alloc((long)vCount * 96L) : (nint)0;
         if (hasSkin && v96 == (nint)0) { NativeMemory.Free(v48); NativeMemory.Free(iPtr); return null; }
 
         GltfAccessorInfo posAcc = accs[posIdx];
-        GltfAccessorInfo nrmAcc = (nrmIdx >= 0 && nrmIdx < accs.Count) ? accs[nrmIdx] : null;
-        GltfAccessorInfo uvAcc  = (uvIdx >= 0 && uvIdx < accs.Count) ? accs[uvIdx] : null;
-        GltfAccessorInfo colAcc = (colIdx >= 0 && colIdx < accs.Count) ? accs[colIdx] : null;
-        GltfAccessorInfo tanAcc = (tanIdx >= 0 && tanIdx < accs.Count) ? accs[tanIdx] : null;
+        GltfAccessorInfo nrmAcc = (nrmIdx >= 0 && nrmIdx < accs!.Count) ? accs[nrmIdx] : null;
+        GltfAccessorInfo uvAcc  = (uvIdx >= 0 && uvIdx < accs!.Count) ? accs[uvIdx] : null;
+        GltfAccessorInfo colAcc = (colIdx >= 0 && colIdx < accs!.Count) ? accs[colIdx] : null;
+        GltfAccessorInfo tanAcc = (tanIdx >= 0 && tanIdx < accs!.Count) ? accs[tanIdx] : null;
         GltfAccessorInfo jntAcc = hasSkin ? accs[jntIdx] : null;
         GltfAccessorInfo wgtAcc = hasSkin ? accs[wgtIdx] : null;
 
@@ -819,7 +819,7 @@ public static class GltfLoader3D {
         }
     }
 
-    private static void ParseSkins(GltfJsonDoc doc, int arrId, List<GltfBufferViewInfo> bvs, List<GltfAccessorInfo> accs,
+    private static void ParseSkins(GltfJsonDoc doc, int arrId, List<GltfBufferViewInfo> bvs, List<GltfAccessorInfo>? accs,
                                    byte[] bin, int binOff, int binLen, GltfScene3D scene) {
         GltfJsonNode arr = doc.At(arrId);
         if (arr == null || arr.Kind != 4) { return; }
@@ -833,7 +833,7 @@ public static class GltfLoader3D {
                 for (int k = 0; k < jArr.ArrVal.Count; k = k + 1) { skin.JointNodeIndices[k] = (int)doc.At(jArr.ArrVal[k]).NumVal; }
             }
             int ibmIdx = doc.GetInt(oid, "inverseBindMatrices", -1);
-            if (ibmIdx >= 0 && ibmIdx < accs.Count && accs[ibmIdx].Count > 0 && accs[ibmIdx].Count <= MaxSkinJoints) {
+            if (ibmIdx >= 0 && ibmIdx < accs!.Count && accs[ibmIdx].Count > 0 && accs[ibmIdx].Count <= MaxSkinJoints) {
                 GltfAccessorInfo ia = accs[ibmIdx];
                 int cnt = ia.Count;
                 skin.InverseBindMatrices = new float[cnt * 16];
@@ -899,7 +899,7 @@ public static class GltfLoader3D {
         }
     }
 
-    private static void ParseAnimations(GltfJsonDoc doc, int arrId, List<GltfBufferViewInfo> bvs, List<GltfAccessorInfo> accs,
+    private static void ParseAnimations(GltfJsonDoc doc, int arrId, List<GltfBufferViewInfo> bvs, List<GltfAccessorInfo>? accs,
                                         byte[] bin, int binOff, int binLen, GltfScene3D scene) {
         GltfJsonNode arr = doc.At(arrId);
         if (arr == null || arr.Kind != 4) { return; }
@@ -928,7 +928,7 @@ public static class GltfLoader3D {
                 int smpId = samplers.ArrVal[sIdx];
                 int inAcc = doc.GetInt(smpId, "input", -1);
                 int outAcc = doc.GetInt(smpId, "output", -1);
-                if (inAcc < 0 || inAcc >= accs.Count || outAcc < 0 || outAcc >= accs.Count) { continue; }
+                if (inAcc < 0 || inAcc >= accs!.Count || outAcc < 0 || outAcc >= accs!.Count) { continue; }
                 string interpStr = doc.GetStr(smpId, "interpolation", "LINEAR");
                 int interp = interpStr == "STEP" ? GltfAnimationChannel3D.InterpStep
                     : (interpStr == "CUBICSPLINE" ? GltfAnimationChannel3D.InterpCubicSpline
@@ -1090,7 +1090,7 @@ public static class GltfLoader3D {
         if (expectedLong <= 0L || expectedLong > 2147483647L) { return false; }
         int expectedLen = (int)expectedLong;
 
-        byte[] raw = null;
+        byte[]? raw = null;
         if (idatChunks == 1) {
             raw = InflateZlibSlice(b, firstIdatOff, firstIdatLen, expectedLen);
         } else {
@@ -1227,7 +1227,7 @@ public static class GltfLoader3D {
     }
 
     // 纯 Zan RFC 1950 / RFC 1951 Zlib Inflate（9-bit LSB 快速查表 + 预分配输出缓冲）
-    private static byte[] InflateZlibSlice(byte[] src, int srcOff, int srcLen, int expectedLen) {
+    private static byte[]? InflateZlibSlice(byte[] src, int srcOff, int srcLen, int expectedLen) {
         if (src == null || srcOff < 0 || srcLen < 6 || (long)srcOff + (long)srcLen > (long)src.Length) { return null; }
         int cmf = src[srcOff];
         int flg = src[srcOff + 1];

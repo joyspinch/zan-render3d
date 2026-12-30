@@ -19,8 +19,8 @@ public sealed class VulkanRenderGraphExecutor3D {
     private const uint VkImageCreateAliasBit = 0x0400u;
 
     private VulkanDevice3D vk;
-    private VulkanAsyncCompute3D asyncCompute;
-    private RenderGraph3D graph;
+    private VulkanAsyncCompute3D? asyncCompute;
+    private RenderGraph3D? graph;
     private bool ready;
 
     private ulong nonRtDsPoolMem;
@@ -28,11 +28,11 @@ public sealed class VulkanRenderGraphExecutor3D {
     private ulong rtDsPoolMem;
     private ulong rtDsPoolBytes;
 
-    private ulong[] images;
-    private ulong[] imageViews;
-    private long[] ownedBufHandles;
-    private uint[] curLayouts;
-    private uint[] curAccess;
+    private ulong[]? images;
+    private ulong[]? imageViews;
+    private long[]? ownedBufHandles;
+    private uint[]? curLayouts;
+    private uint[]? curAccess;
     private Dictionary<int, ulong> importedImages;
 
     private nint imgBarScratch;
@@ -67,18 +67,18 @@ public sealed class VulkanRenderGraphExecutor3D {
 
     public void BindImportedImage(int resId, ulong vkImage) {
         this.importedImages[resId] = vkImage;
-        if (this.images != null && resId >= 0 && resId < this.images.Length) {
+        if (this.images != null && resId >= 0 && resId < this.images!.Length) {
             this.images[resId] = vkImage;
         }
     }
 
     public ulong GetVkImage(int resId) {
-        if (this.images == null || resId < 0 || resId >= this.images.Length) { return 0UL; }
+        if (this.images == null || resId < 0 || resId >= this.images!.Length) { return 0UL; }
         return this.images[resId];
     }
 
     public ulong GetVkImageView(int resId) {
-        if (this.imageViews == null || resId < 0 || resId >= this.imageViews.Length) { return 0UL; }
+        if (this.imageViews == null || resId < 0 || resId >= this.imageViews!.Length) { return 0UL; }
         return this.imageViews[resId];
     }
 
@@ -96,7 +96,7 @@ public sealed class VulkanRenderGraphExecutor3D {
 
         nint mr = NativeMemory.Alloc(24);
         for (int i = 0; i < nR; i++) {
-            RgResourceDesc3D r = renderGraph.GetResource(i);
+            RgResourceDesc3D? r = renderGraph.GetResource(i);
             if (r == null || r.IsImported || r.Kind != RgResourceKind3D.Texture2D) { continue; }
             ulong img = this.CreateAliasedVkImage(r);
             if (img == 0UL) {
@@ -122,7 +122,7 @@ public sealed class VulkanRenderGraphExecutor3D {
         uint nonRtBits = 0xFFFFFFFFu;
         uint rtBits = 0xFFFFFFFFu;
         for (int i = 0; i < nR; i++) {
-            RgResourceDesc3D r = renderGraph.GetResource(i);
+            RgResourceDesc3D? r = renderGraph.GetResource(i);
             if (preImgs[i] == 0UL) { continue; }
             if (r == null || !r.IsAlive) {
                 NativeMemory.InvokeVoid(this.vk.FnDestroyImage, dev, preImgs[i], (nint)0);
@@ -151,7 +151,7 @@ public sealed class VulkanRenderGraphExecutor3D {
         this.curAccess = new uint[nR];
 
         for (int i = 0; i < nR; i++) {
-            RgResourceDesc3D r = renderGraph.GetResource(i);
+            RgResourceDesc3D? r = renderGraph.GetResource(i);
             if (r == null) { continue; }
             if (r.IsImported) {
                 ulong extImg = 0UL;
@@ -202,25 +202,25 @@ public sealed class VulkanRenderGraphExecutor3D {
     }
 
     public bool Execute() {
-        if (!this.ready || this.graph == null || !this.graph.IsCompiled) { return false; }
+        if (!this.ready || this.graph == null || !this.graph!.IsCompiled) { return false; }
         this.lastBatchedBarrierCalls = 0;
         this.lastHardwareImageBarriers = 0;
         this.lastAsyncSubmissions = 0;
         this.lastCrossQueueSyncs = 0;
 
-        int nP = this.graph.CompiledPassCount;
+        int nP = this.graph!.CompiledPassCount;
         if (nP == 0) { return true; }
 
-        bool useAsync = this.asyncCompute != null && this.asyncCompute.IsReady;
+        bool useAsync = this.asyncCompute != null && this.asyncCompute!.IsReady;
         int segStart = 0;
         ulong pendingWaitSem = 0UL;
 
         while (segStart < nP) {
-            RgPassNode3D startPass = this.graph.GetCompiledPass(segStart);
+            RgPassNode3D? startPass = this.graph!.GetCompiledPass(segStart);
             bool runOnAsync = useAsync && startPass != null && startPass.Queue == RgQueueKind3D.AsyncCompute;
             int segEnd = segStart + 1;
             while (segEnd < nP) {
-                RgPassNode3D endPass = this.graph.GetCompiledPass(segEnd);
+                RgPassNode3D? endPass = this.graph!.GetCompiledPass(segEnd);
                 bool nextAsync = useAsync && endPass != null && endPass.Queue == RgQueueKind3D.AsyncCompute;
                 if (nextAsync != runOnAsync) { break; }
                 segEnd += 1;
@@ -231,13 +231,13 @@ public sealed class VulkanRenderGraphExecutor3D {
 
             if (runOnAsync) {
                 ulong sigSem = 0UL;
-                if (!this.asyncCompute.SubmitAsync((nint cmd) => { this.RecordPassRange(cmd, s0, s1); }, hasMoreAfter, out sigSem)) {
+                if (!this.asyncCompute!.SubmitAsync((nint cmd) => { this.RecordPassRange(cmd, s0, s1); }, hasMoreAfter, out sigSem)) {
                     return false;
                 }
                 this.lastAsyncSubmissions += 1;
                 pendingWaitSem = hasMoreAfter ? sigSem : 0UL;
             } else if (pendingWaitSem != 0UL) {
-                if (!this.asyncCompute.SubmitGraphicsWaitingOnSemaphore((nint cmd) => { this.RecordPassRange(cmd, s0, s1); }, pendingWaitSem)) {
+                if (!this.asyncCompute!.SubmitGraphicsWaitingOnSemaphore((nint cmd) => { this.RecordPassRange(cmd, s0, s1); }, pendingWaitSem)) {
                     return false;
                 }
                 this.lastCrossQueueSyncs += 1;
@@ -249,17 +249,17 @@ public sealed class VulkanRenderGraphExecutor3D {
         }
 
         if (useAsync && this.lastAsyncSubmissions > 0) {
-            this.asyncCompute.WaitComputeIdle();
+            this.asyncCompute!.WaitComputeIdle();
         }
         return true;
     }
 
     private void RecordPassRange(nint cmd, int startIdx, int endIdx) {
         for (int idx = startIdx; idx < endIdx; idx++) {
-            RgPassNode3D pass = this.graph.GetCompiledPass(idx);
+            RgPassNode3D? pass = this.graph!.GetCompiledPass(idx);
             if (pass == null) { continue; }
             this.EmitMergedBarriersForPass(cmd, pass);
-            if (pass.ExecuteCallback != null) { pass.ExecuteCallback(cmd); }
+            if (pass.ExecuteCallback != null) { pass.ExecuteCallback!(cmd); }
         }
     }
 
@@ -272,7 +272,7 @@ public sealed class VulkanRenderGraphExecutor3D {
         bool needMemBar = false;
         for (int i = 0; i < rawCnt; i++) {
             RgBarrier3D b = pass.PreBarriers[i];
-            RgResourceDesc3D r = this.graph.GetResource(b.ResourceId);
+            RgResourceDesc3D? r = this.graph!.GetResource(b.ResourceId);
             if (r == null) { continue; }
             if (r.Kind == RgResourceKind3D.Buffer || b.Kind == RgBarrierKind3D.Uav) {
                 needMemBar = true;
@@ -387,17 +387,17 @@ public sealed class VulkanRenderGraphExecutor3D {
 
     private void ReleaseRealizedResources() {
         if (this.vk != null && this.vk.IsReady) { this.vk.WaitIdle(); }
-        if (this.asyncCompute != null && this.asyncCompute.IsReady) { this.asyncCompute.WaitComputeIdle(); }
+        if (this.asyncCompute != null && this.asyncCompute!.IsReady) { this.asyncCompute!.WaitComputeIdle(); }
         nint dev = this.vk != null ? this.vk.RawDevice : (nint)0;
         if (dev != (nint)0) {
             if (this.imageViews != null) {
-                for (int i = 0; i < this.imageViews.Length; i++) {
+                for (int i = 0; i < this.imageViews!.Length; i++) {
                     this.vk.DestroyImageView(ref this.imageViews[i]);
                 }
             }
             if (this.images != null && this.graph != null && this.vk.FnDestroyImage != (nint)0) {
-                for (int i = 0; i < this.images.Length; i++) {
-                    RgResourceDesc3D r = this.graph.GetResource(i);
+                for (int i = 0; i < this.images!.Length; i++) {
+                    RgResourceDesc3D? r = this.graph!.GetResource(i);
                     if (this.images[i] != 0UL && (r == null || !r.IsImported)) {
                         NativeMemory.InvokeVoid(this.vk.FnDestroyImage, dev, this.images[i], (nint)0);
                     }
@@ -411,7 +411,7 @@ public sealed class VulkanRenderGraphExecutor3D {
             }
         }
         if (this.ownedBufHandles != null && this.vk != null) {
-            for (int i = 0; i < this.ownedBufHandles.Length; i++) {
+            for (int i = 0; i < this.ownedBufHandles!.Length; i++) {
                 if (this.ownedBufHandles[i] != 0L) { this.vk.DestroyBuffer(this.ownedBufHandles[i]); }
             }
         }

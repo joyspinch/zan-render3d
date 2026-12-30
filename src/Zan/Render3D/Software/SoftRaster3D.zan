@@ -86,19 +86,19 @@ public sealed partial class SoftRaster3D {
     // 几何前端（立即模式）、溢出重做与多线程无锁几何工作池
     const int GeoPoolSlots = 64;
     static SoftGeometry3D[] geoPool; static int[] geoPoolLocks;
-    SoftGeometry3D main; SoftGeometry3D redoGeo;
+    SoftGeometry3D main; SoftGeometry3D? redoGeo;
     nint immY; nint snap; nint writtenCell;
     nint drawRecs; int drawCount; int drawCap;
     nint jobs; int jobCap;
     nint arena; nint arenaY; long arenaCap;
     nint spill; nint spillY; long spillCap;
-    nint binRefs; long binRefsCap; int[] bandOffsets; int[] bandCursor; int drawsWithOutput;
+    nint binRefs; long binRefsCap; int[] bandOffsets = new int[0]; int[] bandCursor = new int[0]; int drawsWithOutput;
     nint outPtr; int outCapacity; nint outBitmapPtr; ulong outSerial;
     nint upScratch; long upScratchBytes; nint upMapPtr; int upMapCap; int upMapSw; int upMapDw;
 
     const int ParOpClear = 0; const int ParOpBinnedBand = 1; const int ParOpGeom = 2; const int ParOpUpscale = 3;
     const int HiZShift = 4;
-    static int parActiveLock; static SoftRaster3D parActive; static int parActiveOp; static Action<int, int> parStaticAction;
+    static int parActiveLock; static SoftRaster3D? parActive; static int parActiveOp; static Action<int, int> parStaticAction;
     nint parClearCp; nint parClearDp; nint parClearIp; uint parClearCv; int parClearX0; int parClearX1;
     nint parCell; bool parBandClear; int parCursor; int parTotalUnits; int parWorkerSlots;
     nint hizBuf; long hizBufBytes; int parHiZChunksPerRow; int parHiZSlotStrideBytes;
@@ -180,7 +180,7 @@ public sealed partial class SoftRaster3D {
             try {
                 if (SoftRaster3D.parStaticAction == null) {
                     SoftRaster3D.parStaticAction = (int a, int b) => {
-                        SoftRaster3D self = SoftRaster3D.parActive;
+                        SoftRaster3D? self = SoftRaster3D.parActive;
                         if (self != null) { self.RunParOp(SoftRaster3D.parActiveOp, a, b); }
                     };
                 }

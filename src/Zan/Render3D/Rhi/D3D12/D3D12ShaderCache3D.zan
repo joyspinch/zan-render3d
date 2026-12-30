@@ -65,10 +65,10 @@ internal static class D3D12ShaderCache3D {
         }
     }
 
-    private static byte[] TryGetMemCached(string key) {
+    private static byte[]? TryGetMemCached(string key) {
         lock (D3D12ShaderCache3D.cacheLock) {
             if (memCache == null) { return null; }
-            byte[] cached = null;
+            byte[] cached;
             if (memCache.TryGetValue(key, out cached) && cached != null && cached.Length > 0) {
                 return cached;
             }
@@ -91,7 +91,7 @@ internal static class D3D12ShaderCache3D {
         string key = "";
         if (canCache) {
             key = ComputeKey(src, entry, target);
-            byte[] cached = TryGetMemCached(key);
+            byte[]? cached = TryGetMemCached(key);
             if (cached != null) {
                 nint memBlob = CreateBlobFromBytes(cached);
                 if (memBlob != (nint)0) {
@@ -99,7 +99,7 @@ internal static class D3D12ShaderCache3D {
                     return memBlob;
                 }
             }
-            byte[] diskBytes = TryReadDiskCache(key);
+            byte[]? diskBytes = TryReadDiskCache(key);
             if (diskBytes != null && diskBytes.Length > 0) {
                 nint diskBlob = CreateBlobFromBytes(diskBytes);
                 if (diskBlob != (nint)0) {
@@ -158,7 +158,7 @@ internal static class D3D12ShaderCache3D {
         string key = "";
         if (canCache) {
             key = ComputeKey(src, entry, "DXIL|" + target);
-            byte[] cached = TryGetMemCached(key);
+            byte[]? cached = TryGetMemCached(key);
             if (cached != null) {
                 nint memBlob = CreateBlobFromBytes(cached);
                 if (memBlob != (nint)0) {
@@ -166,7 +166,7 @@ internal static class D3D12ShaderCache3D {
                     return memBlob;
                 }
             }
-            byte[] diskBytes = TryReadDiskCache(key);
+            byte[]? diskBytes = TryReadDiskCache(key);
             if (diskBytes != null && diskBytes.Length > 0) {
                 nint diskBlob = CreateBlobFromBytes(diskBytes);
                 if (diskBlob != (nint)0) {
@@ -209,7 +209,7 @@ internal static class D3D12ShaderCache3D {
         return blob;
     }
 
-    private static byte[] TryReadDiskCache(string key) {
+    private static byte[]? TryReadDiskCache(string key) {
         try {
             string path = Path.Combine(CacheDirectory, key + ".dxbc");
             if (!File.Exists(path)) { return null; }

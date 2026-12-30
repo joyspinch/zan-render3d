@@ -15,7 +15,7 @@ using Zan.Render3D.Rhi.Vulkan.Shaders;
 namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 internal sealed class VulkanSkinnedMaterial3D {
-    public float[] ViewProjColMajor;
+    public float[] ViewProjColMajor = new float[0];
     public float[] ModelColMajor;
     public float LightDirX; public float LightDirY; public float LightDirZ;
     public float Roughness;
@@ -80,13 +80,13 @@ public sealed class VulkanSkinnedPipeline3D {
     private ulong normalImg; private ulong normalMem; private ulong normalView;
     private ulong ormImg;    private ulong ormMem;    private ulong ormView;
 
-    private long[] uboBufs;
+    private long[] uboBufs = new long[0];
     private long bonesSsbo;
     private long readbackBuf;
     private nint frameScratch; // 512B
     private ulong descSetLayout;
     private ulong descPool;
-    private ulong[] descSets;
+    private ulong[] descSets = new ulong[0];
     private ulong pipeLayout;
     private ulong vertShader;
     private ulong fragShader;
@@ -301,7 +301,7 @@ public sealed class VulkanSkinnedPipeline3D {
         return post.Execute(this.colorImg, this.colorView, cfg, copyToReadback, pipelined);
     }
 
-    public bool PresentToSwapchain(VulkanSwapchain3D swapchain) {
+    public bool PresentToSwapchain(VulkanSwapchain3D? swapchain) {
         if (!this.ready || swapchain == null || !swapchain.IsReady) { return false; }
         return swapchain.PresentFromImage(this.colorImg, this.width, this.height);
     }

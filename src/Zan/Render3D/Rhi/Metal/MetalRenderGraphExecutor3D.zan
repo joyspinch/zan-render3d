@@ -31,8 +31,8 @@ public sealed class MetalRenderGraphExecutor3D : IDisposable {
     private const ulong MtlTexUsageShaderWrite        = 2UL;
     private const ulong MtlTexUsageRenderTarget       = 4UL;
 
-    private MetalDevice3D mtl;
-    private RenderGraph3D graph;
+    private MetalDevice3D? mtl;
+    private RenderGraph3D? graph;
     private bool ready;
 
     private nint nonRtDsHeapObj;
@@ -43,10 +43,10 @@ public sealed class MetalRenderGraphExecutor3D : IDisposable {
     private ulong bufferHeapBytes;
     private bool usingPlacementHeap;
 
-    private nint[] textures;
-    private nint[] buffers;
-    private bool[] ownedTex;
-    private bool[] ownedBuf;
+    private nint[]? textures;
+    private nint[]? buffers;
+    private bool[]? ownedTex;
+    private bool[]? ownedBuf;
     private Dictionary<int, nint> importedTextures;
     private Dictionary<int, nint> importedBuffers;
 
@@ -133,7 +133,7 @@ public sealed class MetalRenderGraphExecutor3D : IDisposable {
     }
 #endif
 
-    public MetalRenderGraphExecutor3D(MetalDevice3D device) {
+    public MetalRenderGraphExecutor3D(MetalDevice3D? device) {
         this.mtl = device;
         this.importedTextures = new Dictionary<int, nint>();
         this.importedBuffers = new Dictionary<int, nint>();
@@ -173,31 +173,31 @@ public sealed class MetalRenderGraphExecutor3D : IDisposable {
 
     public void BindImportedTexture(int resId, nint mtlTexture) {
         this.importedTextures[resId] = mtlTexture;
-        if (this.textures != null && resId >= 0 && resId < this.textures.Length) {
+        if (this.textures != null && resId >= 0 && resId < this.textures!.Length) {
             this.textures[resId] = mtlTexture;
         }
     }
 
     public void BindImportedBuffer(int resId, nint mtlBuffer) {
         this.importedBuffers[resId] = mtlBuffer;
-        if (this.buffers != null && resId >= 0 && resId < this.buffers.Length) {
+        if (this.buffers != null && resId >= 0 && resId < this.buffers!.Length) {
             this.buffers[resId] = mtlBuffer;
         }
     }
 
     public nint GetMtlTexture(int resId) {
-        if (this.textures == null || resId < 0 || resId >= this.textures.Length) { return (nint)0; }
+        if (this.textures == null || resId < 0 || resId >= this.textures!.Length) { return (nint)0; }
         return this.textures[resId];
     }
 
     public nint GetMtlBuffer(int resId) {
-        if (this.buffers == null || resId < 0 || resId >= this.buffers.Length) { return (nint)0; }
+        if (this.buffers == null || resId < 0 || resId >= this.buffers!.Length) { return (nint)0; }
         return this.buffers[resId];
     }
 
     public bool CompileAndRealize(RenderGraph3D renderGraph) {
 #if (MACOS || IOS) && ARM64
-        if (this.mtl == null || !this.mtl.IsReady || renderGraph == null || !EnsureObjC()) {
+        if (this.mtl == null || !this.mtl!.IsReady || renderGraph == null || !EnsureObjC()) {
             return false;
         }
         this.ReleaseRealizedResources();
@@ -240,7 +240,7 @@ public sealed class MetalRenderGraphExecutor3D : IDisposable {
             this.ownedBuf = new bool[nR];
 
             for (int i = 0; i < nR; i = i + 1) {
-                RgResourceDesc3D r = renderGraph.GetResource(i);
+                RgResourceDesc3D? r = renderGraph.GetResource(i);
                 if (r == null) { continue; }
                 if (r.IsImported) {
                     nint extTex = (nint)0;
@@ -277,7 +277,7 @@ public sealed class MetalRenderGraphExecutor3D : IDisposable {
 
     public bool Execute() {
 #if (MACOS || IOS) && ARM64
-        if (!this.ready || this.mtl == null || !this.mtl.IsReady || this.graph == null || !this.graph.IsCompiled) {
+        if (!this.ready || this.mtl == null || !this.mtl!.IsReady || this.graph == null || !this.graph!.IsCompiled) {
             return false;
         }
         this.lastBatchedBarrierCalls = 0;
@@ -286,7 +286,7 @@ public sealed class MetalRenderGraphExecutor3D : IDisposable {
         this.lastAsyncSubmissions = 0;
         this.lastCrossQueueSyncs = 0;
 
-        int nP = this.graph.CompiledPassCount;
+        int nP = this.graph!.CompiledPassCount;
         if (nP == 0) { return true; }
 
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
@@ -296,11 +296,11 @@ public sealed class MetalRenderGraphExecutor3D : IDisposable {
             RgQueueKind3D prevQueue = RgQueueKind3D.Graphics;
 
             while (segStart < nP) {
-                RgPassNode3D firstPass = this.graph.GetCompiledPass(segStart);
+                RgPassNode3D? firstPass = this.graph!.GetCompiledPass(segStart);
                 RgQueueKind3D segQueue = firstPass != null ? firstPass.Queue : RgQueueKind3D.Graphics;
                 int segEnd = segStart + 1;
                 while (segEnd < nP) {
-                    RgPassNode3D np = this.graph.GetCompiledPass(segEnd);
+                    RgPassNode3D? np = this.graph!.GetCompiledPass(segEnd);
                     if (np != null && np.Queue != segQueue) { break; }
                     segEnd = segEnd + 1;
                 }
@@ -309,11 +309,11 @@ public sealed class MetalRenderGraphExecutor3D : IDisposable {
                     this.lastCrossQueueSyncs = this.lastCrossQueueSyncs + 1;
                 }
 
-                nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCommandBuffer);
+                nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl!.RawCommandQueue, selCommandBuffer);
                 if (cb == (nint)0) { return false; }
 
                 for (int idx = segStart; idx < segEnd; idx = idx + 1) {
-                    RgPassNode3D pass = this.graph.GetCompiledPass(idx);
+                    RgPassNode3D? pass = this.graph!.GetCompiledPass(idx);
                     if (pass == null) { continue; }
                     int barCnt = pass.PreBarriers.Count;
                     if (barCnt > 0) {
@@ -327,7 +327,7 @@ public sealed class MetalRenderGraphExecutor3D : IDisposable {
                         }
                     }
                     if (pass.ExecuteCallback != null) {
-                        pass.ExecuteCallback(cb);
+                        pass.ExecuteCallback!(cb);
                     }
                 }
 
@@ -360,13 +360,13 @@ public sealed class MetalRenderGraphExecutor3D : IDisposable {
             NativeMemory.InvokeVoid(fnSend, desc, selSetHazardTrackingMode, MtlHazardTrackingModeTracked);
             NativeMemory.InvokeVoid(fnSend, desc, selSetSize, sizeBytes);
             NativeMemory.InvokeVoid(fnSend, desc, selSetType, MtlHeapTypePlacement);
-            nint heap = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selNewHeapWithDesc, desc);
+            nint heap = NativeMemory.Invoke<nint>(fnSend, this.mtl!.RawDevice, selNewHeapWithDesc, desc);
             if (heap != (nint)0) {
                 usedPlacement = true;
                 return heap;
             }
             NativeMemory.InvokeVoid(fnSend, desc, selSetType, MtlHeapTypeAutomatic);
-            return NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selNewHeapWithDesc, desc);
+            return NativeMemory.Invoke<nint>(fnSend, this.mtl!.RawDevice, selNewHeapWithDesc, desc);
         } finally {
             NativeMemory.InvokeVoid(fnSend, desc, selRelease);
         }
@@ -411,18 +411,18 @@ public sealed class MetalRenderGraphExecutor3D : IDisposable {
 #endif
 
     private void ReleaseRealizedResources() {
-        if (this.mtl != null && this.mtl.IsReady) { this.mtl.WaitIdle(); }
+        if (this.mtl != null && this.mtl!.IsReady) { this.mtl!.WaitIdle(); }
 #if (MACOS || IOS) && ARM64
         if (objcReady && fnSend != (nint)0 && selRelease != (nint)0) {
             if (this.textures != null && this.ownedTex != null) {
-                for (int i = 0; i < this.textures.Length; i = i + 1) {
+                for (int i = 0; i < this.textures!.Length; i = i + 1) {
                     if (this.ownedTex[i] && this.textures[i] != (nint)0) {
                         NativeMemory.InvokeVoid(fnSend, this.textures[i], selRelease);
                     }
                 }
             }
             if (this.buffers != null && this.ownedBuf != null) {
-                for (int i = 0; i < this.buffers.Length; i = i + 1) {
+                for (int i = 0; i < this.buffers!.Length; i = i + 1) {
                     if (this.ownedBuf[i] && this.buffers[i] != (nint)0) {
                         NativeMemory.InvokeVoid(fnSend, this.buffers[i], selRelease);
                     }

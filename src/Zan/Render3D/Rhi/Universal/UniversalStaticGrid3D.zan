@@ -21,14 +21,14 @@ internal sealed class UniversalStaticGrid3D {
     public int ActiveCellCount;
 
     // 紧凑活跃格数组（按 Start 升序排列，便于直接做连续段合并）
-    private int[] actStart;
-    private int[] actCount;
-    private float[] actCx;
-    private float[] actCy;
-    private float[] actCz;
-    private float[] actEx;
-    private float[] actEy;
-    private float[] actEz;
+    private int[] actStart = new int[0];
+    private int[] actCount = new int[0];
+    private float[] actCx = new float[0];
+    private float[] actCy = new float[0];
+    private float[] actCz = new float[0];
+    private float[] actEx = new float[0];
+    private float[] actEy = new float[0];
+    private float[] actEz = new float[0];
 
     // 非仿射或无局部包围盒实例的保底恒可见尾段
     private int alwaysStart;

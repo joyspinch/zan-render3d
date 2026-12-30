@@ -389,7 +389,7 @@ public sealed class VulkanDdgi3D : IDisposable {
         return ok;
     }
 
-    public bool PresentToSwapchain(VulkanSwapchain3D swapchain) {
+    public bool PresentToSwapchain(VulkanSwapchain3D? swapchain) {
         if (!this.ready || swapchain == null || !swapchain.IsReady || this.prevImg == 0UL) { return false; }
         return swapchain.PresentFromImage(this.prevImg, this.previewW, this.previewH);
     }

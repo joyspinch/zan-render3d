@@ -36,7 +36,7 @@ public sealed class D3D12Swapchain3D {
     private nint hwnd;
     private nint factory4;
     private nint swapChain3;
-    private nint[] backBuffers;
+    private nint[]? backBuffers;
     private int bufferCount;
     private int width;
     private int height;
@@ -246,7 +246,7 @@ public sealed class D3D12Swapchain3D {
     }
 
     // 零 CPU 拷贝将 D3D12RasterPipeline3D 的硬件颜色附件直接 Blit 到窗口交换链并 Present。
-    public bool PresentFromPipeline(D3D12RasterPipeline3D pipeline, bool vsync) {
+    public bool PresentFromPipeline(D3D12RasterPipeline3D? pipeline, bool vsync) {
         if (!this.ready || pipeline == null || !pipeline.IsReady) { return false; }
         if (pipeline.Width != this.width || pipeline.Height != this.height) { return false; }
         return this.PresentFromResource(pipeline.ColorResource, StateRenderTarget, vsync);
@@ -285,7 +285,7 @@ public sealed class D3D12Swapchain3D {
     }
 
     // 三帧并行零拷贝非阻塞窗口直呈（经 D3D12FrameRing3D 异步提交 CopyResource，消除每帧 WaitIdle，支持 VRR ALLOW_TEARING）。
-    public bool PresentFromResourcePipelined(D3D12FrameRing3D ring, nint srcResource, uint srcCurrentState, bool vsync) {
+    public bool PresentFromResourcePipelined(D3D12FrameRing3D? ring, nint srcResource, uint srcCurrentState, bool vsync) {
 #if WINDOWS
         if (!this.ready || this.swapChain3 == (nint)0 || ring == null || !ring.IsReady || srcResource == (nint)0 || this.backBuffers == null) {
             return false;
@@ -341,7 +341,7 @@ public sealed class D3D12Swapchain3D {
 
     private void ReleaseBackBuffers() {
         if (this.backBuffers == null) { return; }
-        for (int i = 0; i < this.backBuffers.Length; i = i + 1) {
+        for (int i = 0; i < this.backBuffers!.Length; i = i + 1) {
             if (this.backBuffers[i] != (nint)0) {
                 nint r = this.backBuffers[i];
                 D3D12Com.Release(ref r);

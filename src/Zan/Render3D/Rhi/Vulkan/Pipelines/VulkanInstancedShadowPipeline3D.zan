@@ -9,8 +9,8 @@ using Zan.Render3D.Rhi.Vulkan.Shaders;
 namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 internal sealed class VulkanFrameLighting3D {
-    public float[] ViewProjColMajor; // 16 floats
-    public float[] LightVpColMajor;  // 16 floats
+    public float[] ViewProjColMajor = new float[0]; // 16 floats
+    public float[] LightVpColMajor = new float[0]; // 16 floats
     public float LightDirX;
     public float LightDirY;
     public float LightDirZ;
@@ -102,10 +102,10 @@ public sealed class VulkanInstancedShadowPipeline3D {
 
     private ulong descSetLayout;
     private ulong descPool;
-    private ulong[] descSets;
-    private ulong[] gpuDrivenDescSets;
+    private ulong[] descSets = new ulong[0];
+    private ulong[] gpuDrivenDescSets = new ulong[0];
     private long attachedVisibleSsbo;
-    private long[] uboBufs;
+    private long[] uboBufs = new long[0];
     private long instanceSsbo;
     private long pointLightsSsbo;
     private long readbackBuf;
@@ -313,7 +313,7 @@ public sealed class VulkanInstancedShadowPipeline3D {
                                        clearR, clearG, clearB, copyToReadback, pipelined);
     }
 
-    private bool SubmitTwoPassFrame(VulkanGpuCuller3D culler, int slot, int totalInstances,
+    private bool SubmitTwoPassFrame(VulkanGpuCuller3D? culler, int slot, int totalInstances,
                                     int indexCount, int directInstanceCount,
                                     ulong vbuf, ulong ibuf, ulong indirectVk, ulong dset,
                                     bool doShadow, float windStrength, float[] lightVpColMajor,
@@ -399,7 +399,7 @@ public sealed class VulkanInstancedShadowPipeline3D {
 
         Action<nint> record = (nint cmd) => {
             if (useIndirect) {
-                culler.RecordCullPass(cmd, slot, totalInstances, indexCount);
+                culler!.RecordCullPass(cmd, slot, totalInstances, indexCount);
             }
             if (doShadow) {
                 if (!reuseShadow) {
@@ -479,7 +479,7 @@ public sealed class VulkanInstancedShadowPipeline3D {
         return this.vk.ReadbackBuffer(this.readbackBuf, dstRgbaPtr, (long)this.width * (long)this.height * 4L, 0L);
     }
 
-    public bool PresentToSwapchain(VulkanSwapchain3D swapchain) {
+    public bool PresentToSwapchain(VulkanSwapchain3D? swapchain) {
         if (!this.ready || swapchain == null || !swapchain.IsReady) { return false; }
         return swapchain.PresentFromImage(this.colorImage, this.width, this.height);
     }

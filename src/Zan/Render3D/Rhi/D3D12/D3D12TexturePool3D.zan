@@ -34,8 +34,8 @@ public sealed class D3D12TexturePool3D {
     private ulong srvCpuBase;
     private ulong srvGpuBase;
     private uint srvInc;
-    private bool[] slotUsed;
-    private Dictionary<long, D3D12PooledTexEntry> entries;
+    private bool[] slotUsed = new bool[0];
+    private Dictionary<long, D3D12PooledTexEntry> entries = new Dictionary<long, D3D12PooledTexEntry>();
     private long nextHandle = 1L;
     private long totalVramBytes;
 
@@ -83,14 +83,14 @@ public sealed class D3D12TexturePool3D {
 
     // 上传 RGBA8 纹理并自动生成完整 Mipmap 金字塔（单次 CommandList 上传全 Mip）。
     public long UploadRgba8WithMipmaps(int width, int height, byte[] rgbaBytes) {
-        GpuTextureData3D data = GpuTextureData3D.GenerateRgba8MipChain(width, height, rgbaBytes);
+        GpuTextureData3D? data = GpuTextureData3D.GenerateRgba8MipChain(width, height, rgbaBytes);
         if (data == null) { return 0L; }
         return this.UploadTexture(data);
     }
 
     // 直接上传标准 DDS 字节流（支持 BC1 / BC3 / BC5 / BC7 / RGBA8 与完整 Mip 链）。
     public long UploadDds(byte[] ddsBytes) {
-        GpuTextureData3D data = GpuTextureData3D.ParseDds(ddsBytes);
+        GpuTextureData3D? data = GpuTextureData3D.ParseDds(ddsBytes);
         if (data == null) { return 0L; }
         return this.UploadTexture(data);
     }
@@ -225,19 +225,19 @@ public sealed class D3D12TexturePool3D {
     }
 
     public ulong GetGpuDescriptor(long handle) {
-        D3D12PooledTexEntry e = null;
+        D3D12PooledTexEntry e;
         if (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) { return e.GpuDescriptor; }
         return 0UL;
     }
 
     public int GetMipCount(long handle) {
-        D3D12PooledTexEntry e = null;
+        D3D12PooledTexEntry e;
         if (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) { return e.MipCount; }
         return 0;
     }
 
     public void DestroyTexture(long handle) {
-        D3D12PooledTexEntry e = null;
+        D3D12PooledTexEntry e;
         if (this.entries == null || !this.entries.TryGetValue(handle, out e) || e == null) { return; }
         this.entries.Remove(handle);
         if (this.d3d != null && this.d3d.IsReady) { this.d3d.WaitIdle(); }
@@ -259,7 +259,7 @@ public sealed class D3D12TexturePool3D {
         if (this.d3d != null && this.d3d.IsReady) { this.d3d.WaitIdle(); }
         if (this.entries != null) {
             foreach (long k in this.entries) {
-                D3D12PooledTexEntry e = null;
+                D3D12PooledTexEntry e;
                 if (this.entries.TryGetValue(k, out e) && e != null && e.Resource != (nint)0) {
                     D3D12Com.Release(ref e.Resource);
                 }

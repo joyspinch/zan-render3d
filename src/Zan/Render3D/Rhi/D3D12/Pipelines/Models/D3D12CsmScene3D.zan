@@ -16,7 +16,7 @@ using Zan.Render3D.Rhi.Vulkan.Pipelines;
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 
 public sealed class D3D12CsmScene3D {
-    public float[] ViewProjColMajor;   // 16 floats
+    public float[]? ViewProjColMajor; // 16 floats
     public float[] CascadeVp0ColMajor; // 16 floats (Near)
     public float[] CascadeVp1ColMajor; // 16 floats (Mid)
     public float[] CascadeVp2ColMajor; // 16 floats (Far)

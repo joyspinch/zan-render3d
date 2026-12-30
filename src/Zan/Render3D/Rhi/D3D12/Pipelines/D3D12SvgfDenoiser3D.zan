@@ -100,11 +100,11 @@ public sealed class D3D12SvgfDenoiser3D {
     }
 
     // 零拷贝直连 D3D12RayTracing3D（1-SPP DXR 1.1 / Compute 实时光追输出），执行完整 SVGF 时空降噪。
-    public bool DenoiseFromRayTracing(D3D12RayTracing3D rt, D3D12SvgfConfig3D cfg, bool copyToReadback) {
+    public bool DenoiseFromRayTracing(D3D12RayTracing3D? rt, D3D12SvgfConfig3D? cfg, bool copyToReadback) {
         if (!this.ready || rt == null || !rt.IsReady || rt.Width != this.width || rt.Height != this.height) {
             return false;
         }
-        return this.DenoiseFromResources(rt.OutputResource, StateUnorderedAccess, (nint)0, StateNonPixelShaderResource, cfg, copyToReadback);
+        return this.DenoiseFromResources(rt.OutputResource, StateUnorderedAccess, (nint)0, StateNonPixelShaderResource, cfg!, copyToReadback);
     }
 
     // 对任意 GPU 噪声纹理（及可选法线/深度 G-Buffer 引导纹理）执行 SVGF 时空方差引导降噪。

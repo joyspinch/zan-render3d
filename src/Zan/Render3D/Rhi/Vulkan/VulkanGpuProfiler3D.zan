@@ -30,8 +30,8 @@ public sealed class VulkanGpuProfiler3D : IDisposable {
     private nint readbackBuf;
     private int maxPasses;
     private int passCount;
-    private string[] passNames;
-    private double[] passMs;
+    private string[]? passNames;
+    private double[]? passMs;
     private double totalGpuMs;
     private float timestampPeriodNs;
     private bool ready;

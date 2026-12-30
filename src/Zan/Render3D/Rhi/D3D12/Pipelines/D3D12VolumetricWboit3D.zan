@@ -71,7 +71,7 @@ public sealed class D3D12VolumetricWboit3D {
     // 复用 640B 帧暂存区（+0:256B CB, +256:24B VP, +280:16B SC, +296:16B clr0, +312:16B clr1,
     // +328:8B rtv, +336:8B dsv, +344:8B heap, +352:16B vbv, +368:16B ibv, +384:96B bars, +480:48B srcLoc, +528:48B dstLoc）
     private nint frameScratch;
-    public D3D12GpuProfiler3D Profiler;
+    public D3D12GpuProfiler3D? Profiler;
 
     public D3D12VolumetricWboit3D(D3D12Device3D device) {
         this.d3d = device;
@@ -134,7 +134,7 @@ public sealed class D3D12VolumetricWboit3D {
     }
 
     // 执行 Froxel 体积光雾（2-Pass Compute）+ 多层 WBOIT 半透明绘制（可任意顺序传入多个 VB/IB）+ 统一合成输出。
-    public bool RenderScene(long[] transparentVbs, int[] transparentVertCounts, long[] transparentIbs, int[] transparentIdxCounts,
+    public bool RenderScene(long[]? transparentVbs, int[]? transparentVertCounts, long[]? transparentIbs, int[]? transparentIdxCounts,
                             int transparentLayerCount, D3D12VolumetricWboitConfig3D cfg, bool copyToReadback) {
         if (!this.ready || cfg == null) { return false; }
         if (copyToReadback && this.EnsureReadbackResource() == (nint)0) { return false; }
@@ -172,7 +172,7 @@ public sealed class D3D12VolumetricWboit3D {
         uint cgy = (uint)((this.height + 7) / 8);
         bool firstFroxel = !this.froxelInit;
 
-        D3D12GpuProfiler3D prof = this.Profiler != null && this.Profiler.IsReady ? this.Profiler : null;
+        D3D12GpuProfiler3D? prof = this.Profiler != null && this.Profiler!.IsReady ? this.Profiler : null;
         if (prof != null) { prof.BeginFrame(); }
         bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
             if (firstFroxel) {

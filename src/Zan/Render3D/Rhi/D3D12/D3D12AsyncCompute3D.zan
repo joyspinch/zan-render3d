@@ -19,9 +19,9 @@ public sealed class D3D12AsyncCompute3D {
     private D3D12Device3D d3d;
     private bool ready;
     private nint computeQueue;
-    private nint[] cmdAllocs;
-    private nint[] cmdLists;
-    private ulong[] slotFenceVals;
+    private nint[]? cmdAllocs;
+    private nint[]? cmdLists;
+    private ulong[] slotFenceVals = new ulong[0];
     private int cursor;
 
     private nint computeFence;
@@ -165,11 +165,11 @@ public sealed class D3D12AsyncCompute3D {
     public void Dispose() {
         if (this.ready) { this.WaitComputeIdle(); }
         if (this.cmdLists != null) {
-            for (int i = 0; i < this.cmdLists.Length; i = i + 1) { D3D12Com.Release(ref this.cmdLists[i]); }
+            for (int i = 0; i < this.cmdLists!.Length; i = i + 1) { D3D12Com.Release(ref this.cmdLists[i]); }
             this.cmdLists = null;
         }
         if (this.cmdAllocs != null) {
-            for (int i = 0; i < this.cmdAllocs.Length; i = i + 1) { D3D12Com.Release(ref this.cmdAllocs[i]); }
+            for (int i = 0; i < this.cmdAllocs!.Length; i = i + 1) { D3D12Com.Release(ref this.cmdAllocs[i]); }
             this.cmdAllocs = null;
         }
         if (this.fenceEvent != (nint)0 && D3D12Com.FnCloseHandle != (nint)0) {

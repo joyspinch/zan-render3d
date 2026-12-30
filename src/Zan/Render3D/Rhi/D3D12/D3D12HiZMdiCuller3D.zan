@@ -350,7 +350,7 @@ public sealed class D3D12HiZMdiCuller3D {
         }
     }
 
-    internal bool PrepareCullCb(float[] viewProjColMajor, float camX, float camY, float camZ,
+    internal bool PrepareCullCb(float[]? viewProjColMajor, float camX, float camY, float camZ,
                                 int totalInstances, bool enableHiZ, float depthBias, bool flipYForVulkanVp) {
         if (!this.ready || viewProjColMajor == null || viewProjColMajor.Length < 16
             || totalInstances <= 0 || totalInstances > this.maxInstCap || this.activeBucketCount <= 0) {

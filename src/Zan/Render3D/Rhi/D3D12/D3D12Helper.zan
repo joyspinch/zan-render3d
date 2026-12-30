@@ -301,7 +301,7 @@ internal static class D3D12Helper {
 
     // vertexLayoutKind: 4 = 48B 标准 4 属性 (POSITION/NORMAL/TEXCOORD/COLOR), 7 = 96B 蒙皮 7 属性, 0 = 无 IA 输入
     public static nint CreateStandardGraphicsPso(nint dev, nint rootSig, nint vsBlob, nint psBlob,
-                                                 int vertexLayoutKind, uint[] rtvFormats, uint dsvFormat,
+                                                 int vertexLayoutKind, uint[]? rtvFormats, uint dsvFormat,
                                                  int depthBias, float slopeScaledBias) {
         if (dev == (nint)0 || rootSig == (nint)0 || vsBlob == (nint)0) { return (nint)0; }
         int attrCount = vertexLayoutKind == 7 ? 7 : (vertexLayoutKind == 4 ? 4 : 0);

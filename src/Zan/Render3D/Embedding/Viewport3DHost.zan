@@ -17,7 +17,7 @@ public sealed class Viewport3DHost {
     public const int ModeSoftware = 2;
 
     IGpuViewport gpu;
-    SoftRaster3D soft;
+    SoftRaster3D? soft;
     RenderScaleController3D scaleCtl;
     public int ClearArgb;
     public bool Opaque;
@@ -99,12 +99,12 @@ public sealed class Viewport3DHost {
         int sh;
         RenderScaleController3D.ScaledSize(w, h, scale, out sw, out sh);
         if (this.soft == null) { this.soft = new SoftRaster3D(); }
-        if (!this.soft.Resize(sw, sh)) { return ModeNone; }
+        if (!this.soft!.Resize(sw, sh)) { return ModeNone; }
         sc.LastScale = sw < w || sh < h ? scale : 1.0f;
-        this.soft.Clear(this.ClearArgb);
+        this.soft!.Clear(this.ClearArgb);
         scene.RenderSoftware(this.soft);
         // 放大在软光栅内并行完成（不依赖后端贴图是否支持缩放）
-        nint bmp = this.soft.PresentScaled(w, h);
+        nint bmp = this.soft!.PresentScaled(w, h);
         if (bmp == 0) { return ModeNone; }
         this.gpu.PresentSoftware(surfaceId, bmp, x, y, w, h);
         this.lastMode = ModeSoftware;
@@ -113,7 +113,7 @@ public sealed class Viewport3DHost {
 
     public void Dispose() {
         if (this.soft != null) {
-            this.soft.Dispose();
+            this.soft!.Dispose();
             this.soft = null;
         }
     }

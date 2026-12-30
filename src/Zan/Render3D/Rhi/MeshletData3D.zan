@@ -6,9 +6,9 @@ using System.Collections.Generic;
 namespace Zan.Render3D.Rhi;
 
 public sealed class MeshletData3D {
-    public List<MeshletDesc3D> Meshlets;
-    public uint[] UniqueVertexIndices;
-    public byte[] LocalPrimitiveIndices;
+    public List<MeshletDesc3D> Meshlets = new List<MeshletDesc3D>();
+    public uint[] UniqueVertexIndices = new uint[0];
+    public byte[] LocalPrimitiveIndices = new byte[0];
     public int SourceVertexCount;
     public int SourceTriangleCount;
 

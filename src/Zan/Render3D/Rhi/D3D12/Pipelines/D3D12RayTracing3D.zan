@@ -57,7 +57,7 @@ public sealed class D3D12RayTracing3D {
     private int readbackRowPitch;
     // 复用 448B 帧暂存区（+0:256B CB, +256:8B heapArr, +264:32B bar, +296:48B srcLoc, +344:48B dstLoc）
     private nint frameScratch;
-    public D3D12GpuProfiler3D Profiler;
+    public D3D12GpuProfiler3D? Profiler;
     public string LastDxrDiag;
 
     public D3D12RayTracing3D(D3D12Device3D device) {
@@ -339,7 +339,7 @@ public sealed class D3D12RayTracing3D {
         uint gx = (uint)((this.width + 7) / 8);
         uint gy = (uint)((this.height + 7) / 8);
 
-        D3D12GpuProfiler3D prof = this.Profiler != null && this.Profiler.IsReady ? this.Profiler : null;
+        D3D12GpuProfiler3D? prof = this.Profiler != null && this.Profiler!.IsReady ? this.Profiler : null;
         if (prof != null) { prof.BeginFrame(); }
         bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
             int pRt = prof != null ? prof.BeginPass(cl, this.usingHardwareDxr ? "Dxr11RayQuery" : "ComputeRayTrace") : -1;

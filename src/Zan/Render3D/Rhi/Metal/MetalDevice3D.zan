@@ -107,7 +107,7 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D, IDisposable {
     internal nint RawCommandQueue { get { return this.cmdQueue; } }
 
     [AlwaysInline]
-    private MtlBufferEntry ResolveBuffer(long bufferHandle) {
+    private MtlBufferEntry? ResolveBuffer(long bufferHandle) {
         if (bufferHandle <= 0L) { return null; }
         if (bufferHandle < (long)FastBufCap) { return this.fastBuffers[(int)bufferHandle]; }
         MtlBufferEntry e;
@@ -116,7 +116,7 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D, IDisposable {
 
     [AlwaysInline]
     internal nint GetBufferObj(long bufferHandle) {
-        MtlBufferEntry e = this.ResolveBuffer(bufferHandle);
+        MtlBufferEntry? e = this.ResolveBuffer(bufferHandle);
         return e != null ? e.BufferObj : (nint)0;
     }
 
@@ -220,7 +220,7 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D, IDisposable {
 #if (MACOS || IOS) && ARM64
         if (!this.ready || srcPtr == (nint)0 || sizeBytes <= 0L) { return false; }
         this.WaitIdle();
-        MtlBufferEntry e = this.ResolveBuffer(bufferHandle);
+        MtlBufferEntry? e = this.ResolveBuffer(bufferHandle);
         if (e == null || !e.Shared) { return false; }
         if (dstOffset < 0L || dstOffset + sizeBytes > e.Size) { return false; }
         nint p = e.MappedPtr != (nint)0 ? e.MappedPtr : NativeMemory.Invoke<nint>(fnSend, e.BufferObj, selContents);
@@ -237,7 +237,7 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D, IDisposable {
     internal nint MappedPointerUnsynced(long bufferHandle) {
 #if (MACOS || IOS) && ARM64
         if (!this.ready) { return (nint)0; }
-        MtlBufferEntry e = this.ResolveBuffer(bufferHandle);
+        MtlBufferEntry? e = this.ResolveBuffer(bufferHandle);
         if (e == null || !e.Shared) { return (nint)0; }
         return e.MappedPtr != (nint)0 ? e.MappedPtr : NativeMemory.Invoke<nint>(fnSend, e.BufferObj, selContents);
 #else
@@ -249,7 +249,7 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D, IDisposable {
 #if (MACOS || IOS) && ARM64
         if (!this.ready || dstPtr == (nint)0 || sizeBytes <= 0L) { return false; }
         this.WaitIdle();
-        MtlBufferEntry e = this.ResolveBuffer(bufferHandle);
+        MtlBufferEntry? e = this.ResolveBuffer(bufferHandle);
         if (e == null || !e.Shared) { return false; }
         if (srcOffset < 0L || srcOffset + sizeBytes > e.Size) { return false; }
         nint p = e.MappedPtr != (nint)0 ? e.MappedPtr : NativeMemory.Invoke<nint>(fnSend, e.BufferObj, selContents);
@@ -264,8 +264,8 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D, IDisposable {
     public bool CopyBuffer(long srcBuffer, long srcOffset, long dstBuffer, long dstOffset, long sizeBytes) {
 #if (MACOS || IOS) && ARM64
         if (!this.ready || sizeBytes <= 0L || srcOffset < 0L || dstOffset < 0L) { return false; }
-        MtlBufferEntry src = this.ResolveBuffer(srcBuffer);
-        MtlBufferEntry dst = this.ResolveBuffer(dstBuffer);
+        MtlBufferEntry? src = this.ResolveBuffer(srcBuffer);
+        MtlBufferEntry? dst = this.ResolveBuffer(dstBuffer);
         if (src == null || dst == null) {
             return false;
         }
@@ -295,7 +295,7 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D, IDisposable {
     }
 
     public void DestroyBuffer(long bufferHandle) {
-        MtlBufferEntry e = this.ResolveBuffer(bufferHandle);
+        MtlBufferEntry? e = this.ResolveBuffer(bufferHandle);
         if (e == null) { return; }
         this.buffers.Remove(bufferHandle);
         if (bufferHandle > 0L && bufferHandle < (long)FastBufCap) { this.fastBuffers[(int)bufferHandle] = null; }

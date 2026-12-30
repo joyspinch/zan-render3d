@@ -37,7 +37,7 @@ namespace Zan.Render3D.Rhi.Universal;
 
 public sealed class UniversalDrawItem3D {
     public long MeshHandle;
-    public float[] ModelColMajor;     // 16 floats，可为 null（默认使用帧级 ModelColMajor）
+    public float[] ModelColMajor = new float[0]; // 16 floats，可为 null（默认使用帧级 ModelColMajor）
     public long TextureHandle;        // 0 = 纯白默认纹理
     public long NormalTextureHandle;  // 0 = 平坦法线
     public long OrmTextureHandle;     // 0 = 中性 ORM

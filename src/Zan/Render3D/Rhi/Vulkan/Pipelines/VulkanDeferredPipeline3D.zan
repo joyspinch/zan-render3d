@@ -20,7 +20,7 @@ using Zan.Render3D.Rhi.Vulkan.Shaders;
 namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 internal sealed class VulkanDeferredScene3D {
-    public float[] ViewProjColMajor;
+    public float[] ViewProjColMajor = new float[0];
     public float CamPosX; public float CamPosY; public float CamPosZ;
     public float CamFwdX; public float CamFwdY; public float CamFwdZ;
     public float CamRightX; public float CamRightY; public float CamRightZ;
@@ -139,8 +139,8 @@ public sealed class VulkanDeferredPipeline3D {
     private ulong gbufRenderPass;
     private ulong gbufFramebuffer;
 
-    private long[] gbufUboBufs;
-    private long[] lightUboBufs;
+    private long[] gbufUboBufs = new long[0];
+    private long[] lightUboBufs = new long[0];
     private long instanceSsbo;
     private long pointLightsSsbo;
     private long readbackBuf;
@@ -150,9 +150,9 @@ public sealed class VulkanDeferredPipeline3D {
     private ulong gbufDsl;
     private ulong lightDsl;
     private ulong descPool;
-    private ulong[] gbufDescSets;
-    private ulong[] gbufGpuDescSets;
-    private ulong[] lightDescSets;
+    private ulong[] gbufDescSets = new ulong[0];
+    private ulong[] gbufGpuDescSets = new ulong[0];
+    private ulong[] lightDescSets = new ulong[0];
 
     private ulong gbufPipeLayout;
     private ulong lightPipeLayout;
@@ -286,12 +286,12 @@ public sealed class VulkanDeferredPipeline3D {
         return post.Execute(this.outImg, this.outView, cfg, copyToReadback, pipelined);
     }
 
-    public bool PresentToSwapchain(VulkanSwapchain3D swapchain) {
+    public bool PresentToSwapchain(VulkanSwapchain3D? swapchain) {
         if (!this.ready || swapchain == null || !swapchain.IsReady) { return false; }
         return swapchain.PresentFromImage(this.outImg, this.width, this.height);
     }
 
-    private bool SubmitDeferredPasses(VulkanGpuCuller3D culler, int slot, int totalInstances,
+    private bool SubmitDeferredPasses(VulkanGpuCuller3D? culler, int slot, int totalInstances,
                                       int indexCount, int directInstanceCount,
                                       ulong vbuf, ulong ibuf, ulong indirectVk,
                                       ulong gbufDs, ulong lightDs, bool copyToReadback, bool pipelined) {
@@ -344,7 +344,7 @@ public sealed class VulkanDeferredPipeline3D {
 
         Action<nint> record = (nint cmd) => {
             if (useIndirect) {
-                culler.RecordCullPass(cmd, slot, totalInstances, indexCount);
+                culler!.RecordCullPass(cmd, slot, totalInstances, indexCount);
             }
             NativeMemory.InvokeVoid(this.vk.FnCmdBeginRenderPass, cmd, rpbi, 0u);
             NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 0u, this.gbufPipeline);

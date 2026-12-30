@@ -30,7 +30,7 @@ public sealed class VulkanTexturePool3D {
     private bool ready;
     private ulong anisoSampler;
     private float activeMaxAnisotropy;
-    private Dictionary<long, VkPooledTexEntry> entries;
+    private Dictionary<long, VkPooledTexEntry>? entries;
     private long nextHandle = 1L;
     private long totalVramBytes;
 
@@ -40,7 +40,7 @@ public sealed class VulkanTexturePool3D {
 
     public bool IsReady { get { return this.ready; } }
     public int Capacity { get { return this.capacity; } }
-    public int TextureCount { get { return this.entries != null ? this.entries.Count : 0; } }
+    public int TextureCount { get { return this.entries != null ? this.entries!.Count : 0; } }
     public long TotalVramBytes { get { return this.totalVramBytes; } }
     public ulong AnisotropicSampler { get { return this.anisoSampler; } }
     public float ActiveMaxAnisotropy { get { return this.activeMaxAnisotropy; } }
@@ -78,18 +78,18 @@ public sealed class VulkanTexturePool3D {
     }
 
     public long UploadRgba8WithMipmaps(int width, int height, byte[] rgbaBytes) {
-        GpuTextureData3D data = GpuTextureData3D.GenerateRgba8MipChain(width, height, rgbaBytes);
+        GpuTextureData3D? data = GpuTextureData3D.GenerateRgba8MipChain(width, height, rgbaBytes);
         return data != null ? this.UploadTexture(data) : 0L;
     }
 
     public long UploadDds(byte[] ddsBytes) {
-        GpuTextureData3D data = GpuTextureData3D.ParseDds(ddsBytes);
+        GpuTextureData3D? data = GpuTextureData3D.ParseDds(ddsBytes);
         return data != null ? this.UploadTexture(data) : 0L;
     }
 
     public long UploadTexture(GpuTextureData3D tex) {
         if (!this.ready || tex == null || tex.RawBytes == null || tex.Mips == null || tex.MipCount <= 0) { return 0L; }
-        if (this.entries.Count >= this.capacity) { return 0L; }
+        if (this.entries!.Count >= this.capacity) { return 0L; }
         if (GpuTextureData3D.IsBlockCompressed(tex.Format) && !this.vk.SupportsTextureCompressionBc) { return 0L; }
 
         int mips = tex.MipCount;
@@ -189,34 +189,34 @@ public sealed class VulkanTexturePool3D {
     }
 
     public ulong GetVkImage(long handle) {
-        VkPooledTexEntry e = null;
-        return (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) ? e.Image : 0UL;
+        VkPooledTexEntry e;
+        return (this.entries != null && this.entries!.TryGetValue(handle, out e) && e != null) ? e.Image : 0UL;
     }
 
     public ulong GetVkImageView(long handle) {
-        VkPooledTexEntry e = null;
-        return (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) ? e.ImageView : 0UL;
+        VkPooledTexEntry e;
+        return (this.entries != null && this.entries!.TryGetValue(handle, out e) && e != null) ? e.ImageView : 0UL;
     }
 
     public int GetMipCount(long handle) {
-        VkPooledTexEntry e = null;
-        return (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) ? e.MipCount : 0;
+        VkPooledTexEntry e;
+        return (this.entries != null && this.entries!.TryGetValue(handle, out e) && e != null) ? e.MipCount : 0;
     }
 
     public long GetVramBytes(long handle) {
-        VkPooledTexEntry e = null;
-        return (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) ? e.VramBytes : 0L;
+        VkPooledTexEntry e;
+        return (this.entries != null && this.entries!.TryGetValue(handle, out e) && e != null) ? e.VramBytes : 0L;
     }
 
     public GpuTextureFormat3D GetFormat(long handle) {
-        VkPooledTexEntry e = null;
-        return (this.entries != null && this.entries.TryGetValue(handle, out e) && e != null) ? e.Format : GpuTextureFormat3D.Rgba8Unorm;
+        VkPooledTexEntry e;
+        return (this.entries != null && this.entries!.TryGetValue(handle, out e) && e != null) ? e.Format : GpuTextureFormat3D.Rgba8Unorm;
     }
 
     public void DestroyTexture(long handle) {
-        VkPooledTexEntry e = null;
-        if (this.entries == null || !this.entries.TryGetValue(handle, out e) || e == null) { return; }
-        this.entries.Remove(handle);
+        VkPooledTexEntry e;
+        if (this.entries == null || !this.entries!.TryGetValue(handle, out e) || e == null) { return; }
+        this.entries!.Remove(handle);
         if (this.vk != null && this.vk.IsReady) {
             this.vk.WaitIdle();
             this.vk.DestroyImageTriple(ref e.Image, ref e.Memory, ref e.ImageView);
@@ -233,7 +233,7 @@ public sealed class VulkanTexturePool3D {
                     if (e != null) { this.vk.DestroyImageTriple(ref e.Image, ref e.Memory, ref e.ImageView); }
                 }
             }
-            this.entries.Clear();
+            this.entries!.Clear();
             this.entries = null;
         }
         if (this.vk != null) { this.vk.DestroySampler(ref this.anisoSampler); }

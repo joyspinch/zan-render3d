@@ -111,10 +111,10 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
     private ulong depthSrvGpu;
     private nint shadowTex;
     private ulong shadowSrvGpu;
-    private float[] lightVpScratch;
+    private float[] lightVpScratch = new float[0];
     private RasterInstanceBuffer3D firstInstances = new RasterInstanceBuffer3D();
     private List<RasterInstanceBuffer3D> extraInstances = new List<RasterInstanceBuffer3D>();
-    private RasterInstanceBuffer3D directInstSlot;
+    private RasterInstanceBuffer3D? directInstSlot;
     private long batchSerial;
     private int extraUsed;
     private long frameCbBuf;
@@ -122,7 +122,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
 
     private Dictionary<long, D3D12TexEntry> textures;
     private D3D12TexEntry[] fastTex;
-    private bool[] slotUsed;
+    private bool[] slotUsed = new bool[0];
     private long nextTexHandle = 1L;
     private long whiteTexHandle;
     private ulong whiteSrvGpu;
@@ -334,7 +334,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
             D3D12TexEntry fast = this.fastTex[(int)h];
             if (fast != null) { return fast.GpuDescriptor; }
         }
-        D3D12TexEntry te = null;
+        D3D12TexEntry te;
         if (this.textures != null && this.textures.TryGetValue(h, out te) && te != null) {
             return te.GpuDescriptor;
         }
@@ -350,7 +350,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
             D3D12TexEntry fast = this.fastTex[(int)h];
             if (fast != null) { return fast.GpuDescriptor; }
         }
-        D3D12TexEntry te = null;
+        D3D12TexEntry te;
         if (this.textures != null && this.textures.TryGetValue(h, out te) && te != null) {
             return te.GpuDescriptor;
         }
@@ -450,14 +450,14 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         nint rbRes = copyToReadback ? this.EnsureReadbackResource() : (nint)0;
         if (copyToReadback && rbRes == (nint)0) { return false; }
 
-        D3D12RasterLighting3D firstLit = null;
-        D3D12RasterLighting3D shadowLit = null;
+        D3D12RasterLighting3D? firstLit = null;
+        D3D12RasterLighting3D? shadowLit = null;
         if (drawCount > 0) {
             for (int i = 0; i < drawCount; i = i + 1) {
                 D3D12DrawItem3D it = items[i];
                 if (it != null && it.Lighting != null) {
                     if (firstLit == null) { firstLit = it.Lighting; }
-                    if (shadowLit == null && it.Lighting.ShadowsEnabled) { shadowLit = it.Lighting; }
+                    if (shadowLit == null && it.Lighting!.ShadowsEnabled) { shadowLit = it.Lighting; }
                 }
             }
             if (this.lightVpScratch == null) { this.lightVpScratch = new float[16]; }
@@ -675,7 +675,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         return ok;
     }
 
-    private bool UploadFrameCbFromLighting(D3D12RasterLighting3D l, float[] lightVp16, bool shadowsOn, out ulong frameCbGpu) {
+    private bool UploadFrameCbFromLighting(D3D12RasterLighting3D? l, float[] lightVp16, bool shadowsOn, out ulong frameCbGpu) {
         frameCbGpu = this.d3d.GetGpuVirtualAddress(this.frameCbBuf);
         if (frameCbGpu == 0UL) { return false; }
         nint p = this.d3d.MappedUploadPointer(this.frameCbBuf, FrameCbBytes);
@@ -687,7 +687,7 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
         try {
             NativeMemory.Fill(p, 0, FrameCbBytes);
             if (l != null) {
-                if (l.ViewProjColMajor != null && l.ViewProjColMajor.Length >= 16) {
+                if (l.ViewProjColMajor != null && l.ViewProjColMajor!.Length >= 16) {
                     NativeMemory.Copy(p, (nint)l.ViewProjColMajor, 64);
                 }
                 if (lightVp16 != null && lightVp16.Length >= 16) {
@@ -772,9 +772,9 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
                                     int[] instStarts, int[] instCounts, int batchCount,
                                     float clearR, float clearG, float clearB, bool copyToReadback, float clearA = 1.0f) {
         if (!this.ready || frameUniforms224 == (nint)0) { return false; }
-        RasterInstanceBuffer3D slot = this.directInstSlot != null ? this.directInstSlot : this.firstInstances;
+        RasterInstanceBuffer3D? slot = this.directInstSlot != null ? this.directInstSlot : this.firstInstances;
         long[] instBufs = new long[batchCount > 0 ? batchCount : 1];
-        for (int i = 0; i < batchCount; i = i + 1) { instBufs[i] = slot.Handle; }
+        for (int i = 0; i < batchCount; i = i + 1) { instBufs[i] = slot!.Handle; }
         return this.RenderRetainedBatches(frameUniforms224, instBufs, instStarts, vertexBufs, vertexCounts,
                                           indexBufs, indexCounts, texHandles, normTexHandles, ormTexHandles,
                                           instCounts, batchCount, clearR, clearG, clearB, copyToReadback, clearA);
@@ -1810,15 +1810,15 @@ public sealed class D3D12RasterPipeline3D : IDisposable {
             this.width, this.height, this.readbackRowPitch);
     }
 
-    private static void WriteInstance(nint p, D3D12RasterLighting3D l) {
-        if (l.ModelColMajor != null && l.ModelColMajor.Length >= 16) {
-            NativeMemory.Copy(p, (nint)l.ModelColMajor, 64);
+    private static void WriteInstance(nint p, D3D12RasterLighting3D? l) {
+        if (l!.ModelColMajor != null && l!.ModelColMajor.Length >= 16) {
+            NativeMemory.Copy(p, (nint)l!.ModelColMajor, 64);
         } else { NativeMemory.Fill(p, 0, 64); }
-        NativeMemory.At<float>(p, 16L) = l.AlbedoR;     NativeMemory.At<float>(p, 17L) = l.AlbedoG;
-        NativeMemory.At<float>(p, 18L) = l.AlbedoB;     NativeMemory.At<float>(p, 19L) = l.Roughness;
-        NativeMemory.At<float>(p, 20L) = l.Metallic;    NativeMemory.At<float>(p, 21L) = l.Exposure;
-        NativeMemory.At<float>(p, 22L) = l.NormalScale; NativeMemory.At<float>(p, 23L) = l.AoStrength;
-        NativeMemory.At<float>(p, 24L) = l.AlphaCutoff; NativeMemory.At<float>(p, 25L) = 0.0f;
+        NativeMemory.At<float>(p, 16L) = l!.AlbedoR;     NativeMemory.At<float>(p, 17L) = l!.AlbedoG;
+        NativeMemory.At<float>(p, 18L) = l!.AlbedoB;     NativeMemory.At<float>(p, 19L) = l!.Roughness;
+        NativeMemory.At<float>(p, 20L) = l!.Metallic;    NativeMemory.At<float>(p, 21L) = l!.Exposure;
+        NativeMemory.At<float>(p, 22L) = l!.NormalScale; NativeMemory.At<float>(p, 23L) = l!.AoStrength;
+        NativeMemory.At<float>(p, 24L) = l!.AlphaCutoff; NativeMemory.At<float>(p, 25L) = 0.0f;
         NativeMemory.At<float>(p, 26L) = 0.0f;          NativeMemory.At<float>(p, 27L) = 0.0f;
     }
 

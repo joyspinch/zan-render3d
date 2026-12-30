@@ -73,7 +73,7 @@ public sealed class D3D12DeferredPipeline3D {
     // 复用 640B 帧暂存区（+0:256B CB, +256:16B vbv, +272:16B ibv, +288:24B vp, +312:16B sc,
     // +328:16B zeroClear, +344:8B rtv, +352:8B dsv, +360:8B heap, +368:48B dstLoc, +416:48B srcLoc, +464:96B bars）
     private nint frameScratch;
-    public D3D12GpuProfiler3D Profiler;
+    public D3D12GpuProfiler3D? Profiler;
 
     public D3D12DeferredPipeline3D(D3D12Device3D device) {
         this.d3d = device;
@@ -170,7 +170,7 @@ public sealed class D3D12DeferredPipeline3D {
 
     // 单次提交完成 Pass 1（3-MRT 硬件实例化 G-Buffer）+ Pass 2（16×16 分块 1,024 动态点光源 + 天空 IBL Compute）。
     public bool RenderDeferred(long vertexBuf, int vertexCount, long indexBuf, int indexCount,
-                               int instanceCount, D3D12DeferredScene3D scene, bool copyToReadback) {
+                               int instanceCount, D3D12DeferredScene3D? scene, bool copyToReadback) {
         return this.RenderDeferredCore(null, vertexBuf, vertexCount, indexBuf, indexCount, instanceCount, null, scene, copyToReadback);
     }
 
@@ -184,8 +184,8 @@ public sealed class D3D12DeferredPipeline3D {
         return this.RenderDeferredCore(culler, vertexBuf, vertexCount, indexBuf, indexCount, totalInstances, vpCull, scene, copyToReadback);
     }
 
-    private bool RenderDeferredCore(D3D12GpuCuller3D culler, long vertexBuf, int vertexCount, long indexBuf, int indexCount,
-                                    int instanceCount, float[] cullVp, D3D12DeferredScene3D scene, bool copyToReadback) {
+    private bool RenderDeferredCore(D3D12GpuCuller3D? culler, long vertexBuf, int vertexCount, long indexBuf, int indexCount,
+                                    int instanceCount, float[]? cullVp, D3D12DeferredScene3D? scene, bool copyToReadback) {
         bool useIndirect = culler != null;
         if (!this.ready || scene == null || vertexCount <= 0 || indexCount <= 0 || instanceCount <= 0) {
             return false;
@@ -194,9 +194,9 @@ public sealed class D3D12DeferredPipeline3D {
         nint vbRes = this.d3d.GetResourcePtr(vertexBuf);
         nint ibRes = this.d3d.GetResourcePtr(indexBuf);
         nint cbRes = this.d3d.GetResourcePtr(this.cbBuf);
-        nint instRes = useIndirect ? culler.VisibleInstancesResource : this.d3d.GetResourcePtr(this.instanceBuf);
-        nint indRes = useIndirect ? culler.IndirectArgsResource : (nint)0;
-        nint cmdSig = useIndirect ? culler.DrawIndexedCommandSignature : (nint)0;
+        nint instRes = useIndirect ? culler!.VisibleInstancesResource : this.d3d.GetResourcePtr(this.instanceBuf);
+        nint indRes = useIndirect ? culler!.IndirectArgsResource : (nint)0;
+        nint cmdSig = useIndirect ? culler!.DrawIndexedCommandSignature : (nint)0;
         nint lgtRes = this.d3d.GetResourcePtr(this.lightsBuf);
         if (vbRes == (nint)0 || ibRes == (nint)0 || cbRes == (nint)0 || instRes == (nint)0 || lgtRes == (nint)0) {
             return false;
@@ -204,7 +204,7 @@ public sealed class D3D12DeferredPipeline3D {
         if (copyToReadback && this.EnsureReadbackResource() == (nint)0) { return false; }
         if (useIndirect && (indRes == (nint)0 || cmdSig == (nint)0)) { return false; }
         if (!this.UploadSceneCb(scene)) { return false; }
-        if (useIndirect && !culler.PrepareCullForCommandList(cullVp, instanceCount, indexCount)) { return false; }
+        if (useIndirect && !culler!.PrepareCullForCommandList(cullVp, instanceCount, indexCount)) { return false; }
 
         ulong vbGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(vbRes, 11), vbRes);
         ulong ibGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(ibRes, 11), ibRes);
@@ -238,12 +238,12 @@ public sealed class D3D12DeferredPipeline3D {
         uint gy = (uint)((this.height + 15) / 16);
         ulong gGbTable = this.heapGpuBase + 0UL * (ulong)this.heapInc;
         ulong gOutUav  = this.heapGpuBase + 3UL * (ulong)this.heapInc;
-        D3D12GpuProfiler3D prof = this.Profiler != null && this.Profiler.IsReady ? this.Profiler : null;
+        D3D12GpuProfiler3D? prof = this.Profiler != null && this.Profiler!.IsReady ? this.Profiler : null;
         if (prof != null) { prof.BeginFrame(); }
 
         bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
             if (useIndirect) {
-                culler.RecordCullPass(cl, bars, instanceCount);
+                culler!.RecordCullPass(cl, bars, instanceCount);
                 D3D12Helper.WriteTransition(bars + (nint)0,  instRes, StateUnorderedAccess, StateNonPixelShaderResource);
                 D3D12Helper.WriteTransition(bars + (nint)32, indRes,  StateUnorderedAccess, StateIndirectArgument);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 2u, bars);

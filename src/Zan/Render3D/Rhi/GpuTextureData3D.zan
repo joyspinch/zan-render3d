@@ -18,7 +18,7 @@ public sealed class GpuTextureData3D {
     public int Height;
     public int MipCount;
     public GpuTextureFormat3D Format;
-    public byte[] RawBytes;
+    public byte[] RawBytes = new byte[0];
     public List<GpuTextureMip3D> Mips;
 
     public GpuTextureData3D() {
@@ -79,7 +79,7 @@ public sealed class GpuTextureData3D {
     }
 
     // 解析标准 Microsoft DDS（兼容传统 DXT1/DXT5/ATI2 FourCC 与 DX10 扩展头 BC7/BC5/RGBA8 及完整 Mip 链）。
-    public static GpuTextureData3D ParseDds(byte[] dds) {
+    public static GpuTextureData3D? ParseDds(byte[] dds) {
         if (dds == null || dds.Length < 128) { return null; }
         if (ReadU32(dds, 0) != DdsMagic) { return null; }
         if (ReadU32(dds, 4) != 124u) { return null; }
@@ -158,7 +158,7 @@ public sealed class GpuTextureData3D {
     }
 
     // 构造带 DX10 扩展头的标准 DDS 字节流（支持 BC1/BC3/BC5/BC7/RGBA8 与多级 Mip）。
-    public static byte[] BuildDds(GpuTextureFormat3D fmt, int width, int height, int mipCount, byte[] payload) {
+    public static byte[]? BuildDds(GpuTextureFormat3D fmt, int width, int height, int mipCount, byte[] payload) {
         if (width <= 0 || height <= 0 || payload == null) { return null; }
         int mips = mipCount > 0 ? mipCount : 1;
         byte[] buf = new byte[148 + payload.Length];
@@ -186,7 +186,7 @@ public sealed class GpuTextureData3D {
     }
 
     // 为 RGBA8 贴图自动生成完整 2×2 盒式滤波 Mipmap 金字塔（100% 跨平台，供 D3D12/Vulkan 一次性上传全部 Mip）。
-    public static GpuTextureData3D GenerateRgba8MipChain(int width, int height, byte[] baseRgba) {
+    public static GpuTextureData3D? GenerateRgba8MipChain(int width, int height, byte[] baseRgba) {
         if (width <= 0 || height <= 0 || baseRgba == null || baseRgba.Length < width * height * 4) { return null; }
         int mipCnt = ComputeMaxMipCount(width, height);
         int totalBytes = 0;

@@ -23,5 +23,5 @@ public sealed class D3D12DrawItem3D {
     public long TextureHandle;       // 0 = 内置 1x1 纯白纹理
     public long NormalTextureHandle; // 0 = 内置 1x1 平坦法线 (128,128,255,255)
     public long OrmTextureHandle;    // 0 = 内置 1x1 中性 ORM (1,1,1)
-    public D3D12RasterLighting3D Lighting;
+    public D3D12RasterLighting3D? Lighting;
 }

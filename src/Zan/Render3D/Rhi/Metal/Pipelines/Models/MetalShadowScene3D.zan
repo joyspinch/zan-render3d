@@ -17,7 +17,7 @@ using Zan.Render3D.Rhi.Metal;
 namespace Zan.Render3D.Rhi.Metal.Pipelines;
 
 public sealed class MetalShadowScene3D {
-    public float[] ViewProjColMajor;      // 16 floats
+    public float[]? ViewProjColMajor; // 16 floats
     public float[] LightViewProjColMajor; // 16 floats
     public float LightDirX; public float LightDirY; public float LightDirZ;
     public float ShadowBias;

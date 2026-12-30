@@ -72,7 +72,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     private nint regionScratch;
     private nint cullSizeScratch;
     private nint cullParamsScratch;
-    private float[] lightVpScratch;
+    private float[] lightVpScratch = new float[0];
     private long hizBuf;
     // 实例缓冲帧环：GPU 读第 N 帧时 CPU 已在写第 N+1 帧，各用各的槽；槽复用前只等它自己的那一帧。
     private const int CbRing = 3;
@@ -80,24 +80,24 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     private const int HizWidth = 256;
     private const int HizHeight = 128;
     private const long HizTotalFloats = 43691L;
-    private RasterInstanceBuffer3D[] cbRing;
-    private long[] cullArgsRing;
-    private int[] cullArgsCap;
-    private long[] cullVisRing;
-    private int[] cullVisCap;
-    private long[] cullResetMetaRing;
-    private int[] cullResetMetaCap;
-    private long[] worldMeshDescRing;
-    private int[] worldMeshDescCap;
-    private nint[] worldIcbRing;
-    private long[] worldIcbArgBufRing;
-    private long[] fragTexArgBufRing;
-    private int[] worldIcbCap;
+    private RasterInstanceBuffer3D[] cbRing = new RasterInstanceBuffer3D[0];
+    private long[] cullArgsRing = new long[0];
+    private int[] cullArgsCap = new int[0];
+    private long[] cullVisRing = new long[0];
+    private int[] cullVisCap = new int[0];
+    private long[] cullResetMetaRing = new long[0];
+    private int[] cullResetMetaCap = new int[0];
+    private long[] worldMeshDescRing = new long[0];
+    private int[] worldMeshDescCap = new int[0];
+    private nint[] worldIcbRing = new nint[0];
+    private long[] worldIcbArgBufRing = new long[0];
+    private long[] fragTexArgBufRing = new long[0];
+    private int[] worldIcbCap = new int[0];
     private int lastGpuCullSlot = -1;
     private int lastGpuCullBatches;
     private bool lastGpuCullHadShadow;
     private bool lastWorldUsedIcb;
-    private nint[] cbFence;
+    private nint[] cbFence = new nint[0];
     private int cbIdx;
     private long readbackBuf;
 
@@ -1339,7 +1339,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
             nint fast = this.fastTexObjs[(int)h];
             if (fast != (nint)0) { return fast; }
         }
-        MetalTexEntry te = null;
+        MetalTexEntry te;
         if (this.textures != null && this.textures.TryGetValue(h, out te) && te != null) { return te.TexObj; }
         if (fallbackHandle > 0L && fallbackHandle < (long)FastTexCap) {
             nint fastF = this.fastTexObjs[(int)fallbackHandle];
@@ -1350,30 +1350,30 @@ public sealed class MetalRasterPipeline3D : IDisposable {
     }
 
     [AlwaysInline]
-    private static void WriteInstance(nint p, MetalRasterLighting3D l) {
-        if (l.ModelColMajor != null && l.ModelColMajor.Length >= 16) {
-            NativeMemory.Copy(p, (nint)l.ModelColMajor, 64);
+    private static void WriteInstance(nint p, MetalRasterLighting3D? l) {
+        if (l!.ModelColMajor != null && l!.ModelColMajor.Length >= 16) {
+            NativeMemory.Copy(p, (nint)l!.ModelColMajor, 64);
         } else {
             NativeMemory.Fill(p, 0, 64);
         }
-        NativeMemory.At<float>(p, 16L) = l.AlbedoR;
-        NativeMemory.At<float>(p, 17L) = l.AlbedoG;
-        NativeMemory.At<float>(p, 18L) = l.AlbedoB;
-        NativeMemory.At<float>(p, 19L) = l.Roughness;
-        NativeMemory.At<float>(p, 20L) = l.Metallic;
-        NativeMemory.At<float>(p, 21L) = l.Exposure;
-        NativeMemory.At<float>(p, 22L) = l.NormalScale;
-        NativeMemory.At<float>(p, 23L) = l.AoStrength;
-        NativeMemory.At<float>(p, 24L) = l.AlphaCutoff;
+        NativeMemory.At<float>(p, 16L) = l!.AlbedoR;
+        NativeMemory.At<float>(p, 17L) = l!.AlbedoG;
+        NativeMemory.At<float>(p, 18L) = l!.AlbedoB;
+        NativeMemory.At<float>(p, 19L) = l!.Roughness;
+        NativeMemory.At<float>(p, 20L) = l!.Metallic;
+        NativeMemory.At<float>(p, 21L) = l!.Exposure;
+        NativeMemory.At<float>(p, 22L) = l!.NormalScale;
+        NativeMemory.At<float>(p, 23L) = l!.AoStrength;
+        NativeMemory.At<float>(p, 24L) = l!.AlphaCutoff;
         NativeMemory.At<float>(p, 25L) = 0.0f;
         NativeMemory.At<float>(p, 26L) = 0.0f;
         NativeMemory.At<float>(p, 27L) = 0.0f;
     }
 
     // 构造带纹素对齐防抖的右手正交方向光视图投影矩阵（列主序，Metal [0,1] 深度）。
-    public static void BuildDirectionalShadowViewProjColMajor(MetalRasterLighting3D l, float[] outMat16) {
+    public static void BuildDirectionalShadowViewProjColMajor(MetalRasterLighting3D? l, float[] outMat16) {
         if (outMat16 == null || outMat16.Length < 16) { return; }
-        float lx = l.LightDirX; float ly = l.LightDirY; float lz = l.LightDirZ;
+        float lx = l!.LightDirX; float ly = l!.LightDirY; float lz = l!.LightDirZ;
         float ll = (float)Math.Sqrt((double)(lx * lx + ly * ly + lz * lz));
         if (ll < 1e-5f) { lx = 0.35f; ly = 0.80f; lz = 0.48f; ll = (float)Math.Sqrt((double)(lx * lx + ly * ly + lz * lz)); }
         lx = lx / ll; ly = ly / ll; lz = lz / ll;
@@ -1391,9 +1391,9 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         float uy = rz * fx - rx * fz;
         float uz = rx * fy - ry * fx;
 
-        float halfExt = l.ShadowHalfExtent > 1.0f ? l.ShadowHalfExtent : 28.0f;
+        float halfExt = l!.ShadowHalfExtent > 1.0f ? l!.ShadowHalfExtent : 28.0f;
         float texelWorld = (halfExt * 2.0f) / (float)ShadowMapSize;
-        float cx = l.ShadowCenterX; float cy = l.ShadowCenterY; float cz = l.ShadowCenterZ;
+        float cx = l!.ShadowCenterX; float cy = l!.ShadowCenterY; float cz = l!.ShadowCenterZ;
         // 纹素网格对齐：消除相机移动时的阴影边缘闪烁。
         float pr = rx * cx + ry * cy + rz * cz;
         float pu = ux * cx + uy * cy + uz * cz;
@@ -1421,47 +1421,47 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         outMat16[3]  = 0.0f;         outMat16[7]  = 0.0f;         outMat16[11] = 0.0f;         outMat16[15] = 1.0f;
     }
 
-    private void WriteFrameUniforms(nint p, MetalRasterLighting3D l) {
-        if (l.ViewProjColMajor != null && l.ViewProjColMajor.Length >= 16) {
-            NativeMemory.Copy(p, (nint)l.ViewProjColMajor, 64);
+    private void WriteFrameUniforms(nint p, MetalRasterLighting3D? l) {
+        if (l!.ViewProjColMajor != null && l!.ViewProjColMajor!.Length >= 16) {
+            NativeMemory.Copy(p, (nint)l!.ViewProjColMajor, 64);
         } else {
             NativeMemory.Fill(p, 0, 64);
         }
         if (this.lightVpScratch == null) { this.lightVpScratch = new float[16]; }
-        if (l.ShadowsEnabled) {
+        if (l!.ShadowsEnabled) {
             BuildDirectionalShadowViewProjColMajor(l, this.lightVpScratch);
             NativeMemory.Copy(p + (nint)64, (nint)this.lightVpScratch, 64);
         } else {
             NativeMemory.Fill(p + (nint)64, 0, 64);
         }
-        NativeMemory.At<float>(p, 32L) = l.LightDirX;
-        NativeMemory.At<float>(p, 33L) = l.LightDirY;
-        NativeMemory.At<float>(p, 34L) = l.LightDirZ;
-        NativeMemory.At<float>(p, 35L) = l.FlipYForVulkanViewProj ? 1.0f : 0.0f;
-        NativeMemory.At<float>(p, 36L) = l.CamPosX;
-        NativeMemory.At<float>(p, 37L) = l.CamPosY;
-        NativeMemory.At<float>(p, 38L) = l.CamPosZ;
-        NativeMemory.At<float>(p, 39L) = l.WeatherStrength;
-        NativeMemory.At<float>(p, 40L) = l.LightR;
-        NativeMemory.At<float>(p, 41L) = l.LightG;
-        NativeMemory.At<float>(p, 42L) = l.LightB;
-        NativeMemory.At<float>(p, 43L) = l.Ambient;
-        NativeMemory.At<float>(p, 44L) = l.HemiSkyR;
-        NativeMemory.At<float>(p, 45L) = l.HemiSkyG;
-        NativeMemory.At<float>(p, 46L) = l.HemiSkyB;
-        NativeMemory.At<float>(p, 47L) = l.HemiEnabled ? 1.0f : 0.0f;
-        NativeMemory.At<float>(p, 48L) = l.HemiGroundR;
-        NativeMemory.At<float>(p, 49L) = l.HemiGroundG;
-        NativeMemory.At<float>(p, 50L) = l.HemiGroundB;
+        NativeMemory.At<float>(p, 32L) = l!.LightDirX;
+        NativeMemory.At<float>(p, 33L) = l!.LightDirY;
+        NativeMemory.At<float>(p, 34L) = l!.LightDirZ;
+        NativeMemory.At<float>(p, 35L) = l!.FlipYForVulkanViewProj ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 36L) = l!.CamPosX;
+        NativeMemory.At<float>(p, 37L) = l!.CamPosY;
+        NativeMemory.At<float>(p, 38L) = l!.CamPosZ;
+        NativeMemory.At<float>(p, 39L) = l!.WeatherStrength;
+        NativeMemory.At<float>(p, 40L) = l!.LightR;
+        NativeMemory.At<float>(p, 41L) = l!.LightG;
+        NativeMemory.At<float>(p, 42L) = l!.LightB;
+        NativeMemory.At<float>(p, 43L) = l!.Ambient;
+        NativeMemory.At<float>(p, 44L) = l!.HemiSkyR;
+        NativeMemory.At<float>(p, 45L) = l!.HemiSkyG;
+        NativeMemory.At<float>(p, 46L) = l!.HemiSkyB;
+        NativeMemory.At<float>(p, 47L) = l!.HemiEnabled ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 48L) = l!.HemiGroundR;
+        NativeMemory.At<float>(p, 49L) = l!.HemiGroundG;
+        NativeMemory.At<float>(p, 50L) = l!.HemiGroundB;
         NativeMemory.At<float>(p, 51L) = 0.0f;
-        NativeMemory.At<float>(p, 52L) = l.ShadowsEnabled ? 1.0f : 0.0f;
-        NativeMemory.At<float>(p, 53L) = l.ShadowStrength;
+        NativeMemory.At<float>(p, 52L) = l!.ShadowsEnabled ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 53L) = l!.ShadowStrength;
         NativeMemory.At<float>(p, 54L) = 1.0f / (float)ShadowMapSize;
         NativeMemory.At<float>(p, 55L) = 0.0014f;
     }
 
     [AlwaysInline]
-    private static bool SameFrameUniforms(MetalRasterLighting3D a, MetalRasterLighting3D b) {
+    private static bool SameFrameUniforms(MetalRasterLighting3D? a, MetalRasterLighting3D? b) {
         if ((object)a == (object)b) { return true; }
         if (a == null || b == null) { return false; }
         if (a.FlipYForVulkanViewProj != b.FlipYForVulkanViewProj ||
@@ -1476,8 +1476,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
             a.ShadowCenterY != b.ShadowCenterY || a.ShadowCenterZ != b.ShadowCenterZ) {
             return false;
         }
-        float[] va = a.ViewProjColMajor;
-        float[] vb = b.ViewProjColMajor;
+        float[]? va = a.ViewProjColMajor;
+        float[]? vb = b.ViewProjColMajor;
         if ((object)va == (object)vb) { return true; }
         bool vaOk = va != null && va.Length >= 16;
         bool vbOk = vb != null && vb.Length >= 16;
@@ -1507,7 +1507,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         return this.RenderFrame(items, null, clearR, clearG, clearB, clearA);
     }
 
-    public bool RenderFrame(List<MetalDrawItem3D> items, MetalRasterLighting3D sharedFrameLighting, float clearR, float clearG, float clearB, float clearA = 1.0f) {
+    public bool RenderFrame(List<MetalDrawItem3D> items, MetalRasterLighting3D? sharedFrameLighting, float clearR, float clearG, float clearB, float clearA = 1.0f) {
 #if (MACOS || IOS) && ARM64
         if (!this.ready || items == null) { return false; }
         int slot = this.cbIdx;
@@ -1519,7 +1519,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         nint cbPtr = this.mtl.MappedPointerUnsynced(cbHandle);
         if (cbObj == (nint)0 || cbPtr == (nint)0) { return false; }
 
-        MetalRasterLighting3D shadowLit = (sharedFrameLighting != null && sharedFrameLighting.ShadowsEnabled) ? sharedFrameLighting : null;
+        MetalRasterLighting3D? shadowLit = (sharedFrameLighting != null && sharedFrameLighting.ShadowsEnabled) ? sharedFrameLighting : null;
         if (sharedFrameLighting != null) {
             for (int i = 0; i < drawCount; i = i + 1) {
                 MetalDrawItem3D it = items[i];
@@ -1531,8 +1531,8 @@ public sealed class MetalRasterPipeline3D : IDisposable {
             for (int i = 0; i < drawCount; i = i + 1) {
                 MetalDrawItem3D it = items[i];
                 if (it != null && it.Lighting != null) {
-                    WriteInstance(cbPtr + (nint)((long)i * InstanceStrideBytes), it.Lighting);
-                    if (shadowLit == null && it.Lighting.ShadowsEnabled) { shadowLit = it.Lighting; }
+                    WriteInstance(cbPtr + (nint)((long)i * InstanceStrideBytes), it.Lighting!);
+                    if (shadowLit == null && it.Lighting!.ShadowsEnabled) { shadowLit = it.Lighting; }
                 }
             }
         }
@@ -1558,7 +1558,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                     bool sCbBound = false;
                     for (int i = 0; i < drawCount; i = i + 1) {
                         MetalDrawItem3D it = items[i];
-                        if (it == null || it.Lighting == null || it.Lighting.AlphaCutoff > 0.001f || it.Lighting.Roughness < -1.5f || it.VertexCount <= 0 || it.IndexCount <= 0) { continue; }
+                        if (it == null || it.Lighting == null || it.Lighting!.AlphaCutoff > 0.001f || it.Lighting!.Roughness < -1.5f || it.VertexCount <= 0 || it.IndexCount <= 0) { continue; }
                         nint vbObj = this.mtl.GetBufferObj(it.VertexBuffer);
                         nint ibObj = this.mtl.GetBufferObj(it.IndexBuffer);
                         if (vbObj == (nint)0 || ibObj == (nint)0) { continue; }
@@ -1576,7 +1576,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                         int end = i + 1;
                         while (end < drawCount) {
                             MetalDrawItem3D next = items[end];
-                            if (next == null || next.Lighting == null || next.Lighting.AlphaCutoff > 0.001f || next.Lighting.Roughness < -1.5f ||
+                            if (next == null || next.Lighting == null || next.Lighting!.AlphaCutoff > 0.001f || next.Lighting!.Roughness < -1.5f ||
                                 next.VertexBuffer != it.VertexBuffer || next.VertexCount != it.VertexCount ||
                                 next.IndexBuffer != it.IndexBuffer || next.IndexCount != it.IndexCount) { break; }
                             end++;
@@ -1605,7 +1605,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                 nint lastVb = (nint)0;
                 bool cbBound = false;
                 bool frameBound = false;
-                MetalRasterLighting3D lastFrameLit = null;
+                MetalRasterLighting3D? lastFrameLit = null;
                 if (sharedFrameLighting != null) {
                     this.WriteFrameUniforms(frameScratch, sharedFrameLighting);
                     NativeMemory.InvokeVoid(fnSend, enc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
@@ -1619,7 +1619,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                     nint vbObj = this.mtl.GetBufferObj(it.VertexBuffer);
                     nint ibObj = this.mtl.GetBufferObj(it.IndexBuffer);
                     if (vbObj == (nint)0 || ibObj == (nint)0) { continue; }
-                    nint wantPso = (forceBlend || it.Lighting.AlphaCutoff > 0.001f) ? this.pso : this.opaquePso;
+                    nint wantPso = (forceBlend || it.Lighting!.AlphaCutoff > 0.001f) ? this.pso : this.opaquePso;
                     if (wantPso != curPso) {
                         NativeMemory.InvokeVoid(fnSend, enc, selSetPso, wantPso);
                         curPso = wantPso;
@@ -1665,7 +1665,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
                             next.NormalTextureHandle != it.NormalTextureHandle || next.OrmTextureHandle != it.OrmTextureHandle ||
                             next.VertexBuffer != it.VertexBuffer || next.VertexCount != it.VertexCount ||
                             next.IndexBuffer != it.IndexBuffer || next.IndexCount != it.IndexCount ||
-                            (sharedFrameLighting == null && !SameFrameUniforms(it.Lighting, next.Lighting))) { break; }
+                            (sharedFrameLighting == null && !SameFrameUniforms(it.Lighting, next.Lighting!))) { break; }
                         end++;
                     }
                     NativeMemory.InvokeVoid(fnSend, enc, selDrawIndexed, 3UL, (ulong)it.IndexCount, 1UL, ibObj, 0UL, (ulong)(end - i));
@@ -2795,7 +2795,7 @@ public sealed class MetalRasterPipeline3D : IDisposable {
         this.lastWorldUsedIcb = false;
         if (this.textures != null) {
             foreach (long k in this.textures) {
-                MetalTexEntry te = null;
+                MetalTexEntry te;
                 if (this.textures.TryGetValue(k, out te) && te != null && te.TexObj != (nint)0) {
                     NativeMemory.InvokeVoid(fnSend, te.TexObj, selRelease);
                 }

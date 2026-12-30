@@ -289,7 +289,7 @@ public sealed class D3D12CsmPipeline3D {
         return ok;
     }
 
-    private static void WriteMat16(nint dst, long floatOff, float[] m) {
+    private static void WriteMat16(nint dst, long floatOff, float[]? m) {
         if (m != null && m.Length >= 16) {
             for (int i = 0; i < 16; i = i + 1) { NativeMemory.At<float>(dst, floatOff + (long)i) = m[i]; }
         } else {

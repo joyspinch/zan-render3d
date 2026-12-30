@@ -62,7 +62,7 @@ public sealed class VulkanPostProcess3D {
         return this.InitializeWithTransientHeap(targetWidth, targetHeight, null);
     }
 
-    public bool InitializeWithTransientHeap(int targetWidth, int targetHeight, VulkanTransientHeap3D sharedHeap) {
+    public bool InitializeWithTransientHeap(int targetWidth, int targetHeight, VulkanTransientHeap3D? sharedHeap) {
         if (this.vk == null || !this.vk.IsReady || !this.vk.HasComputeImageProcs
             || this.vk.FnCreateSampler == (nint)0 || this.vk.FnCmdPushConstants == (nint)0
             || this.vk.FnCmdCopyImageToBuffer == (nint)0 || targetWidth <= 0 || targetHeight <= 0) {
@@ -121,7 +121,7 @@ public sealed class VulkanPostProcess3D {
         return this.Execute(pipeline.RawColorImage, pipeline.RawColorView, cfg, copyToReadback, pipelined);
     }
 
-    public bool Execute(ulong srcColorImage, ulong srcColorView, VulkanPostConfig3D cfg,
+    public bool Execute(ulong srcColorImage, ulong srcColorView, VulkanPostConfig3D? cfg,
                         bool copyToReadback, bool pipelined) {
         if (!this.ready || srcColorImage == 0UL || srcColorView == 0UL || cfg == null) { return false; }
         this.BindSourceViewIfNeeded(srcColorView);
@@ -222,7 +222,7 @@ public sealed class VulkanPostProcess3D {
         return this.vk.ReadbackBuffer(this.readbackBuf, dstRgbaPtr, (long)this.width * (long)this.height * 4L, 0L);
     }
 
-    public bool PresentToSwapchain(VulkanSwapchain3D swapchain) {
+    public bool PresentToSwapchain(VulkanSwapchain3D? swapchain) {
         if (!this.ready || swapchain == null || !swapchain.IsReady) { return false; }
         return swapchain.PresentFromImage(this.outImg, this.width, this.height);
     }

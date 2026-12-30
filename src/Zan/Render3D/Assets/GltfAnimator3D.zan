@@ -294,13 +294,13 @@ public sealed class GltfAnimator3D {
             dstMat.NormalStrength = mat.NormalScale;
         }
         bool uploadedAlbedo = false;
-        GltfImage3D albedoImg = this.scene.ResolveTextureImage(mat.BaseColorTextureIndex);
+        GltfImage3D? albedoImg = this.scene.ResolveTextureImage(mat.BaseColorTextureIndex);
         if (albedoImg != null && albedoImg.HasDecodedPixels) {
             uploadedAlbedo = renderer.SetAlbedoTextureRgba8(albedoImg.Width, albedoImg.Height, albedoImg.RgbaPixels);
             if (dstMat != null) { dstMat.UseAlbedoTexture = uploadedAlbedo; }
         }
         bool uploadedNormal = false;
-        GltfImage3D normalImg = this.scene.ResolveTextureImage(mat.NormalTextureIndex);
+        GltfImage3D? normalImg = this.scene.ResolveTextureImage(mat.NormalTextureIndex);
         if (normalImg != null && normalImg.HasDecodedPixels) {
             uploadedNormal = renderer.SetNormalTextureRgba8(normalImg.Width, normalImg.Height, normalImg.RgbaPixels);
             if (dstMat != null) { dstMat.UseNormalTexture = uploadedNormal; }

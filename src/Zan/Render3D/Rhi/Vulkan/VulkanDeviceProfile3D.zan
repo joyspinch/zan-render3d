@@ -24,7 +24,7 @@ public sealed class VulkanDeviceProfile3D {
     public bool RecommendSsr;
     public bool RecommendTaa;
     public int RecommendSsrSteps;
-    public string Summary;
+    public string Summary = "";
 
     public static int ClampCsmTileSize(int requestedTileSize, int maxImageDim2D) {
         int maxAllowed = (maxImageDim2D > 0 ? maxImageDim2D : 4096) / 3;

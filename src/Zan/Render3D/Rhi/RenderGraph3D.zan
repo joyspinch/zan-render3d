@@ -74,17 +74,17 @@ public sealed class RenderGraph3D {
         }
     }
 
-    public RgResourceDesc3D GetResource(int resId) {
+    public RgResourceDesc3D? GetResource(int resId) {
         if (resId < 0 || resId >= this.resources.Count) { return null; }
         return this.resources[resId];
     }
 
-    public RgPassNode3D GetCompiledPass(int compiledIndex) {
+    public RgPassNode3D? GetCompiledPass(int compiledIndex) {
         if (compiledIndex < 0 || compiledIndex >= this.compiledPasses.Count) { return null; }
         return this.compiledPasses[compiledIndex];
     }
 
-    public RgSyncPoint3D GetSyncPoint(int syncId) {
+    public RgSyncPoint3D? GetSyncPoint(int syncId) {
         if (syncId < 0 || syncId >= this.syncPoints.Count) { return null; }
         return this.syncPoints[syncId];
     }
@@ -174,7 +174,7 @@ public sealed class RenderGraph3D {
 
     // 允许具体后端执行器在 Compile() 前注入真实驱动查询到的显存大小与对齐（如 GetResourceAllocationInfo / vkGetImageMemoryRequirements）。
     public void OverrideResourceMemoryLayout(int resId, ulong sizeBytes, ulong alignment) {
-        RgResourceDesc3D r = this.GetResource(resId);
+        RgResourceDesc3D? r = this.GetResource(resId);
         if (r == null || r.IsImported || sizeBytes == 0UL) { return; }
         ulong al = alignment >= DefaultPlacementAlign ? alignment : DefaultPlacementAlign;
         r.Alignment = al;

@@ -75,7 +75,7 @@ public sealed class OpenGlRasterPipeline3D {
     private int height;
     private bool ready;
 
-    private byte[] readbackRow;
+    private byte[]? readbackRow;
     private float[] identity = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
     private float[] lightVpScratch = new float[16];
     // BeginBatch 通过清空 boundVao 使这一批的网格、纹理和材质状态缓存同时失效。
@@ -418,7 +418,7 @@ public sealed class OpenGlRasterPipeline3D {
     }
 
     public void DestroyMesh(long handle) {
-        OpenGlMeshEntry e = null;
+        OpenGlMeshEntry e;
         if (this.meshes == null || !this.meshes.TryGetValue(handle, out e)) { return; }
         this.meshes.Remove(handle);
         if (this.gl != null && this.gl.IsReady && this.gl.MakeCurrent()) {
@@ -636,7 +636,7 @@ public sealed class OpenGlRasterPipeline3D {
     private bool ReadbackPixels(nint dst, uint format) {
         if (!this.ready || dst == (nint)0 || !this.gl.MakeCurrent()) { return false; }
         int rowBytes = this.width * 4;
-        if (this.readbackRow == null || this.readbackRow.Length < rowBytes) {
+        if (this.readbackRow == null || this.readbackRow!.Length < rowBytes) {
             this.readbackRow = new byte[rowBytes];
         }
         NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlFramebuffer, this.fbo);

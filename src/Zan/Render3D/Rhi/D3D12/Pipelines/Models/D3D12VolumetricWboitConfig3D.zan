@@ -20,7 +20,7 @@ using Zan.Render3D.Rhi.D3D12;
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 
 public sealed class D3D12VolumetricWboitConfig3D {
-    public float[] ViewProjColMajor;
+    public float[]? ViewProjColMajor;
     public float CamPosX; public float CamPosY; public float CamPosZ;
     public float SunDirX; public float SunDirY; public float SunDirZ;
     public float SunR;    public float SunG;    public float SunB;

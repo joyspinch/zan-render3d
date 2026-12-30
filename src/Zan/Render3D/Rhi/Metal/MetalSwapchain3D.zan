@@ -22,7 +22,7 @@ public sealed class MetalSwapchain3D : IDisposable {
     public const ulong MtlPixelFormatRgb10A2Unorm = 90UL;
     public const ulong MtlPixelFormatRgba16Float = 115UL;
 
-    private MetalDevice3D mtl;
+    private MetalDevice3D? mtl;
     private nint metalLayer;
     private int width;
     private int height;
@@ -140,7 +140,7 @@ public sealed class MetalSwapchain3D : IDisposable {
     }
 #endif
 
-    public MetalSwapchain3D(MetalDevice3D device) {
+    public MetalSwapchain3D(MetalDevice3D? device) {
         this.mtl = device;
         this.colorMode = ColorModeSdr8;
         this.pixelFormat = MtlPixelFormatRgba8Unorm;
@@ -168,7 +168,7 @@ public sealed class MetalSwapchain3D : IDisposable {
 
     public bool InitializeMetalLayerEx(nint caMetalLayer, int targetWidth, int targetHeight, int reqColorMode, bool allowVrr) {
 #if (MACOS || IOS) && ARM64
-        if (this.mtl == null || !this.mtl.IsReady || caMetalLayer == (nint)0 || targetWidth <= 0 || targetHeight <= 0) {
+        if (this.mtl == null || !this.mtl!.IsReady || caMetalLayer == (nint)0 || targetWidth <= 0 || targetHeight <= 0) {
             return false;
         }
         if (!LoadSelectors()) { return false; }
@@ -187,7 +187,7 @@ public sealed class MetalSwapchain3D : IDisposable {
 
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
         try {
-            NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetDevice, this.mtl.RawDevice);
+            NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetDevice, this.mtl!.RawDevice);
             NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetPixelFmt, fmt);
             NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetFramebufferOnly, 0); // NO -> allow Blit dst
             // CGSize = { double width, double height } -> ARM64 HFA in d0, d1
@@ -252,7 +252,7 @@ public sealed class MetalSwapchain3D : IDisposable {
 #endif
     }
 
-    public bool PresentFromPipeline(MetalRasterPipeline3D pipeline) {
+    public bool PresentFromPipeline(MetalRasterPipeline3D? pipeline) {
         if (!this.ready || pipeline == null || !pipeline.IsReady) { return false; }
         return this.PresentFromTexture(pipeline.ColorTextureObj);
     }
@@ -275,7 +275,7 @@ public sealed class MetalSwapchain3D : IDisposable {
             bool ok = false;
             if (drawable != (nint)0) {
                 nint dstTex = NativeMemory.Invoke<nint>(fnSend, drawable, selTexture);
-                nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+                nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl!.RawCommandQueue, selCmdBuffer);
                 if (dstTex != (nint)0 && cb != (nint)0) {
                     nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
                     if (enc != (nint)0) {

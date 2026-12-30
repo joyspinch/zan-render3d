@@ -51,8 +51,8 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
     private ulong commandPool;
     private nint commandBuffer;
     private ulong fence;
-    private nint[] ringCmds;
-    private ulong[] ringFences;
+    private nint[] ringCmds = new nint[0];
+    private ulong[] ringFences = new ulong[0];
     private int ringCursor;
     private nint memPropsBuf; // 520B VkPhysicalDeviceMemoryProperties
     // 复用 144B 命令提交暂存区（+0:32B beginInfo, +32:8B cbPtr, +40:72B submit, +112:24B copyRegion）
@@ -138,7 +138,7 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
     private long nextBufHandle = 1L;
     private bool batchRecording;
     private bool batchPending;
-    private VulkanMemoryAllocator3D allocator;
+    private VulkanMemoryAllocator3D? allocator;
     private bool hasDedicatedAsyncCompute;
     private uint asyncComputeFamilyIndex;
     private nint asyncComputeQueue;
@@ -158,7 +158,7 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
         if (bufferHandle > 0L && bufferHandle < (long)FastBufferCap && this.fastBuffers != null) {
             return this.fastBuffers[(int)bufferHandle];
         }
-        VkBufferEntry e = null;
+        VkBufferEntry e;
         return (this.buffers != null && this.buffers.TryGetValue(bufferHandle, out e)) ? e : null;
     }
 
@@ -537,7 +537,7 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
         this.pipelineCache = 0UL;
         this.pipelineCacheLoadedFromDisk = false;
         if (this.device == (nint)0 || this.fnCreatePipelineCache == (nint)0) { return; }
-        byte[] initial = null;
+        byte[]? initial = null;
         try {
             string path = this.GetPipelineCachePath();
             if (File.Exists(path)) {
@@ -569,7 +569,7 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
             NativeMemory.Fill(pcci, 0, 40);
             NativeMemory.Write<uint>(pcci + (nint)0, 17u); // VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
             if (initPtr != (nint)0) {
-                NativeMemory.Write<ulong>(pcci + (nint)24, (ulong)initial.Length);
+                NativeMemory.Write<ulong>(pcci + (nint)24, (ulong)initial!.Length);
                 NativeMemory.Write<nint>(pcci + (nint)32, initPtr);
             }
             rc = NativeMemory.Invoke<int>(this.fnCreatePipelineCache, this.device, pcci, (nint)0, ref pc);
@@ -596,7 +596,7 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
         if (rc != VkSuccess || sz == 0UL || sz >= 67108864UL) { return false; }
         nint raw = NativeMemory.Alloc((long)sz);
         if (raw == (nint)0) { return false; }
-        byte[] bytes = null;
+        byte[]? bytes = null;
         try {
             rc = NativeMemory.Invoke<int>(this.fnGetPipelineCacheData, this.device, this.pipelineCache, ref sz, raw);
             if (rc != VkSuccess || sz == 0UL) { return false; }
@@ -1173,7 +1173,7 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
         ulong bindOff = 0UL;
         ulong slabAllocSz = 0UL;
         nint mappedPtr = (nint)0;
-        bool fromPool = this.allocator != null && this.allocator.TryAlloc(
+        bool fromPool = this.allocator != null && this.allocator!.TryAlloc(
             memIdx, wantHost, allocSize, alignReq,
             out slabId, out mem, out bindOff, out slabAllocSz, out mappedPtr);
         if (!fromPool) {
@@ -1191,7 +1191,7 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
         }
         rc = NativeMemory.Invoke<int>(this.fnBindBufferMemory, this.device, buf, mem, bindOff);
         if (rc != VkSuccess) {
-            if (fromPool) { this.allocator.Free(slabId, bindOff, slabAllocSz); }
+            if (fromPool) { this.allocator!.Free(slabId, bindOff, slabAllocSz); }
             else { NativeMemory.InvokeVoid(this.fnFreeMemory, this.device, mem, (nint)0); }
             NativeMemory.InvokeVoid(this.fnDestroyBuffer, this.device, buf, (nint)0);
             return 0L;
@@ -1371,7 +1371,7 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
                 NativeMemory.InvokeVoid(this.fnDestroyBuffer, this.device, e.Buffer, (nint)0);
             }
             if (e.SlabId > 0 && this.allocator != null) {
-                this.allocator.Free(e.SlabId, e.SlabOffset, e.SlabAllocSize);
+                this.allocator!.Free(e.SlabId, e.SlabOffset, e.SlabAllocSize);
                 e.SlabId = 0;
             } else if (e.Memory != 0UL && this.fnFreeMemory != (nint)0) {
                 NativeMemory.InvokeVoid(this.fnFreeMemory, this.device, e.Memory, (nint)0);
@@ -1408,7 +1408,7 @@ public sealed partial class VulkanDevice3D : IGpuComputeDevice3D, IDisposable {
             }
             this.buffers.Clear();
         }
-        if (this.allocator != null) { this.allocator.Dispose(); this.allocator = null; }
+        if (this.allocator != null) { this.allocator!.Dispose(); this.allocator = null; }
         if (this.device != (nint)0) {
             if (this.ringFences != null && this.fnDestroyFence != (nint)0) {
                 for (int i = 0; i < this.ringFences.Length; i = i + 1) {

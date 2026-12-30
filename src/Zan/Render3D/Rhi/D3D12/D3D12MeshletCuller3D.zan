@@ -33,7 +33,7 @@ public sealed class D3D12MeshletCuller3D {
     private long zeroResetBuf;   // 16B Upload (all zeros)
     private long counterRbBuf;   // 16B Readback
     private nint scratch;        // 320B
-    public D3D12GpuProfiler3D Profiler;
+    public D3D12GpuProfiler3D? Profiler;
 
     private int lastVisibleMeshlets;
     private int lastVisibleTriangles;
@@ -147,7 +147,7 @@ public sealed class D3D12MeshletCuller3D {
         nint bar = this.scratch + (nint)256;
         uint groups = (uint)((this.meshletCount + 63) / 64);
 
-        D3D12GpuProfiler3D prof = this.Profiler != null && this.Profiler.IsReady ? this.Profiler : null;
+        D3D12GpuProfiler3D? prof = this.Profiler != null && this.Profiler!.IsReady ? this.Profiler : null;
         if (prof != null) { prof.BeginFrame(); }
         bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
             int pCull = prof != null ? prof.BeginPass(cl, "MeshletCull") : -1;

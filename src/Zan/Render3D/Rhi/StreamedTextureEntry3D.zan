@@ -13,8 +13,8 @@ namespace Zan.Render3D.Rhi;
 
 public sealed class StreamedTextureEntry3D {
     public int TextureId;
-    public string Name;
-    public GpuTextureData3D SourceData;
+    public string Name = "";
+    public GpuTextureData3D? SourceData;
     public int FullMipCount;
     public int TailMipStart;        // 常驻低清尾 Mip 起始级（绝不被驱逐）
     public int ResidentTopMip;      // 当前 GPU 已就绪的最高清晰度 Mip（0 = 全清）

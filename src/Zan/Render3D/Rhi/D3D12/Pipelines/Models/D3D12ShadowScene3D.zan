@@ -15,7 +15,7 @@ using Zan.Render3D.Rhi.Vulkan.Pipelines;
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 
 public sealed class D3D12ShadowScene3D {
-    public float[] ViewProjColMajor;      // 16 floats
+    public float[]? ViewProjColMajor; // 16 floats
     public float[] LightViewProjColMajor; // 16 floats
     public float LightDirX; public float LightDirY; public float LightDirZ;
     public float ShadowBias;

@@ -20,7 +20,7 @@ public sealed class OpenGlDrawItem3D {
     public long TextureHandle;
     public long NormalTextureHandle;
     public long OrmTextureHandle;
-    public float[] ModelColMajor;
+    public float[] ModelColMajor = new float[0];
     public float AlbedoR; public float AlbedoG; public float AlbedoB;
     public float Roughness;
     public float Metallic;

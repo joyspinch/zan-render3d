@@ -20,9 +20,9 @@ public sealed class VulkanDrawItem3D {
     public long VertexBuffer;
     public long IndexBuffer;
     public int IndexCount;
-    public float[] MvpColMajor;
-    public float[] ViewProjColMajor;
-    public float[] ModelColMajor;
+    public float[] MvpColMajor = new float[0];
+    public float[] ViewProjColMajor = new float[0];
+    public float[] ModelColMajor = new float[0];
     public float LightX;
     public float LightY;
     public float LightZ;

@@ -63,7 +63,7 @@ public sealed class D3D12InstancedShadowPipeline3D {
     // +328:24B mainVp, +352:16B mainSc, +368:16B clearCol, +384:8B shDsv, +392:8B rtv, +400:8B mainDsv,
     // +408:8B heap, +416:48B dstLoc, +464:48B srcLoc, +512:32B bar）
     private nint frameScratch;
-    public D3D12GpuProfiler3D Profiler;
+    public D3D12GpuProfiler3D? Profiler;
 
     public D3D12InstancedShadowPipeline3D(D3D12Device3D device) {
         this.d3d = device;
@@ -237,7 +237,7 @@ public sealed class D3D12InstancedShadowPipeline3D {
 
     // 执行双 Pass（Shadow Map 深度渲染 + 3×3 硬件 PCF 阴影 GGX PBR 主渲染），单次 GPU 命令提交。
     public bool RenderInstanced(long vertexBuf, int vertexCount, long indexBuf, int indexCount,
-                                int instanceCount, D3D12ShadowScene3D scene,
+                                int instanceCount, D3D12ShadowScene3D? scene,
                                 float clearR, float clearG, float clearB, bool copyToReadback) {
         if (!this.ready || scene == null || vertexCount <= 0 || indexCount <= 0 || instanceCount <= 0 || instanceCount > this.maxInstCap) {
             return false;
@@ -285,7 +285,7 @@ public sealed class D3D12InstancedShadowPipeline3D {
 
         uint uIdx = (uint)indexCount;
         uint uInst = (uint)instanceCount;
-        D3D12GpuProfiler3D prof = this.Profiler != null && this.Profiler.IsReady ? this.Profiler : null;
+        D3D12GpuProfiler3D? prof = this.Profiler != null && this.Profiler!.IsReady ? this.Profiler : null;
         if (prof != null) { prof.BeginFrame(); }
 
         bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {

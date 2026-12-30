@@ -37,14 +37,14 @@ public sealed class VulkanSsrTaa3D {
     private long readbackBuf;
     private nint frameScratch; // 320B: bar@0(72), dsArr@72(8), copyRegion@80(56), uboTmp@144(112)
 
-    private long[] ssrUboBufs;
-    private long[] taaUboBufs;
+    private long[] ssrUboBufs = new long[0];
+    private long[] taaUboBufs = new long[0];
     private ulong ssrDsl;
     private ulong taaDsl;
     private ulong descPool;
-    private ulong[] ssrDescSets;
-    private ulong[] taaDescSetsA; // reads histB -> writes histA
-    private ulong[] taaDescSetsB; // reads histA -> writes histB
+    private ulong[] ssrDescSets = new ulong[0];
+    private ulong[] taaDescSetsA = new ulong[0]; // reads histB -> writes histA
+    private ulong[] taaDescSetsB = new ulong[0]; // reads histA -> writes histB
     private ulong lastSsrSrcView;
     private ulong lastG0View;
     private ulong lastG1View;
@@ -111,7 +111,7 @@ public sealed class VulkanSsrTaa3D {
         return this.InitializeWithTransientHeap(targetWidth, targetHeight, null);
     }
 
-    public bool InitializeWithTransientHeap(int targetWidth, int targetHeight, VulkanTransientHeap3D sharedHeap) {
+    public bool InitializeWithTransientHeap(int targetWidth, int targetHeight, VulkanTransientHeap3D? sharedHeap) {
         if (this.vk == null || !this.vk.IsReady || !this.vk.HasComputeImageProcs
             || this.vk.FnCreateSampler == (nint)0 || this.vk.FnCmdCopyImageToBuffer == (nint)0
             || targetWidth <= 0 || targetHeight <= 0) {
@@ -285,7 +285,7 @@ public sealed class VulkanSsrTaa3D {
         return post.Execute(this.lastOutImg, this.lastOutView, cfg, copyToReadback, pipelined);
     }
 
-    public bool PresentToSwapchain(VulkanSwapchain3D swapchain) {
+    public bool PresentToSwapchain(VulkanSwapchain3D? swapchain) {
         if (!this.ready || swapchain == null || !swapchain.IsReady || this.lastOutImg == 0UL) { return false; }
         return swapchain.PresentFromImage(this.lastOutImg, this.width, this.height);
     }

@@ -24,15 +24,15 @@ public sealed class D3D12RenderGraphExecutor3D {
     private const uint StateCopySource          = 0x800u;
 
     private D3D12Device3D d3d;
-    private D3D12AsyncCompute3D asyncCompute;
-    private RenderGraph3D graph;
+    private D3D12AsyncCompute3D? asyncCompute;
+    private RenderGraph3D? graph;
     private bool ready;
 
-    private D3D12TransientHeap3D nonRtDsHeap;
-    private D3D12TransientHeap3D rtDsHeap;
-    private nint[] resPtrs;
-    private long[] ownedBufHandles;
-    private uint[] curD3dStates;
+    private D3D12TransientHeap3D? nonRtDsHeap;
+    private D3D12TransientHeap3D? rtDsHeap;
+    private nint[]? resPtrs;
+    private long[]? ownedBufHandles;
+    private uint[]? curD3dStates;
     private Dictionary<int, nint> importedBindings;
     private nint barrierScratch;
     private int barrierScratchCap;
@@ -56,8 +56,8 @@ public sealed class D3D12RenderGraphExecutor3D {
 
     public bool IsReady { get { return this.ready; } }
     public RenderGraph3D Graph { get { return this.graph; } }
-    public ulong RealizedNonRtDsHeapBytes { get { return this.nonRtDsHeap != null ? this.nonRtDsHeap.HeapBytes : 0UL; } }
-    public ulong RealizedRtDsHeapBytes { get { return this.rtDsHeap != null ? this.rtDsHeap.HeapBytes : 0UL; } }
+    public ulong RealizedNonRtDsHeapBytes { get { return this.nonRtDsHeap != null ? this.nonRtDsHeap!.HeapBytes : 0UL; } }
+    public ulong RealizedRtDsHeapBytes { get { return this.rtDsHeap != null ? this.rtDsHeap!.HeapBytes : 0UL; } }
     public ulong RealizedTotalTransientHeapBytes { get { return this.RealizedNonRtDsHeapBytes + this.RealizedRtDsHeapBytes; } }
     public int LastBatchedBarrierCalls { get { return this.lastBatchedBarrierCalls; } }
     public int LastHardwareBarriers { get { return this.lastHardwareBarriers; } }
@@ -66,13 +66,13 @@ public sealed class D3D12RenderGraphExecutor3D {
 
     public void BindImportedResource(int resId, nint d3dResourcePtr) {
         this.importedBindings[resId] = d3dResourcePtr;
-        if (this.resPtrs != null && resId >= 0 && resId < this.resPtrs.Length) {
+        if (this.resPtrs != null && resId >= 0 && resId < this.resPtrs!.Length) {
             this.resPtrs[resId] = d3dResourcePtr;
         }
     }
 
     public nint GetResourcePtr(int resId) {
-        if (this.resPtrs == null || resId < 0 || resId >= this.resPtrs.Length) { return (nint)0; }
+        if (this.resPtrs == null || resId < 0 || resId >= this.resPtrs!.Length) { return (nint)0; }
         return this.resPtrs[resId];
     }
 
@@ -86,7 +86,7 @@ public sealed class D3D12RenderGraphExecutor3D {
         D3D12TransientHeap3D queryHelper = new D3D12TransientHeap3D(this.d3d);
         int nR = renderGraph.ResourceCount;
         for (int i = 0; i < nR; i = i + 1) {
-            RgResourceDesc3D r = renderGraph.GetResource(i);
+            RgResourceDesc3D? r = renderGraph.GetResource(i);
             if (r == null || r.IsImported || r.Kind != RgResourceKind3D.Texture2D) { continue; }
             uint dxgi = RgResourceDesc3D.ToDxgiFormat(r.Format);
             uint flags = ComputeTexFlags(r);
@@ -103,14 +103,14 @@ public sealed class D3D12RenderGraphExecutor3D {
         // 3) 分配精确大小的共享瞬态堆（PeakNonRtDsTexBytes / PeakRtDsTexBytes）
         if (renderGraph.PeakNonRtDsTexBytes > 0UL) {
             this.nonRtDsHeap = new D3D12TransientHeap3D(this.d3d);
-            if (!this.nonRtDsHeap.Initialize(renderGraph.PeakNonRtDsTexBytes, false)) {
+            if (!this.nonRtDsHeap!.Initialize(renderGraph.PeakNonRtDsTexBytes, false)) {
                 this.ReleaseRealizedResources();
                 return false;
             }
         }
         if (renderGraph.PeakRtDsTexBytes > 0UL) {
             this.rtDsHeap = new D3D12TransientHeap3D(this.d3d);
-            if (!this.rtDsHeap.Initialize(renderGraph.PeakRtDsTexBytes, true)) {
+            if (!this.rtDsHeap!.Initialize(renderGraph.PeakRtDsTexBytes, true)) {
                 this.ReleaseRealizedResources();
                 return false;
             }
@@ -121,7 +121,7 @@ public sealed class D3D12RenderGraphExecutor3D {
         this.ownedBufHandles = new long[nR];
         this.curD3dStates = new uint[nR];
         for (int i = 0; i < nR; i = i + 1) {
-            RgResourceDesc3D r = renderGraph.GetResource(i);
+            RgResourceDesc3D? r = renderGraph.GetResource(i);
             if (r == null) { continue; }
             if (r.IsImported) {
                 nint extPtr = (nint)0;
@@ -135,7 +135,7 @@ public sealed class D3D12RenderGraphExecutor3D {
                 uint dxgi = RgResourceDesc3D.ToDxgiFormat(r.Format);
                 uint flags = ComputeTexFlags(r);
                 uint initState = RgResourceDesc3D.IsDepthFormat(r.Format) ? StateDepthWrite : StateCommon;
-                D3D12TransientHeap3D targetHeap = r.PoolKind == 1 ? this.rtDsHeap : this.nonRtDsHeap;
+                D3D12TransientHeap3D? targetHeap = r.PoolKind == 1 ? this.rtDsHeap : this.nonRtDsHeap;
                 if (targetHeap == null) { this.ReleaseRealizedResources(); return false; }
                 nint res = targetHeap.CreateAliasedTex2D(r.Width, r.Height, dxgi, flags, initState, r.AliasOffset);
                 if (res == (nint)0) { this.ReleaseRealizedResources(); return false; }
@@ -156,16 +156,16 @@ public sealed class D3D12RenderGraphExecutor3D {
 
     // 按编译计划执行全图：自动批量下发合并后的资源屏障，并在挂载 AsyncCompute 队列时自动跨队列拆分与硬件 Fence 同步。
     public bool Execute() {
-        if (!this.ready || this.graph == null || !this.graph.IsCompiled) { return false; }
+        if (!this.ready || this.graph == null || !this.graph!.IsCompiled) { return false; }
         this.lastBatchedBarrierCalls = 0;
         this.lastHardwareBarriers = 0;
         this.lastAsyncSubmissions = 0;
         this.lastCrossQueueSyncs = 0;
 
-        int nP = this.graph.CompiledPassCount;
+        int nP = this.graph!.CompiledPassCount;
         if (nP == 0) { return true; }
 
-        bool useAsync = this.asyncCompute != null && this.asyncCompute.IsReady;
+        bool useAsync = this.asyncCompute != null && this.asyncCompute!.IsReady;
 
         // 按连续同队列分段（Graphics 段 vs AsyncCompute 段），每段一次命令列表提交 + 硬件 Fence 跨队列衔接
         int segStart = 0;
@@ -173,13 +173,13 @@ public sealed class D3D12RenderGraphExecutor3D {
         bool prevWasGraphics = false;
 
         while (segStart < nP) {
-            RgPassNode3D startPass = this.graph.GetCompiledPass(segStart);
+            RgPassNode3D? startPass = this.graph!.GetCompiledPass(segStart);
             if (startPass == null) { segStart = segStart + 1; continue; }
             RgQueueKind3D segQueue = startPass.Queue;
             bool runOnAsync = useAsync && segQueue == RgQueueKind3D.AsyncCompute;
             int segEnd = segStart + 1;
             while (segEnd < nP) {
-                RgPassNode3D endPass = this.graph.GetCompiledPass(segEnd);
+                RgPassNode3D? endPass = this.graph!.GetCompiledPass(segEnd);
                 bool nextAsync = useAsync && endPass != null && endPass.Queue == RgQueueKind3D.AsyncCompute;
                 if (nextAsync != runOnAsync) { break; }
                 segEnd = segEnd + 1;
@@ -189,10 +189,10 @@ public sealed class D3D12RenderGraphExecutor3D {
             int s1 = segEnd;
             if (runOnAsync) {
                 if (prevWasGraphics) {
-                    this.asyncCompute.ComputeWaitOnGraphics();
+                    this.asyncCompute!.ComputeWaitOnGraphics();
                     this.lastCrossQueueSyncs = this.lastCrossQueueSyncs + 1;
                 }
-                pendingComputeFence = this.asyncCompute.SubmitAsync((nint cl) => {
+                pendingComputeFence = this.asyncCompute!.SubmitAsync((nint cl) => {
                     this.RecordPassRange(cl, s0, s1, true);
                 });
                 if (pendingComputeFence == 0UL) { return false; }
@@ -200,11 +200,11 @@ public sealed class D3D12RenderGraphExecutor3D {
                 prevWasGraphics = false;
             } else {
                 if (pendingComputeFence != 0UL) {
-                    this.asyncCompute.GraphicsWaitOnCompute(pendingComputeFence);
+                    this.asyncCompute!.GraphicsWaitOnCompute(pendingComputeFence);
                     this.lastCrossQueueSyncs = this.lastCrossQueueSyncs + 1;
                     pendingComputeFence = 0UL;
                 }
-                RgPassNode3D nextSegPass = s1 < nP ? this.graph.GetCompiledPass(s1) : null;
+                RgPassNode3D? nextSegPass = s1 < nP ? this.graph!.GetCompiledPass(s1) : null;
                 bool nextIsAsync = useAsync && nextSegPass != null && nextSegPass.Queue == RgQueueKind3D.AsyncCompute;
                 bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
                     this.RecordPassRange(cl, s0, s1, false);
@@ -220,7 +220,7 @@ public sealed class D3D12RenderGraphExecutor3D {
         }
 
         if (pendingComputeFence != 0UL && useAsync) {
-            this.asyncCompute.WaitForFence(pendingComputeFence);
+            this.asyncCompute!.WaitForFence(pendingComputeFence);
         }
         return true;
     }
@@ -228,12 +228,12 @@ public sealed class D3D12RenderGraphExecutor3D {
     // D3D12 规范要求：COMPUTE 队列不可执行涉及 RENDER_TARGET / DEPTH_WRITE / PIXEL_SHADER_RESOURCE 的转换；
     // 因此在 Graphics 段末尾、跨队列 Fence Signal 前，由 DIRECT 命令列表将跨队列共享资源自动归位至 COMMON。
     private void EmitCrossQueueReleaseBarriers(nint cl, int asyncStartIdx) {
-        int nP = this.graph.CompiledPassCount;
-        int nR = this.graph.ResourceCount;
+        int nP = this.graph!.CompiledPassCount;
+        int nR = this.graph!.ResourceCount;
         bool[] touched = new bool[nR];
         int relCount = 0;
         for (int pIdx = asyncStartIdx; pIdx < nP; pIdx = pIdx + 1) {
-            RgPassNode3D p = this.graph.GetCompiledPass(pIdx);
+            RgPassNode3D? p = this.graph!.GetCompiledPass(pIdx);
             if (p == null || p.Queue != RgQueueKind3D.AsyncCompute) { break; }
             for (int ui = 0; ui < p.Usages.Count; ui = ui + 1) {
                 int rid = p.Usages[ui].ResourceId;
@@ -265,11 +265,11 @@ public sealed class D3D12RenderGraphExecutor3D {
 
     private void RecordPassRange(nint cl, int startIdx, int endIdx, bool isComputeList) {
         for (int idx = startIdx; idx < endIdx; idx = idx + 1) {
-            RgPassNode3D pass = this.graph.GetCompiledPass(idx);
+            RgPassNode3D? pass = this.graph!.GetCompiledPass(idx);
             if (pass == null) { continue; }
             this.EmitMergedBarriersForPass(cl, pass, isComputeList);
             if (pass.ExecuteCallback != null) {
-                pass.ExecuteCallback(cl);
+                pass.ExecuteCallback!(cl);
             }
         }
     }
@@ -347,9 +347,9 @@ public sealed class D3D12RenderGraphExecutor3D {
 
     private void ReleaseRealizedResources() {
         if (this.d3d != null && this.d3d.IsReady) { this.d3d.WaitIdle(); }
-        if (this.asyncCompute != null && this.asyncCompute.IsReady) { this.asyncCompute.WaitComputeIdle(); }
+        if (this.asyncCompute != null && this.asyncCompute!.IsReady) { this.asyncCompute!.WaitComputeIdle(); }
         if (this.ownedBufHandles != null && this.d3d != null) {
-            for (int i = 0; i < this.ownedBufHandles.Length; i = i + 1) {
+            for (int i = 0; i < this.ownedBufHandles!.Length; i = i + 1) {
                 if (this.ownedBufHandles[i] != 0L) {
                     this.d3d.DestroyBuffer(this.ownedBufHandles[i]);
                     this.ownedBufHandles[i] = 0L;
@@ -357,8 +357,8 @@ public sealed class D3D12RenderGraphExecutor3D {
             }
             this.ownedBufHandles = null;
         }
-        if (this.nonRtDsHeap != null) { this.nonRtDsHeap.Dispose(); this.nonRtDsHeap = null; }
-        if (this.rtDsHeap != null)    { this.rtDsHeap.Dispose();    this.rtDsHeap = null; }
+        if (this.nonRtDsHeap != null) { this.nonRtDsHeap!.Dispose(); this.nonRtDsHeap = null; }
+        if (this.rtDsHeap != null)    { this.rtDsHeap!.Dispose();    this.rtDsHeap = null; }
         this.resPtrs = null;
         this.curD3dStates = null;
         this.ready = false;

@@ -10,7 +10,7 @@ using Zan.Render3D.Rhi.Vulkan.Shaders;
 namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 internal sealed class VulkanCsmLighting3D {
-    public float[] ViewProjColMajor;   // 16 floats
+    public float[] ViewProjColMajor = new float[0]; // 16 floats
     public float[] CascadeVp0ColMajor; // 16 floats (Near)
     public float[] CascadeVp1ColMajor; // 16 floats (Mid)
     public float[] CascadeVp2ColMajor; // 16 floats (Far)
@@ -108,10 +108,10 @@ public sealed class VulkanCsmPipeline3D {
 
     private ulong descSetLayout;
     private ulong descPool;
-    private ulong[] descSets;
-    private ulong[] gpuDrivenDescSets;
+    private ulong[] descSets = new ulong[0];
+    private ulong[] gpuDrivenDescSets = new ulong[0];
     private long attachedVisibleSsbo;
-    private long[] uboBufs;
+    private long[] uboBufs = new long[0];
     private long instanceSsbo;
     private long readbackBuf;
 
@@ -266,7 +266,7 @@ public sealed class VulkanCsmPipeline3D {
         return post.Execute(this.colorImage, this.colorView, cfg, copyToReadback, pipelined);
     }
 
-    public bool PresentToSwapchain(VulkanSwapchain3D swapchain) {
+    public bool PresentToSwapchain(VulkanSwapchain3D? swapchain) {
         if (!this.ready || swapchain == null || !swapchain.IsReady) { return false; }
         return swapchain.PresentFromImage(this.colorImage, this.width, this.height);
     }
@@ -286,7 +286,7 @@ public sealed class VulkanCsmPipeline3D {
         return this.cmdScratch;
     }
 
-    private bool SubmitCsmPasses(VulkanGpuCuller3D culler, int slot, int totalInstances,
+    private bool SubmitCsmPasses(VulkanGpuCuller3D? culler, int slot, int totalInstances,
                                  int indexCount, int directInstanceCount,
                                  ulong vbuf, ulong ibuf, ulong indirectVk, ulong dset,
                                  bool doShadow, float clearR, float clearG, float clearB,
@@ -367,7 +367,7 @@ public sealed class VulkanCsmPipeline3D {
 
         Action<nint> record = (nint cmd) => {
             if (useIndirect) {
-                culler.RecordCullPass(cmd, slot, totalInstances, indexCount);
+                culler!.RecordCullPass(cmd, slot, totalInstances, indexCount);
             }
             NativeMemory.InvokeVoid(this.vk.FnCmdBeginRenderPass, cmd, shRpbi, 0u);
             if (doShadow) {

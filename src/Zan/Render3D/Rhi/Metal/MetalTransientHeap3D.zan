@@ -29,7 +29,7 @@ public sealed class MetalTransientHeap3D : IDisposable {
     private const ulong MtlStorageModePrivate        = 2UL;
     private const ulong MtlHazardTrackingModeTracked = 2UL;
 
-    private MetalDevice3D mtl;
+    private MetalDevice3D? mtl;
     private nint heapObj;
     private ulong heapBytes;
     private bool usingPlacementHeap;
@@ -104,7 +104,7 @@ public sealed class MetalTransientHeap3D : IDisposable {
     }
 #endif
 
-    public MetalTransientHeap3D(MetalDevice3D device) {
+    public MetalTransientHeap3D(MetalDevice3D? device) {
         this.mtl = device;
         this.aliasedTextures = new List<nint>();
     }
@@ -152,7 +152,7 @@ public sealed class MetalTransientHeap3D : IDisposable {
 
     public bool Initialize(ulong sizeBytes, bool forRenderTargetOrDepth) {
 #if (MACOS || IOS) && ARM64
-        if (this.mtl == null || !this.mtl.IsReady || sizeBytes == 0UL || !EnsureObjC()) {
+        if (this.mtl == null || !this.mtl!.IsReady || sizeBytes == 0UL || !EnsureObjC()) {
             return false;
         }
         this.Dispose();
@@ -166,11 +166,11 @@ public sealed class MetalTransientHeap3D : IDisposable {
                 NativeMemory.InvokeVoid(fnSend, desc, selSetHazardTrackingMode, MtlHazardTrackingModeTracked);
                 NativeMemory.InvokeVoid(fnSend, desc, selSetSize, aligned);
                 NativeMemory.InvokeVoid(fnSend, desc, selSetType, MtlHeapTypePlacement);
-                nint heap = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selNewHeapWithDesc, desc);
+                nint heap = NativeMemory.Invoke<nint>(fnSend, this.mtl!.RawDevice, selNewHeapWithDesc, desc);
                 bool usedPlacement = heap != (nint)0;
                 if (heap == (nint)0) {
                     NativeMemory.InvokeVoid(fnSend, desc, selSetType, MtlHeapTypeAutomatic);
-                    heap = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawDevice, selNewHeapWithDesc, desc);
+                    heap = NativeMemory.Invoke<nint>(fnSend, this.mtl!.RawDevice, selNewHeapWithDesc, desc);
                 }
                 if (heap == (nint)0) { return false; }
                 this.heapObj = heap;
@@ -193,7 +193,7 @@ public sealed class MetalTransientHeap3D : IDisposable {
     public bool QueryTex2DAllocationInfo(int width, int height, ulong mtlPixelFmt, ulong usageFlags,
                                          out ulong outSize, out ulong outAlign) {
         outSize = 0UL; outAlign = PlacementAlignBytes;
-        if (width <= 0 || height <= 0 || this.mtl == null || !this.mtl.IsReady) {
+        if (width <= 0 || height <= 0 || this.mtl == null || !this.mtl!.IsReady) {
             return false;
         }
         ulong fmt = mtlPixelFmt != 0UL ? mtlPixelFmt : MtlPixelFormatRgba8Unorm;
@@ -241,7 +241,7 @@ public sealed class MetalTransientHeap3D : IDisposable {
     }
 
     public void Dispose() {
-        if (this.mtl != null && this.mtl.IsReady) { this.mtl.WaitIdle(); }
+        if (this.mtl != null && this.mtl!.IsReady) { this.mtl!.WaitIdle(); }
 #if (MACOS || IOS) && ARM64
         if (objcReady && fnSend != (nint)0 && selRelease != (nint)0) {
             if (this.aliasedTextures != null) {

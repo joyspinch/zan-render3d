@@ -22,11 +22,11 @@ public sealed class VulkanGpuCuller3D {
     private long allInstancesSsbo;
     private long visibleInstancesSsbo;
     private long indirectCmdBuf;
-    private long[] cullUboBufs;
+    private long[] cullUboBufs = new long[0];
 
     private ulong descSetLayout;
     private ulong descPool;
-    private ulong[] descSets;
+    private ulong[] descSets = new ulong[0];
     private ulong pipeLayout;
     private ulong shaderMod;
     private ulong computePipeline;

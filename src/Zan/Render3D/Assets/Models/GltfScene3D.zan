@@ -42,7 +42,7 @@ public sealed class GltfScene3D {
         this.rootIdentity = GltfNode3D.IdentityMat4();
     }
 
-    public GltfImage3D ResolveTextureImage(int textureIndex) {
+    public GltfImage3D? ResolveTextureImage(int textureIndex) {
         if (this.Textures == null || this.Images == null || textureIndex < 0 || textureIndex >= this.Textures.Count) { return null; }
         int imgIdx = this.Textures[textureIndex].ImageIndex;
         if (imgIdx < 0 || imgIdx >= this.Images.Count) { return null; }
