@@ -1,9 +1,9 @@
 using System;
+using Zan.Game;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
 using Zan.Gui;
-using Zan.Gui.Graphics;
 using Zan.Gui.Cad;
 using Zan.Game.Animation;
 using Zan.Game.Graphics;
@@ -466,9 +466,10 @@ class Program {
             sc.MaxPixels = 1920 * 1080;
         }
         //@new-end
-        GuiRuntime.SetRenderBackend(backend);
+        Canvas.SetBackend(backend);
         backendGpu = backend == 1;
-        int sid = GuiRuntime.CreateSurface(w, h);
+        Canvas benchCv = new Canvas(w, h);
+        int sid = benchCv.SurfaceId();
         List<nint> mats = new List<nint>();
         List<CadMesh3D> meshes = BuildCadModel(solids, mats);
         CadCamera3D cam = new CadCamera3D();
@@ -488,7 +489,7 @@ class Program {
             meshes[i].Dispose();
             NativeMemory.Free(mats[i]);
         }
-        GuiRuntime.DestroySurface(sid);
+        benchCv.Destroy();
     }
 
     //@new-begin
@@ -499,8 +500,9 @@ class Program {
 
     // 模式：0 原生、1 默认（1080p 像素预算）、2 动态分辨率 60 Hz、3 原生 + 串行光栅（对照多核收益）。
     static void RunSoftGameMode(int n, int w, int h, int scaleMode, string suffix) {
-        GuiRuntime.SetRenderBackend(0);
-        int sid = GuiRuntime.CreateSurface(w, h);
+        Canvas.SetBackend(0);
+        Canvas benchCv = new Canvas(w, h);
+        int sid = benchCv.SurfaceId();
         SoftRenderer3D soft = new SoftRenderer3D();
         int sphereHi = soft.RegisterMesh(Sphere(24, 16));
         int sphereMid = soft.RegisterMesh(Sphere(12, 8));
@@ -552,7 +554,7 @@ class Program {
         rows.Add(row);
         Check(drawn > 0, "soft-game");
         soft.Dispose();
-        GuiRuntime.DestroySurface(sid);
+        benchCv.Destroy();
     }
     //@new-end
 
@@ -621,8 +623,9 @@ class Program {
     }
 
     static void RunBlitOnly(int w, int h, string tag) {
-        GuiRuntime.SetRenderBackend(0);
-        int sid = GuiRuntime.CreateSurface(w, h);
+        Canvas.SetBackend(0);
+        Canvas benchCv = new Canvas(w, h);
+        int sid = benchCv.SurfaceId();
         SoftRaster3D r = new SoftRaster3D();
         r.Resize(w, h);
         Row row = new Row();
@@ -633,7 +636,7 @@ class Program {
             r.Clear(unchecked((int)0xFF000000) | f);
             long a0 = GC.GetAllocatedBytesForCurrentThread();
             long t0 = Stopwatch.GetMicroseconds();
-            GuiRuntime.BlitPixels(sid, r.NativeBitmapPtr(), 0, 0, w, h, 0, 0, 0, 0);
+            Canvas.BlitPixels(sid, r.NativeBitmapPtr(), 0, 0, w, h);
             long t1 = Stopwatch.GetMicroseconds();
             long a1 = GC.GetAllocatedBytesForCurrentThread();
             if (f >= warmup) {
@@ -645,7 +648,7 @@ class Program {
         row.AllocBytes = asum / (long)frames;
         rows.Add(row);
         r.Dispose();
-        GuiRuntime.DestroySurface(sid);
+        benchCv.Destroy();
     }
 
     static int Main() {
@@ -668,7 +671,7 @@ class Program {
         }
         Canvas.SetBackend(1);
         Canvas probe = new Canvas(64, 64);
-        bool gpu = GuiRuntime.RenderBackend() == "gl";
+        bool gpu = Canvas.Backend() == "rhi";
         probe.Destroy();
         Console.ErrorWriteLine("render3d_perf_bench gpu=" + (gpu ? "1" : "0") + " full=" + (full ? "1" : "0")
             + " frames=" + frames.ToString() + " (total = build + draw + gpu, serial; budgets 120Hz 8.33ms / 144Hz 6.94ms)");

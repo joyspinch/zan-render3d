@@ -1,6 +1,6 @@
 using System;
+using Zan.Game;
 using System.Numerics;
-using Zan.Gui.Graphics;
 using Zan.Gui.Graphics.Cpu;
 using Zan.Game.Render3D;
 using Zan.Game.Render3D.Software;
@@ -212,9 +212,9 @@ class Program {
 
     static void RendererScale() {
         Check(new SoftRenderer3D().Scale.MaxPixels == 1920 * 1080, "soft-default-budget");
-        CpuGuiBackend cpuBe = new CpuGuiBackend();
-        if (cpuBe != null) { GuiRuntime.SetRenderBackend(0); }
-        int sid = GuiRuntime.CreateSurface(320, 180);
+        Canvas.SetBackend(0);
+        Canvas softCv = new Canvas(320, 180);
+        int sid = softCv.SurfaceId();
         SoftRenderer3D soft = new SoftRenderer3D();
         int cube = soft.RegisterMesh(Cube());
         SceneNode root = new SceneNode("root");
@@ -232,15 +232,15 @@ class Program {
         // 原生：比例 1
         Check(soft.Render(plan, sid, 0, 0, 320, 180, unchecked((int)0xFF000000)) == 1, "soft-native-drawn");
         Check(soft.LastRenderScale == 1.0f && soft.Target.Width == 320, "soft-native-scale");
-        int nativeCenter = GuiRuntime.ReadPixel(sid, 160, 90);
+        int nativeCenter = Canvas.ReadPixel(sid, 160, 90);
         // 像素预算 = 1/4 面积 → 比例 0.5，内部 160x90，上屏仍覆盖整个 320x180
         soft.Scale.MaxPixels = 160 * 90;
-        GuiRuntime.FillRect(sid, 0, 0, 320, 180, unchecked((int)0xFF00FF00));
+        softCv.FillRect(0, 0, 320, 180, unchecked((int)0xFF00FF00));
         soft.Render(plan, sid, 0, 0, 320, 180, unchecked((int)0xFF000000));
         Check(soft.LastRenderScale > 0.49f && soft.LastRenderScale < 0.51f && soft.Target.Width == 160, "soft-budget-scale");
-        int scaledCenter = GuiRuntime.ReadPixel(sid, 160, 90);
+        int scaledCenter = Canvas.ReadPixel(sid, 160, 90);
         Check(scaledCenter == nativeCenter, "soft-scaled-center");
-        Check(GuiRuntime.ReadPixel(sid, 319, 179) == unchecked((int)0xFF000000), "soft-scaled-covers");
+        Check(Canvas.ReadPixel(sid, 319, 179) == unchecked((int)0xFF000000), "soft-scaled-covers");
         // 动态分辨率：持续超时先降比例，到底再加 LOD 偏置
         soft.Scale.MaxPixels = 0;
         soft.EnableDynamicResolution(60.0f);
@@ -257,7 +257,7 @@ class Program {
         Check(plan.LodBias == b.LodBias, "soft-drs-lod-to-plan");
         Check(soft.LastRenderScale == RenderScaleController3D.MinScale, "soft-drs-floor");
         soft.Dispose();
-        GuiRuntime.DestroySurface(sid);
+        softCv.Destroy();
     }
 
     static int Main() {
