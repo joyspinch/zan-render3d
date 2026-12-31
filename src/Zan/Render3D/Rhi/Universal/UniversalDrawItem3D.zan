@@ -9,29 +9,14 @@
 // 调用方既可 InitializeAuto(w, h) 自动选择当前机器最优后端，也可 InitializeBackend(...)
 // 显式指定任意后端与特定物理 GPU/适配器索引，获得完全一致的纹理采样、深度遮挡与 RGBA8 读回语义。
 
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using System.Runtime.Intrinsics;
-using Zan.Render3D.Abstractions;
-using Zan.Render3D.Quality;
-using Zan.Render3D.Rhi;
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
 using Zan.Render3D.Rhi.D3D12;
 #endif
 #if ((MACOS || IOS) && ARM64) || ZAN_RENDER3D_ALL_RHI
-using Zan.Render3D.Rhi.Metal;
-using Zan.Render3D.Rhi.Metal.Pipelines;
-#endif
-#if (!(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_GL || ZAN_RENDER3D_ALL_RHI
-using Zan.Render3D.Rhi.OpenGl;
 #endif
 #if (!WASM32 && !(((MACOS || IOS) && ARM64) || WINDOWS)) || ZAN_RENDER3D_WITH_VULKAN || ZAN_RENDER3D_ALL_RHI
 using Zan.Render3D.Rhi.Vulkan;
 #endif
-using Zan.Render3D.Software;
-using Zan.Render3D.Rhi.D3D12.Pipelines;
-using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.Universal;
 

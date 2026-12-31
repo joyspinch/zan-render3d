@@ -13,7 +13,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Zan.Render3D.Assets;
@@ -1501,31 +1500,12 @@ public static class GltfLoader3D {
 
     private static byte[] DecodeBase64(string s) {
         if (s == null || s.Length == 0) { return new byte[0]; }
-        byte[] tmp = new byte[(s.Length * 3) / 4 + 4];
-        int outLen = 0;
-        int acc = 0; int bits = 0;
-        for (int i = 0; i < s.Length; i = i + 1) {
-            int c = s[i] & 255;
-            int v = -1;
-            if (c >= 65 && c <= 90) { v = c - 65; }
-            else if (c >= 97 && c <= 122) { v = c - 97 + 26; }
-            else if (c >= 48 && c <= 57) { v = c - 48 + 52; }
-            else if (c == 43) { v = 62; }
-            else if (c == 47) { v = 63; }
-            else if (c == 61) { break; }
-            if (v < 0) { continue; }
-            acc = (acc << 6) | v;
-            bits = bits + 6;
-            if (bits >= 8) {
-                bits = bits - 8;
-                tmp[outLen] = (byte)((acc >> bits) & 255);
-                outLen = outLen + 1;
-            }
-        }
-        if (outLen == tmp.Length) { return tmp; }
-        byte[] arr = new byte[outLen];
-        if (outLen > 0) { Buffer.BlockCopy(tmp, 0, arr, 0, outLen); }
-        return arr;
+        string clean = s.Trim();
+        int rem = clean.Length & 3;
+        if (rem == 2) { clean = clean + "=="; }
+        else if (rem == 3) { clean = clean + "="; }
+        byte[]? decoded = Convert.FromBase64String(clean);
+        return decoded != null ? decoded : new byte[0];
     }
 
     public static void BuildTrsColMajorInto(float[] dst, float tx, float ty, float tz,

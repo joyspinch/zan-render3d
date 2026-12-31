@@ -19,7 +19,6 @@ using Zan.Render3D.Rhi.Metal;
 using Zan.Render3D.Rhi.Metal.Pipelines;
 using Zan.Render3D.Rhi.Universal;
 using Zan.Render3D.Rhi.Vulkan;
-using Zan.Render3D.Rhi.WebGpu;
 using Zan.Render3D.Rhi.D3D12.Pipelines;
 using Zan.Render3D.Rhi.Vulkan.Pipelines;
 using Zan.Render3D.Rhi.Vulkan.Shaders;
@@ -1893,13 +1892,6 @@ public static class Program {
         Check(m8 != null && m8.Contains("CSSsaoHalf") && m8.Contains("CSBilateral"), "metal-ssao-msl");
         Check(m9 != null && m9.Contains("CSSsr") && m9.Contains("CSTaa"), "metal-ssr-taa-msl");
 
-        // 1b) WebGPU WGSL 全着色器契约（全平台可执行）
-        string w1 = WebGpuDevice3D.BuildPbrWgsl();
-        string w2 = WebGpuDevice3D.BuildDeferredTiledLightsWgsl();
-        string w3 = WebGpuDevice3D.BuildParticleComputeWgsl();
-        Check(w1 != null && w1.Contains("textureSample"), "webgpu-pbr-wgsl");
-        Check(w2 != null && w2.Contains("workgroupBarrier"), "webgpu-deferred-wgsl");
-        Check(w3 != null && w3.Contains("@workgroup_size(64, 1, 1)"), "webgpu-particles-wgsl");
 
         nint qv; nint qi;
         AllocWhiteQuad(out qv, out qi);
@@ -1924,11 +1916,6 @@ public static class Program {
         }
         rD3d.Dispose();
 
-        UniversalRenderer3D rGl = new UniversalRenderer3D();
-        if (rGl.InitializeBackend(GpuBackendKind3D.DesktopGl33, 321, 181, UniversalRenderer3D.DeviceIndexAuto)) {
-            TestUniversalBatch(rGl, "opengl33", qv, qi, redTex, grnTex);
-        }
-        rGl.Dispose();
 
         NativeMemory.Free(grnTex); NativeMemory.Free(redTex);
         NativeMemory.Free(qi); NativeMemory.Free(qv);
