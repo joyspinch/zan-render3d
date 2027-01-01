@@ -8,7 +8,6 @@
 //     保证即便零 GPU 环境下骨骼角色动画位移与遮挡语义依然 100% 完整。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Quality;
 using Zan.Render3D.Rhi;
 #if WINDOWS || ZAN_RENDER3D_ALL_RHI
@@ -22,8 +21,6 @@ using Zan.Render3D.Rhi.Metal.Pipelines;
 using Zan.Render3D.Rhi.Vulkan;
 #endif
 using Zan.Render3D.Software;
-using Zan.Render3D.Rhi.D3D12.Pipelines;
-using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.Universal;
 

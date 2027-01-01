@@ -3,8 +3,6 @@
 // 与 D3D12IblBaker3D / MetalIblBaker3D 1:1 齐平，单 CommandBuffer 完成全部三通道 GPU Compute 烘焙与可选回读。
 
 using System;
-using System.Runtime.InteropServices;
-using Zan.Render3D.Rhi;
 using Zan.Render3D.Rhi.Vulkan;
 using Zan.Render3D.Rhi.Vulkan.Shaders;
 

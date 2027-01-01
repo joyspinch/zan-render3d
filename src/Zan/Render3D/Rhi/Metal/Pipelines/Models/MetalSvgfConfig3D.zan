@@ -1,6 +1,5 @@
 // MetalSvgfConfig3D.zan: Apple Metal SVGF 时空方差引导降噪器参数配置（对齐 D3D12SvgfConfig3D / VulkanSvgfConfig3D）。
 
-using System;
 
 namespace Zan.Render3D.Rhi.Metal.Pipelines;
 

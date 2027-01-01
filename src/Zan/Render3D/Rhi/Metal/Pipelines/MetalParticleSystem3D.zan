@@ -6,7 +6,6 @@
 //   - 支持同步单帧 Step(...) 与 MetalFrameRing3D 三帧并行零气泡异步 StepPipelined(...)，并支持按需 Blit 回读前 N 颗粒子状态。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 
 using Zan.Render3D.Rhi.Metal;
@@ -34,90 +33,13 @@ public sealed class MetalParticleSystem3D : IDisposable {
 
 #if (MACOS || IOS) && ARM64
     private static bool selsLoaded;
-    private static nint fnSend;
-    private static nint fnGetClass;
-    private static nint fnSelReg;
-    private static nint fnPoolPush;
-    private static nint fnPoolPop;
-    private static nint clsNsString;
-
-    private static nint selRelease;
-    private static nint selRetain;
-    private static nint selStringUtf8;
-    private static nint selNewLibSrc;
-    private static nint selNewFuncName;
-    private static nint selNewComputePso;
-    private static nint selCmdBuffer;
-    private static nint selComputeEncoder;
-    private static nint selBlitEncoder;
-    private static nint selSetComputePso;
-    private static nint selSetBuffer;
-    private static nint selDispatchThreadgroups;
     private static nint selCopyBufToBuf;
-    private static nint selEndEncoding;
-    private static nint selCommit;
-    private static nint selWaitCompleted;
-
-    private static nint RegSel(string name) {
-        nint p = Marshal.StringToHGlobalUtf8(name);
-        if (p == (nint)0) { return (nint)0; }
-        try {
-            return NativeMemory.Invoke<nint>(fnSelReg, p);
-        } finally {
-            Marshal.FreeHGlobal(p);
-        }
-    }
-
-    private static nint GetCls(string name) {
-        nint p = Marshal.StringToHGlobalUtf8(name);
-        if (p == (nint)0) { return (nint)0; }
-        try {
-            return NativeMemory.Invoke<nint>(fnGetClass, p);
-        } finally {
-            Marshal.FreeHGlobal(p);
-        }
-    }
-
-    private static nint MakeNsString(string text) {
-        nint p = Marshal.StringToHGlobalUtf8(text);
-        if (p == (nint)0) { return (nint)0; }
-        try {
-            return NativeMemory.Invoke<nint>(fnSend, clsNsString, selStringUtf8, p);
-        } finally {
-            Marshal.FreeHGlobal(p);
-        }
-    }
 
     private static bool LoadSelectors() {
-        if (selsLoaded) { return fnSend != (nint)0 && clsNsString != (nint)0; }
+        if (!MetalObjcRuntime3D.Ensure()) { return false; }
+        if (selsLoaded) { return true; }
         selsLoaded = true;
-        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
-        if (objc == (nint)0) { return false; }
-        fnSend = Interop.Symbol(objc, "objc_msgSend");
-        fnGetClass = Interop.Symbol(objc, "objc_getClass");
-        fnSelReg = Interop.Symbol(objc, "sel_registerName");
-        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
-        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
-        if (fnSend == (nint)0 || fnGetClass == (nint)0 || fnSelReg == (nint)0) { return false; }
-        clsNsString = GetCls("NSString");
-        if (clsNsString == (nint)0) { return false; }
-
-        selRelease = RegSel("release");
-        selRetain = RegSel("retain");
-        selStringUtf8 = RegSel("stringWithUTF8String:");
-        selNewLibSrc = RegSel("newLibraryWithSource:options:error:");
-        selNewFuncName = RegSel("newFunctionWithName:");
-        selNewComputePso = RegSel("newComputePipelineStateWithFunction:error:");
-        selCmdBuffer = RegSel("commandBuffer");
-        selComputeEncoder = RegSel("computeCommandEncoder");
-        selBlitEncoder = RegSel("blitCommandEncoder");
-        selSetComputePso = RegSel("setComputePipelineState:");
-        selSetBuffer = RegSel("setBuffer:offset:atIndex:");
-        selDispatchThreadgroups = RegSel("dispatchThreadgroups:threadsPerThreadgroup:");
-        selCopyBufToBuf = RegSel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:");
-        selEndEncoding = RegSel("endEncoding");
-        selCommit = RegSel("commit");
-        selWaitCompleted = RegSel("waitUntilCompleted");
+        selCopyBufToBuf = MetalObjcRuntime3D.RegSel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:");
         return true;
     }
 #endif
@@ -193,20 +115,20 @@ public sealed class MetalParticleSystem3D : IDisposable {
         if (this.readbackCap > this.capacity) { this.readbackCap = this.capacity; }
 
         nint dev = this.mtl.RawDevice;
-        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint pool = MetalObjcRuntime3D.FnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnPoolPush) : (nint)0;
         nint csFn = (nint)0;
         try {
             nint err = (nint)0;
-            this.library = NativeMemory.Invoke<nint>(fnSend, dev, selNewLibSrc, MakeNsString(BuildParticleMsl()), (nint)0, ref err);
+            this.library = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, dev, MetalObjcRuntime3D.SelNewLibSrc, MetalObjcRuntime3D.MakeNsString(BuildParticleMsl()), (nint)0, ref err);
             if (this.library == (nint)0) { return false; }
-            csFn = NativeMemory.Invoke<nint>(fnSend, this.library, selNewFuncName, MakeNsString("CSMain"));
+            csFn = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, this.library, MetalObjcRuntime3D.SelNewFuncName, MetalObjcRuntime3D.MakeNsString("CSMain"));
             if (csFn != (nint)0) {
                 nint cErr = (nint)0;
-                this.computePso = NativeMemory.Invoke<nint>(fnSend, dev, selNewComputePso, csFn, ref cErr);
+                this.computePso = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, dev, MetalObjcRuntime3D.SelNewComputePso, csFn, ref cErr);
             }
         } finally {
-            if (csFn != (nint)0) { NativeMemory.InvokeVoid(fnSend, csFn, selRelease); }
-            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            if (csFn != (nint)0) { NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, csFn, MetalObjcRuntime3D.SelRelease); }
+            if (pool != (nint)0 && MetalObjcRuntime3D.FnPoolPop != (nint)0) { NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnPoolPop, pool); }
         }
 
         long bytes = (long)this.capacity * (long)ParticleStrideBytes;
@@ -248,22 +170,22 @@ public sealed class MetalParticleSystem3D : IDisposable {
         nint dstObj = this.mtl.GetBufferObj(this.gpuBuf);
         if (srcObj == (nint)0 || dstObj == (nint)0) { return false; }
 
-        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint pool = MetalObjcRuntime3D.FnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnPoolPush) : (nint)0;
         bool ok = false;
         try {
-            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            nint cb = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, this.mtl.RawCommandQueue, MetalObjcRuntime3D.SelCmdBuffer);
             if (cb != (nint)0) {
-                nint blit = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
+                nint blit = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelBlitEncoder);
                 if (blit != (nint)0) {
-                    NativeMemory.InvokeVoid(fnSend, blit, selCopyBufToBuf, srcObj, 0UL, dstObj, 0UL, (ulong)bytes);
-                    NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
-                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
-                    NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, blit, selCopyBufToBuf, srcObj, 0UL, dstObj, 0UL, (ulong)bytes);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, blit, MetalObjcRuntime3D.SelEndEncoding);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelCommit);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelWaitCompleted);
                     ok = true;
                 }
             }
         } finally {
-            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            if (pool != (nint)0 && MetalObjcRuntime3D.FnPoolPop != (nint)0) { NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnPoolPop, pool); }
         }
         return ok;
 #else
@@ -306,36 +228,36 @@ public sealed class MetalParticleSystem3D : IDisposable {
         int rbCnt = cnt < this.readbackCap ? cnt : this.readbackCap;
         ulong rbBytes = (ulong)((long)rbCnt * (long)ParticleStrideBytes);
 
-        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint pool = MetalObjcRuntime3D.FnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnPoolPush) : (nint)0;
         bool ok = false;
         try {
-            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            nint cb = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, this.mtl.RawCommandQueue, MetalObjcRuntime3D.SelCmdBuffer);
             if (cb != (nint)0) {
-                nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
+                nint enc = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelComputeEncoder);
                 if (enc != (nint)0) {
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, this.computePso);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, cbObj, 0UL, 0UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, gpuObj, 0UL, 1UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, this.sizeBuf, this.sizeBuf + (nint)24);
-                    NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, enc, MetalObjcRuntime3D.SelSetComputePso, this.computePso);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, enc, MetalObjcRuntime3D.SelSetBuffer, cbObj, 0UL, 0UL);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, enc, MetalObjcRuntime3D.SelSetBuffer, gpuObj, 0UL, 1UL);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, enc, MetalObjcRuntime3D.SelDispatchThreadgroups, this.sizeBuf, this.sizeBuf + (nint)24);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, enc, MetalObjcRuntime3D.SelEndEncoding);
 
                     if (copySamplesToReadback && rbBytes > 0UL) {
-                        nint blit = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
+                        nint blit = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelBlitEncoder);
                         if (blit != (nint)0) {
-                            NativeMemory.InvokeVoid(fnSend, blit, selCopyBufToBuf, gpuObj, 0UL, rbObj, 0UL, rbBytes);
-                            NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
+                            NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, blit, selCopyBufToBuf, gpuObj, 0UL, rbObj, 0UL, rbBytes);
+                            NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, blit, MetalObjcRuntime3D.SelEndEncoding);
                         }
                     }
 
-                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
-                    NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelCommit);
+                    NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelRetain);
                     this.lastFence = cb;
                     this.mtl.NoteSubmitted(cb);
                     ok = true;
                 }
             }
         } finally {
-            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            if (pool != (nint)0 && MetalObjcRuntime3D.FnPoolPop != (nint)0) { NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnPoolPop, pool); }
         }
         return ok;
 #else
@@ -363,18 +285,18 @@ public sealed class MetalParticleSystem3D : IDisposable {
             nint cbCpu; ulong cbOff;
             if (!ring.AllocateConstants(slot, 256, out cbCpu, out cbOff)) { return; }
             WriteSimCb(cbCpu, cfg, cnt);
-            nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+            nint pool = MetalObjcRuntime3D.FnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnPoolPush) : (nint)0;
             try {
-                nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
+                nint enc = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelComputeEncoder);
                 if (enc != (nint)0) {
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetComputePso, pso);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, ringCbObj, cbOff, 0UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selSetBuffer, gpuObj, 0UL, 1UL);
-                    NativeMemory.InvokeVoid(fnSend, enc, selDispatchThreadgroups, sBuf, sBuf + (nint)24);
-                    NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, enc, MetalObjcRuntime3D.SelSetComputePso, pso);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, enc, MetalObjcRuntime3D.SelSetBuffer, ringCbObj, cbOff, 0UL);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, enc, MetalObjcRuntime3D.SelSetBuffer, gpuObj, 0UL, 1UL);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, enc, MetalObjcRuntime3D.SelDispatchThreadgroups, sBuf, sBuf + (nint)24);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, enc, MetalObjcRuntime3D.SelEndEncoding);
                 }
             } finally {
-                if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+                if (pool != (nint)0 && MetalObjcRuntime3D.FnPoolPop != (nint)0) { NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnPoolPop, pool); }
             }
         });
 #else
@@ -392,22 +314,22 @@ public sealed class MetalParticleSystem3D : IDisposable {
         if (gpuObj == (nint)0 || rbObj == (nint)0) { return false; }
 
         this.WaitLastFence();
-        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint pool = MetalObjcRuntime3D.FnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnPoolPush) : (nint)0;
         bool ok = false;
         try {
-            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            nint cb = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, this.mtl.RawCommandQueue, MetalObjcRuntime3D.SelCmdBuffer);
             if (cb != (nint)0) {
-                nint blit = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
+                nint blit = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelBlitEncoder);
                 if (blit != (nint)0) {
-                    NativeMemory.InvokeVoid(fnSend, blit, selCopyBufToBuf, gpuObj, 0UL, rbObj, 0UL, rbBytes);
-                    NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
-                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
-                    NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, blit, selCopyBufToBuf, gpuObj, 0UL, rbObj, 0UL, rbBytes);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, blit, MetalObjcRuntime3D.SelEndEncoding);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelCommit);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelWaitCompleted);
                     ok = true;
                 }
             }
         } finally {
-            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            if (pool != (nint)0 && MetalObjcRuntime3D.FnPoolPop != (nint)0) { NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnPoolPop, pool); }
         }
         return ok;
 #else
@@ -427,11 +349,7 @@ public sealed class MetalParticleSystem3D : IDisposable {
 
     private void WaitLastFence() {
 #if (MACOS || IOS) && ARM64
-        nint f = this.lastFence;
-        if (f == (nint)0) { return; }
-        this.lastFence = (nint)0;
-        NativeMemory.InvokeVoid(fnSend, f, selWaitCompleted);
-        NativeMemory.InvokeVoid(fnSend, f, selRelease);
+        MetalObjcRuntime3D.WaitFence(ref this.lastFence);
 #endif
     }
 
@@ -445,8 +363,8 @@ public sealed class MetalParticleSystem3D : IDisposable {
             if (this.cbBuf != 0L) { this.mtl.DestroyBuffer(this.cbBuf); this.cbBuf = 0L; }
         }
 #if (MACOS || IOS) && ARM64
-        if (this.computePso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.computePso, selRelease); this.computePso = (nint)0; }
-        if (this.library != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.library, selRelease); this.library = (nint)0; }
+        if (this.computePso != (nint)0) { NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, this.computePso, MetalObjcRuntime3D.SelRelease); this.computePso = (nint)0; }
+        if (this.library != (nint)0) { NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, this.library, MetalObjcRuntime3D.SelRelease); this.library = (nint)0; }
 #endif
         this.ready = false;
     }

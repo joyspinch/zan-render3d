@@ -2,7 +2,6 @@
 // KHR 函数动态绑定与 GLSL 4.60 GL_EXT_ray_query 实时硬/软阴影与反射契约（零 C 胶水）。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi.Vulkan;
 
 namespace Zan.Render3D.Rhi.Vulkan.Pipelines;

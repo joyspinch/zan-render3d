@@ -2,7 +2,6 @@
 // 单 RenderPass 3 瓦片水平 D32_SFLOAT 阴影图集（(3*S) x S）+ Practical Log-Linear 切分与 Texel-Snapping 防闪烁正交矩阵。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 using Zan.Render3D.Rhi.Vulkan;
 using Zan.Render3D.Rhi.Vulkan.Shaders;

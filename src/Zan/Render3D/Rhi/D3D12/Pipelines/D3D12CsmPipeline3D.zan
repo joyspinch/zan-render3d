@@ -8,10 +8,8 @@
 //   - 暴露 ColorResource 与 R32_TYPELESS DepthResource，支持零拷贝串联 D3D12Ssao3D 与 D3D12PostProcess3D。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 using Zan.Render3D.Rhi.D3D12;
-using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 

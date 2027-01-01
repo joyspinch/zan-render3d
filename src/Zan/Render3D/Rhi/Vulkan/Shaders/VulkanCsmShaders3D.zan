@@ -6,8 +6,6 @@
 //   - binding 2: CombinedImageSampler (3*S x S 单张 D32_SFLOAT 3 级联阴影图集)
 // PushConstants (4B, VERTEX): int cascadeIndex (0, 1, 2)
 
-using System;
-using Zan.Render3D.Rhi.Vulkan;
 
 namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 

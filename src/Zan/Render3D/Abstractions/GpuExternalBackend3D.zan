@@ -1,4 +1,3 @@
-using System;
 
 namespace Zan.Render3D.Abstractions;
 

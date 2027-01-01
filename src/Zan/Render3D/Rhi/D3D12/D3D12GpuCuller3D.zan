@@ -7,7 +7,6 @@
 //   - 支持至多 65,536 实例单次 GPU Dispatch 剔除与可见数量精确回读。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Rhi.D3D12;

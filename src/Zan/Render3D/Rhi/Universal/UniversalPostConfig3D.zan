@@ -5,18 +5,6 @@
 //   - 延迟多光源模式（RenderDeferredFrame）：3-MRT G-Buffer + 16×16 共享内存分块 1,024 动态点光源 + 程序天空 IBL + 4-Pass Compute 后处理（Vulkan / Direct3D 12 / Apple Metal 原生零拷贝，其余平台安全回落）；
 //   - 提供 ReadbackNativeBitmapPtr() 直接产出与 GuiRuntime.BlitPixels / IGpuViewport.PresentSoftware 完全兼容的原生位图头。
 
-using System;
-using System.Runtime.InteropServices;
-using Zan.Render3D.Abstractions;
-using Zan.Render3D.Quality;
-using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.D3D12;
-using Zan.Render3D.Rhi.Metal;
-using Zan.Render3D.Rhi.Metal.Pipelines;
-using Zan.Render3D.Rhi.Vulkan;
-using Zan.Render3D.Software;
-using Zan.Render3D.Rhi.D3D12.Pipelines;
-using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.Universal;
 

@@ -5,8 +5,6 @@
 //   2. BuildSsaoBilateralBlurSpirv：7-tap 深度感知可分离双边滤波（平滑噪声同时保持几何轮廓锐利不漏黑边）；
 //   3. BuildSsaoApplyComputeSpirv：全分辨率双线性上采样 AO 乘算合成，直接输出至 TRANSFER_SRC/SAMPLED 颜色附件。
 
-using System;
-using Zan.Render3D.Rhi.Vulkan;
 
 namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 

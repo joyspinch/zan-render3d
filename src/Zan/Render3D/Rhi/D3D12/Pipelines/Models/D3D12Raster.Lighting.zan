@@ -6,12 +6,6 @@
 //   - 统一 48B 顶点布局（Pos3 + Normal3 + UV2 + Color4，与 VulkanRasterPipeline3D / MetalRasterPipeline3D 完全一致）；
 //   - 支持 2D RGBA8 SRV 纹理创建（内置 1x1 纯白与 1x1 平坦法线默认纹理 + Shader-Visible 描述符堆 + 16x 各向异性采样器 + 硬件阴影比较采样器）与单帧多物体合批渲染。
 
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.D3D12;
-using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 

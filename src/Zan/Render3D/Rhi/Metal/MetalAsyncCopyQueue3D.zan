@@ -7,7 +7,6 @@
 //   - 对齐 D3D12AsyncCopyQueue3D 与 VulkanAsyncCopyQueue3D，补齐三后端异步 DMA 拷贝队列 1:1 契约。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Rhi.Metal;
@@ -20,8 +19,8 @@ public sealed class MetalAsyncCopyQueue3D : IDisposable {
     private bool ready;
     private nint copyQueue;
     private nint sharedEvent;
-    private nint[] slotPendingCbs;
-    private ulong[] slotEventVals;
+    private nint[]? slotPendingCbs = new nint[0];
+    private ulong[]? slotEventVals = new ulong[0];
     private int cursor;
 
     private long stagingBuf;
@@ -34,62 +33,26 @@ public sealed class MetalAsyncCopyQueue3D : IDisposable {
 
 #if (MACOS || IOS) && ARM64
     private static bool selsLoaded;
-    private static nint fnSend;
-    private static nint fnSelReg;
-    private static nint fnPoolPush;
-    private static nint fnPoolPop;
-
-    private static nint selRelease;
-    private static nint selRetain;
     private static nint selNewCmdQueue;
     private static nint selNewSharedEvent;
     private static nint selSignaledValue;
-    private static nint selCmdBuffer;
-    private static nint selBlitEncoder;
     private static nint selCopyBufToBuf;
     private static nint selCopyBufToTex;
-    private static nint selEndEncoding;
     private static nint selEncodeSignalEvent;
     private static nint selEncodeWaitEvent;
-    private static nint selCommit;
-    private static nint selWaitCompleted;
-
-    private static nint RegSel(string name) {
-        nint p = Marshal.StringToHGlobalUtf8(name);
-        if (p == (nint)0) { return (nint)0; }
-        try {
-            return NativeMemory.Invoke<nint>(fnSelReg, p);
-        } finally {
-            Marshal.FreeHGlobal(p);
-        }
-    }
 
     private static bool LoadSelectors() {
-        if (selsLoaded) { return fnSend != (nint)0 && selNewCmdQueue != (nint)0; }
+        if (!MetalObjcRuntime3D.Ensure()) { return false; }
+        if (selsLoaded) { return true; }
         selsLoaded = true;
-        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
-        if (objc == (nint)0) { return false; }
-        fnSend = Interop.Symbol(objc, "objc_msgSend");
-        fnSelReg = Interop.Symbol(objc, "sel_registerName");
-        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
-        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
-        if (fnSend == (nint)0 || fnSelReg == (nint)0) { return false; }
-
-        selRelease = RegSel("release");
-        selRetain = RegSel("retain");
-        selNewCmdQueue = RegSel("newCommandQueue");
-        selNewSharedEvent = RegSel("newSharedEvent");
-        selSignaledValue = RegSel("signaledValue");
-        selCmdBuffer = RegSel("commandBuffer");
-        selBlitEncoder = RegSel("blitCommandEncoder");
-        selCopyBufToBuf = RegSel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:");
-        selCopyBufToTex = RegSel("copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:");
-        selEndEncoding = RegSel("endEncoding");
-        selEncodeSignalEvent = RegSel("encodeSignalEvent:value:");
-        selEncodeWaitEvent = RegSel("encodeWaitForEvent:value:");
-        selCommit = RegSel("commit");
-        selWaitCompleted = RegSel("waitUntilCompleted");
-        return selNewCmdQueue != (nint)0 && selCmdBuffer != (nint)0 && selBlitEncoder != (nint)0;
+        selNewCmdQueue = MetalObjcRuntime3D.RegSel("newCommandQueue");
+        selNewSharedEvent = MetalObjcRuntime3D.RegSel("newSharedEvent");
+        selSignaledValue = MetalObjcRuntime3D.RegSel("signaledValue");
+        selCopyBufToBuf = MetalObjcRuntime3D.RegSel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:");
+        selCopyBufToTex = MetalObjcRuntime3D.RegSel("copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:");
+        selEncodeSignalEvent = MetalObjcRuntime3D.RegSel("encodeSignalEvent:value:");
+        selEncodeWaitEvent = MetalObjcRuntime3D.RegSel("encodeWaitForEvent:value:");
+        return true;
     }
 #endif
 
@@ -131,15 +94,15 @@ public sealed class MetalAsyncCopyQueue3D : IDisposable {
         nint dev = this.mtl.RawDevice;
         if (dev == (nint)0) { return false; }
 
-        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint pool = MetalObjcRuntime3D.FnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnPoolPush) : (nint)0;
         try {
-            this.copyQueue = NativeMemory.Invoke<nint>(fnSend, dev, selNewCmdQueue);
+            this.copyQueue = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, dev, selNewCmdQueue);
             if (this.copyQueue == (nint)0) { this.Dispose(); return false; }
             if (selNewSharedEvent != (nint)0) {
-                this.sharedEvent = NativeMemory.Invoke<nint>(fnSend, dev, selNewSharedEvent);
+                this.sharedEvent = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, dev, selNewSharedEvent);
             }
         } finally {
-            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            if (pool != (nint)0 && MetalObjcRuntime3D.FnPoolPop != (nint)0) { NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnPoolPop, pool); }
         }
 
         this.stagingBuf = this.mtl.CreateBuffer(slotSz * (long)RingSlots, GpuBufferUsage3D.Upload);
@@ -180,21 +143,21 @@ public sealed class MetalAsyncCopyQueue3D : IDisposable {
         long stgOff = (long)slot * this.stagingSlotBytes;
         NativeMemory.Copy(stgPtr + (nint)stgOff, srcPtr, sizeBytes);
 
-        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint pool = MetalObjcRuntime3D.FnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnPoolPush) : (nint)0;
         ulong target = 0UL;
         try {
-            nint cb = NativeMemory.Invoke<nint>(fnSend, this.copyQueue, selCmdBuffer);
+            nint cb = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, this.copyQueue, MetalObjcRuntime3D.SelCmdBuffer);
             if (cb != (nint)0) {
-                nint blit = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
+                nint blit = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelBlitEncoder);
                 if (blit != (nint)0) {
-                    NativeMemory.InvokeVoid(fnSend, blit, selCopyBufToBuf,
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, blit, selCopyBufToBuf,
                         stgObj, (ulong)stgOff, dstObj, (ulong)dstOffset, (ulong)sizeBytes);
-                    NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, blit, MetalObjcRuntime3D.SelEndEncoding);
                     target = this.SignalAndCommitSlot(slot, cb);
                 }
             }
         } finally {
-            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            if (pool != (nint)0 && MetalObjcRuntime3D.FnPoolPop != (nint)0) { NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnPoolPop, pool); }
         }
         if (target != 0UL) {
             this.totalBytesUploaded = this.totalBytesUploaded + sizeBytes;
@@ -250,24 +213,24 @@ public sealed class MetalAsyncCopyQueue3D : IDisposable {
         NativeMemory.Write<ulong>(this.originSizeBuf + (nint)32, (ulong)mipH);
         NativeMemory.Write<ulong>(this.originSizeBuf + (nint)40, 1UL);
 
-        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint pool = MetalObjcRuntime3D.FnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnPoolPush) : (nint)0;
         ulong target = 0UL;
         try {
-            nint cb = NativeMemory.Invoke<nint>(fnSend, this.copyQueue, selCmdBuffer);
+            nint cb = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, this.copyQueue, MetalObjcRuntime3D.SelCmdBuffer);
             if (cb != (nint)0) {
-                nint blit = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
+                nint blit = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelBlitEncoder);
                 if (blit != (nint)0) {
-                    NativeMemory.InvokeVoid(fnSend, blit, selCopyBufToTex,
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, blit, selCopyBufToTex,
                         stgObj, (ulong)stgOff, (ulong)pitch, (ulong)pitchedBytes,
                         this.originSizeBuf + (nint)24,
                         dstTextureObj, (ulong)slice, (ulong)mipLevel,
                         this.originSizeBuf);
-                    NativeMemory.InvokeVoid(fnSend, blit, selEndEncoding);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, blit, MetalObjcRuntime3D.SelEndEncoding);
                     target = this.SignalAndCommitSlot(slot, cb);
                 }
             }
         } finally {
-            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            if (pool != (nint)0 && MetalObjcRuntime3D.FnPoolPop != (nint)0) { NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnPoolPop, pool); }
         }
         if (target != 0UL) {
             this.totalBytesUploaded = this.totalBytesUploaded + (long)srcRowBytes * (long)srcRowCount;
@@ -284,7 +247,7 @@ public sealed class MetalAsyncCopyQueue3D : IDisposable {
 #if (MACOS || IOS) && ARM64
         if (!this.ready || eventValue == 0UL) { return true; }
         if (this.sharedEvent != (nint)0 && selSignaledValue != (nint)0) {
-            ulong done = NativeMemory.Invoke<ulong>(fnSend, this.sharedEvent, selSignaledValue);
+            ulong done = NativeMemory.Invoke<ulong>(MetalObjcRuntime3D.FnSend, this.sharedEvent, selSignaledValue);
             return done >= eventValue;
         }
         return false;
@@ -303,18 +266,18 @@ public sealed class MetalAsyncCopyQueue3D : IDisposable {
             this.WaitForCopy(copyEventValue);
             return true;
         }
-        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint pool = MetalObjcRuntime3D.FnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnPoolPush) : (nint)0;
         bool ok = false;
         try {
-            nint gfxCb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            nint gfxCb = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, this.mtl.RawCommandQueue, MetalObjcRuntime3D.SelCmdBuffer);
             if (gfxCb != (nint)0) {
-                NativeMemory.InvokeVoid(fnSend, gfxCb, selEncodeWaitEvent, this.sharedEvent, copyEventValue);
-                NativeMemory.InvokeVoid(fnSend, gfxCb, selCommit);
+                NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, gfxCb, selEncodeWaitEvent, this.sharedEvent, copyEventValue);
+                NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, gfxCb, MetalObjcRuntime3D.SelCommit);
                 this.mtl.NoteSubmitted(gfxCb);
                 ok = true;
             }
         } finally {
-            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            if (pool != (nint)0 && MetalObjcRuntime3D.FnPoolPop != (nint)0) { NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnPoolPop, pool); }
         }
         return ok;
 #else
@@ -331,21 +294,21 @@ public sealed class MetalAsyncCopyQueue3D : IDisposable {
         if (copyEventValue != 0UL && (this.sharedEvent == (nint)0 || selEncodeWaitEvent == (nint)0)) {
             this.WaitForCopy(copyEventValue);
         }
-        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint pool = MetalObjcRuntime3D.FnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnPoolPush) : (nint)0;
         bool ok = false;
         try {
-            nint gfxCb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            nint gfxCb = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, this.mtl.RawCommandQueue, MetalObjcRuntime3D.SelCmdBuffer);
             if (gfxCb != (nint)0) {
                 if (copyEventValue != 0UL && this.sharedEvent != (nint)0 && selEncodeWaitEvent != (nint)0) {
-                    NativeMemory.InvokeVoid(fnSend, gfxCb, selEncodeWaitEvent, this.sharedEvent, copyEventValue);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, gfxCb, selEncodeWaitEvent, this.sharedEvent, copyEventValue);
                 }
                 recordGraphics(gfxCb);
-                NativeMemory.InvokeVoid(fnSend, gfxCb, selCommit);
+                NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, gfxCb, MetalObjcRuntime3D.SelCommit);
                 this.mtl.NoteSubmitted(gfxCb);
                 ok = true;
             }
         } finally {
-            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            if (pool != (nint)0 && MetalObjcRuntime3D.FnPoolPop != (nint)0) { NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnPoolPop, pool); }
         }
         return ok;
 #else
@@ -362,8 +325,8 @@ public sealed class MetalAsyncCopyQueue3D : IDisposable {
                 if (this.slotPendingCbs[i] != (nint)0 && this.slotEventVals[i] >= target) {
                     nint cb = this.slotPendingCbs[i];
                     this.slotPendingCbs[i] = (nint)0;
-                    NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
-                    NativeMemory.InvokeVoid(fnSend, cb, selRelease);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelWaitCompleted);
+                    NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelRelease);
                     if (this.IsComplete(target)) { return; }
                 }
             }
@@ -379,8 +342,8 @@ public sealed class MetalAsyncCopyQueue3D : IDisposable {
             nint cb = this.slotPendingCbs[i];
             if (cb != (nint)0) {
                 this.slotPendingCbs[i] = (nint)0;
-                NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
-                NativeMemory.InvokeVoid(fnSend, cb, selRelease);
+                NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelWaitCompleted);
+                NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelRelease);
             }
         }
 #endif
@@ -394,9 +357,9 @@ public sealed class MetalAsyncCopyQueue3D : IDisposable {
         if (prevCb != (nint)0) {
             this.slotPendingCbs[slot] = (nint)0;
             if (!this.IsComplete(this.slotEventVals[slot])) {
-                NativeMemory.InvokeVoid(fnSend, prevCb, selWaitCompleted);
+                NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, prevCb, MetalObjcRuntime3D.SelWaitCompleted);
             }
-            NativeMemory.InvokeVoid(fnSend, prevCb, selRelease);
+            NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, prevCb, MetalObjcRuntime3D.SelRelease);
         }
         return slot;
     }
@@ -405,12 +368,12 @@ public sealed class MetalAsyncCopyQueue3D : IDisposable {
         this.copyEventVal = this.copyEventVal + 1UL;
         ulong target = this.copyEventVal;
         if (this.sharedEvent != (nint)0 && selEncodeSignalEvent != (nint)0) {
-            NativeMemory.InvokeVoid(fnSend, cb, selEncodeSignalEvent, this.sharedEvent, target);
+            NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, cb, selEncodeSignalEvent, this.sharedEvent, target);
         }
-        NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+        NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelRetain);
         this.slotPendingCbs[slot] = cb;
         this.slotEventVals[slot] = target;
-        NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+        NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelCommit);
         return target;
     }
 #endif
@@ -427,11 +390,11 @@ public sealed class MetalAsyncCopyQueue3D : IDisposable {
         }
 #if (MACOS || IOS) && ARM64
         if (this.sharedEvent != (nint)0) {
-            NativeMemory.InvokeVoid(fnSend, this.sharedEvent, selRelease);
+            NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, this.sharedEvent, MetalObjcRuntime3D.SelRelease);
             this.sharedEvent = (nint)0;
         }
         if (this.copyQueue != (nint)0) {
-            NativeMemory.InvokeVoid(fnSend, this.copyQueue, selRelease);
+            NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, this.copyQueue, MetalObjcRuntime3D.SelRelease);
             this.copyQueue = (nint)0;
         }
 #endif

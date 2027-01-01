@@ -4,8 +4,6 @@
 //   1. BuildBinPathsSpirv (Compute 8×8×1): 16×16 屏幕瓦片无原子包围盒分箱；
 //   2. BuildRasterizeTilesSpirv (Compute 16×16×1): 4×4 RGSS 16× SSAA 精确解析绕数求值（Non-Zero / Even-Odd）与多层 Alpha 合成。
 
-using System;
-using Zan.Render3D.Rhi.Vulkan;
 
 namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 

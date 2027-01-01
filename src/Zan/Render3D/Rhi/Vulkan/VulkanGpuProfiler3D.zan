@@ -6,7 +6,6 @@
 //   - 与 D3D12GpuProfiler3D / MetalGpuProfiler3D API 完全齐平，打通三后端 LastGpuFrameMs 与 DRS 动态分辨率闭环。
 
 using System;
-using System.Runtime.InteropServices;
 
 namespace Zan.Render3D.Rhi.Vulkan;
 

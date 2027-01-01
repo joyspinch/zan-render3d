@@ -7,10 +7,8 @@
 //   - Gram-Schmidt 正交化 TBN + Cook-Torrance GGX PBR + ACES Filmic + D32 硬件深度 + ReadbackRgba8 与 D3D12Swapchain3D 兼容。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 using Zan.Render3D.Rhi.D3D12;
-using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 

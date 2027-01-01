@@ -1,6 +1,5 @@
 // MetalVolumetricWboitConfig3D.zan: Apple Metal Froxel 3D 体积光雾与硬件 2-MRT WBOIT 透明合成配置参数。
 
-using System;
 
 namespace Zan.Render3D.Rhi.Metal.Pipelines;
 

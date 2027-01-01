@@ -7,10 +7,8 @@
 //   - 零 CPU 回读直接衔接 D3D12RasterPipeline3D / D3D12InstancedShadowPipeline3D / D3D12SkinnedPipeline3D 与 D3D12Swapchain3D。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 using Zan.Render3D.Rhi.D3D12;
-using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 

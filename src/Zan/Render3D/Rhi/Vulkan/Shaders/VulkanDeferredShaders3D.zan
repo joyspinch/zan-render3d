@@ -10,8 +10,6 @@
 //     256 线程协作并行剔除最多 1024 盏动态点光源（单瓦片最多保留 128 盏活跃点光），随后逐像素执行
 //     太阳光 Cook-Torrance GGX + 半球/反射 IBL + 瓦片点光循环 + ACES Filmic 色调映射。
 
-using System;
-using Zan.Render3D.Rhi.Vulkan;
 
 namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 
@@ -441,6 +439,10 @@ internal static class VulkanDeferredShaders3D {
         uint minYi = b.NewId(); b.Emit4(61, tI32, minYi, sMinY);
         uint minZi = b.NewId(); b.Emit4(61, tI32, minZi, sMinZ);
         uint maxYi = b.NewId(); b.Emit4(61, tI32, maxYi, sMaxY);
+        return EmitDeferredTiledLightBody(b, extGlsl, tBool, tF32, tI32, tU32, tV3, tV4, tIV2, tSampImg, tImgSto, pUboV4, pWgU32, vG0, vG1, vOutImg, vLights, sMaxZ, sTileCnt, sTileLights, cU128, cI0, cU0, cU1, cU2, cU256, cMemBar, cZero, cTiny, cEps, c004, c0125, c035, cHalf, c075, cOne, cTwo, cFour, cPi, cInv256, cSunGlow, cV3Zero, cV3One, cV3004, cV3AcesA, cV3AcesB, cV3AcesC, cV3AcesD, cV3AcesE, lLoopI, lLightK, lPtAcc, uCam, uFwd, uRgt, uUp, uSun, uSCl, uZen, uHor, uGnd, gx, gy, lidx, inBounds, uvU, uvV, uv2, gPos4, isGeo, totalLights, minXi, maxXi, lblPostCull, minYi, minZi, maxYi);
+    }
+
+    private static uint[] EmitDeferredTiledLightBody(SpirvBuilder3D b, uint extGlsl, uint tBool, uint tF32, uint tI32, uint tU32, uint tV3, uint tV4, uint tIV2, uint tSampImg, uint tImgSto, uint pUboV4, uint pWgU32, uint vG0, uint vG1, uint vOutImg, uint vLights, uint sMaxZ, uint sTileCnt, uint sTileLights, uint cU128, uint cI0, uint cU0, uint cU1, uint cU2, uint cU256, uint cMemBar, uint cZero, uint cTiny, uint cEps, uint c004, uint c0125, uint c035, uint cHalf, uint c075, uint cOne, uint cTwo, uint cFour, uint cPi, uint cInv256, uint cSunGlow, uint cV3Zero, uint cV3One, uint cV3004, uint cV3AcesA, uint cV3AcesB, uint cV3AcesC, uint cV3AcesD, uint cV3AcesE, uint lLoopI, uint lLightK, uint lPtAcc, uint uCam, uint uFwd, uint uRgt, uint uUp, uint uSun, uint uSCl, uint uZen, uint uHor, uint uGnd, uint gx, uint gy, uint lidx, uint inBounds, uint uvU, uint uvV, uint uv2, uint gPos4, uint isGeo, uint totalLights, uint minXi, uint maxXi, uint lblPostCull, uint minYi, uint minZi, uint maxYi) {
         uint maxZi = b.NewId(); b.Emit4(61, tI32, maxZi, sMaxZ);
         uint fMinX = b.NewId(); b.Emit4(111, tF32, fMinX, minXi);
         uint fMinY = b.NewId(); b.Emit4(111, tF32, fMinY, minYi);

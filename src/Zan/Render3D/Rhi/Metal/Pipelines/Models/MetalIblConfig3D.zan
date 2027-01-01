@@ -1,6 +1,5 @@
 // MetalIblConfig3D.zan: Apple Metal GPU Compute IBL 实时烘焙配置参数（程序天空、太阳光强与预滤波粗糙度）。
 
-using System;
 
 namespace Zan.Render3D.Rhi.Metal.Pipelines;
 

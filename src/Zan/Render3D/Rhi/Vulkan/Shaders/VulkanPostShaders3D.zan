@@ -5,8 +5,6 @@
 //   2. BuildGaussianBlurComputeSpirv：9-tap 可分离高斯模糊（水平/垂直通用，PushConstants 控制方向与扩散）；
 //   3. BuildCompositeFxaaBloomComputeSpirv：亮度感知 FXAA 边缘抗锯齿 + Bloom 辉光叠加 + 曝光 + 暗角合成。
 
-using System;
-using Zan.Render3D.Rhi.Vulkan;
 
 namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 

@@ -2,7 +2,6 @@
 // 仅在 WINDOWS 平台动态加载 d3d12.dll / dxgi.dll / kernel32.dll，其他平台编译期安全降级返回不可用。
 
 using System;
-using System.Runtime.InteropServices;
 
 namespace Zan.Render3D.Rhi.D3D12;
 

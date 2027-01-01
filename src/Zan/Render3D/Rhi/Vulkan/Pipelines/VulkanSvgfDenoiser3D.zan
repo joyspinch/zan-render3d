@@ -6,7 +6,6 @@
 //   3. Pass 3 (Finalize): 输出干净 RGBA8_UNORM 图像并翻转时间历史乒乓槽（批量图像屏障、零热路径堆分配）。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 using Zan.Render3D.Rhi.Vulkan;
 using Zan.Render3D.Rhi.Vulkan.Shaders;

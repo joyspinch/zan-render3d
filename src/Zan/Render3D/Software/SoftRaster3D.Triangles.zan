@@ -1,6 +1,5 @@
 using System;
 using System.Runtime.Intrinsics;
-using System.Threading;
 
 namespace Zan.Render3D.Software;
 
@@ -266,6 +265,10 @@ public sealed partial class SoftRaster3D {
         float px0 = (float)x0 + 0.5f;
         Vector128 vEid = fastIds ? Vector128.Create(eid) : default;
 
+        return RasterizeTriScanlines(colorPtr, depthPtr, idPtr, W, bandHiZ, bandYs, chunksPerRow, writeIds, depthTest, depthWrite, blend, x0, x1, y0, y1, az, bz, cz, invArea, k0, h0, p0x, p0y, azA, k1, h1, p1x, p1y, bzA, k2, h2, p2x, p2y, czA, dzdx, narrowRows, e0dx, e1dx, e2dx, color, depth, ids, eid, written, constColor, constPacked, aw, bw, cw, ar, ag, ab, aa, br, bg, bb, ba, cr, cg, cb, ca, allOpaqueAlpha, allPositiveAlpha, awA, bwA, cwA, arA, brA, crA, agA, bgA, cgA, abA, bbA, cbA, aaA, baA, caA, diwdx, drdx, dgdx, dbdx, fastIds, fastOpaqueGouraud, fastBlend, px0, vEid);
+    }
+
+    private static long RasterizeTriScanlines(nint colorPtr, nint depthPtr, nint idPtr, int W, nint bandHiZ, int bandYs, int chunksPerRow, bool writeIds, bool depthTest, bool depthWrite, bool blend, int x0, int x1, int y0, int y1, float az, float bz, float cz, float invArea, float k0, float h0, float p0x, float p0y, float azA, float k1, float h1, float p1x, float p1y, float bzA, float k2, float h2, float p2x, float p2y, float czA, float dzdx, bool narrowRows, float e0dx, float e1dx, float e2dx, Span<uint> color, Span<float> depth, Span<int> ids, int eid, long written, bool constColor, uint constPacked, float aw, float bw, float cw, float ar, float ag, float ab, float aa, float br, float bg, float bb, float ba, float cr, float cg, float cb, float ca, bool allOpaqueAlpha, bool allPositiveAlpha, float awA, float bwA, float cwA, float arA, float brA, float crA, float agA, float bgA, float cgA, float abA, float bbA, float cbA, float aaA, float baA, float caA, float diwdx, float drdx, float dgdx, float dbdx, bool fastIds, bool fastOpaqueGouraud, bool fastBlend, float px0, Vector128 vEid) {
         for (int y = y0; y < y1; y = y + 1) {
             float py = (float)y + 0.5f;
             float c0 = h0 * (py - p0y) + k0 * p0x;

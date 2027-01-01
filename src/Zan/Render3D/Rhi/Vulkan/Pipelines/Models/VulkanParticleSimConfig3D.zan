@@ -1,6 +1,5 @@
 // VulkanParticleSimConfig3D.zan: 纯 Zan Vulkan GPU Compute 粒子物理模拟配置参数。
 
-using System;
 
 namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
 

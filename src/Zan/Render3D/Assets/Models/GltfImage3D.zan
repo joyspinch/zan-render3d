@@ -11,10 +11,6 @@
 //       * 自动法线补全与 Gram-Schmidt 切线生成。
 
 using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Text;
 
 namespace Zan.Render3D.Assets;
 

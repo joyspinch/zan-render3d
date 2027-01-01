@@ -6,11 +6,6 @@
 //   - 双 2D 硬件纹理通道（Albedo t1 + Tangent-Space NormalMap t2 + Static Linear Sampler s0，内置白贴图与平法线默认纹理）；
 //   - Gram-Schmidt 正交化 TBN + Cook-Torrance GGX PBR + ACES Filmic + D32 硬件深度 + ReadbackRgba8 与 D3D12Swapchain3D 兼容。
 
-using System;
-using System.Runtime.InteropServices;
-using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.D3D12;
-using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 

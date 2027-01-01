@@ -7,10 +7,8 @@
 //   - 内置 Halton(2,3) 亚像素抖动矩阵生成器（ComputeHaltonJitter / BuildJitteredViewProj），输出可零拷贝串联 D3D12PostProcess3D。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 using Zan.Render3D.Rhi.D3D12;
-using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 

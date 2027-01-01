@@ -6,7 +6,6 @@
 //   - 正常吞吐下 CPU 命令编码与 Apple GPU 瓦片执行完全重叠。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Rhi.Metal;
@@ -33,46 +32,14 @@ public sealed class MetalFrameRing3D : IDisposable {
 
 #if (MACOS || IOS) && ARM64
     private static bool selsLoaded;
-    private static nint fnSend;
-    private static nint fnSelReg;
-    private static nint fnPoolPush;
-    private static nint fnPoolPop;
-
-    private static nint selRetain;
-    private static nint selRelease;
-    private static nint selCmdBuffer;
-    private static nint selCommit;
-    private static nint selWaitCompleted;
     private static nint selStatus;
 
-    private static nint RegSel(string name) {
-        nint p = Marshal.StringToHGlobalUtf8(name);
-        if (p == (nint)0) { return (nint)0; }
-        try {
-            return NativeMemory.Invoke<nint>(fnSelReg, p);
-        } finally {
-            Marshal.FreeHGlobal(p);
-        }
-    }
-
     private static bool LoadSelectors() {
-        if (selsLoaded) { return fnSend != (nint)0 && selCmdBuffer != (nint)0; }
+        if (!MetalObjcRuntime3D.Ensure()) { return false; }
+        if (selsLoaded) { return true; }
         selsLoaded = true;
-        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
-        if (objc == (nint)0) { return false; }
-        fnSend = Interop.Symbol(objc, "objc_msgSend");
-        fnSelReg = Interop.Symbol(objc, "sel_registerName");
-        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
-        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
-        if (fnSend == (nint)0 || fnSelReg == (nint)0) { return false; }
-
-        selRetain = RegSel("retain");
-        selRelease = RegSel("release");
-        selCmdBuffer = RegSel("commandBuffer");
-        selCommit = RegSel("commit");
-        selWaitCompleted = RegSel("waitUntilCompleted");
-        selStatus = RegSel("status");
-        return selCmdBuffer != (nint)0 && selCommit != (nint)0 && selWaitCompleted != (nint)0;
+        selStatus = MetalObjcRuntime3D.RegSel("status");
+        return true;
     }
 #endif
 
@@ -131,12 +98,12 @@ public sealed class MetalFrameRing3D : IDisposable {
         nint cb = this.slotCbs[s];
         if (cb == (nint)0) { return; }
         this.slotCbs[s] = (nint)0;
-        ulong st = selStatus != (nint)0 ? NativeMemory.Invoke<ulong>(fnSend, cb, selStatus) : 0UL;
+        ulong st = selStatus != (nint)0 ? NativeMemory.Invoke<ulong>(MetalObjcRuntime3D.FnSend, cb, selStatus) : 0UL;
         if (st < MtlCmdBufStatusCompleted) {
             this.waitCount = this.waitCount + 1L;
-            NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+            NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelWaitCompleted);
         }
-        NativeMemory.InvokeVoid(fnSend, cb, selRelease);
+        NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelRelease);
 #endif
     }
 
@@ -149,19 +116,19 @@ public sealed class MetalFrameRing3D : IDisposable {
         this.WaitAndReleaseSlot(s);
 
         if (this.activeCbs[s] != (nint)0) {
-            NativeMemory.InvokeVoid(fnSend, this.activeCbs[s], selRelease);
+            NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, this.activeCbs[s], MetalObjcRuntime3D.SelRelease);
             this.activeCbs[s] = (nint)0;
         }
 
-        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint pool = MetalObjcRuntime3D.FnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnPoolPush) : (nint)0;
         nint cb = (nint)0;
         try {
-            cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            cb = NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, this.mtl.RawCommandQueue, MetalObjcRuntime3D.SelCmdBuffer);
             if (cb != (nint)0) {
-                NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+                NativeMemory.Invoke<nint>(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelRetain);
             }
         } finally {
-            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            if (pool != (nint)0 && MetalObjcRuntime3D.FnPoolPop != (nint)0) { NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnPoolPop, pool); }
         }
         if (cb == (nint)0) { return false; }
 
@@ -196,7 +163,7 @@ public sealed class MetalFrameRing3D : IDisposable {
         nint cb = this.activeCbs[slot];
         if (cb == (nint)0) { return false; }
         this.activeCbs[slot] = (nint)0;
-        NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+        NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, cb, MetalObjcRuntime3D.SelCommit);
         this.mtl.NoteSubmitted(cb);
         this.slotCbs[slot] = cb;
         this.cursor = (slot + 1) % FrameCount;
@@ -230,11 +197,11 @@ public sealed class MetalFrameRing3D : IDisposable {
 #if (MACOS || IOS) && ARM64
         for (int i = 0; i < FrameCount; i = i + 1) {
             if (this.activeCbs != null && this.activeCbs[i] != (nint)0) {
-                NativeMemory.InvokeVoid(fnSend, this.activeCbs[i], selRelease);
+                NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, this.activeCbs[i], MetalObjcRuntime3D.SelRelease);
                 this.activeCbs[i] = (nint)0;
             }
             if (this.slotCbs != null && this.slotCbs[i] != (nint)0) {
-                NativeMemory.InvokeVoid(fnSend, this.slotCbs[i], selRelease);
+                NativeMemory.InvokeVoid(MetalObjcRuntime3D.FnSend, this.slotCbs[i], MetalObjcRuntime3D.SelRelease);
                 this.slotCbs[i] = (nint)0;
             }
         }

@@ -6,7 +6,6 @@
 //   3. BuildPrefilterSpirv: 16 样本 GGX 重要性采样烘焙预滤波镜面环境反射图。
 
 using System;
-using Zan.Render3D.Rhi.Vulkan;
 
 namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 

@@ -1,4 +1,3 @@
-using System;
 using Zan.Render3D.Abstractions;
 using Zan.Render3D.Quality;
 using Zan.Render3D.Software;

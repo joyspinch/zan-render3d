@@ -1,0 +1,276 @@
+// MetalObjcRuntime3D.zan: Apple Metal 共享 ObjC 运行时选择器、管线构建、纹理创建与回读内核。
+// 统一收拢各 Metal 管线与裁剪器中重复的 libobjc 动态符号与选择器注册，单次加载、零额外分配。
+
+using System;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+internal sealed class MetalObjcRuntime3D {
+#if (MACOS || IOS) && ARM64
+    private static bool loaded;
+    internal static nint FnSend;
+    internal static nint FnGetClass;
+    internal static nint FnSelReg;
+    internal static nint FnPoolPush;
+    internal static nint FnPoolPop;
+
+    internal static nint ClsNsString;
+    internal static nint ClsTexDesc;
+    internal static nint ClsRenderPsoDesc;
+    internal static nint ClsDepthDesc;
+    internal static nint ClsRenderPassDesc;
+
+    internal static nint SelRelease;
+    internal static nint SelRetain;
+    internal static nint SelAlloc;
+    internal static nint SelInit;
+    internal static nint SelStringUtf8;
+    internal static nint SelNewLibSrc;
+    internal static nint SelNewFuncName;
+    internal static nint SelNewComputePso;
+    internal static nint SelTex2DDesc;
+    internal static nint SelSetUsage;
+    internal static nint SelSetStorageMode;
+    internal static nint SelNewTex;
+    internal static nint SelCmdBuffer;
+    internal static nint SelComputeEncoder;
+    internal static nint SelBlitEncoder;
+    internal static nint SelSetComputePso;
+    internal static nint SelSetBuffer;
+    internal static nint SelSetTexture;
+    internal static nint SelDispatchThreadgroups;
+    internal static nint SelCopyTexToBuf;
+    internal static nint SelEndEncoding;
+    internal static nint SelCommit;
+    internal static nint SelWaitCompleted;
+    internal static nint SelSetVertexFunc;
+    internal static nint SelSetFragmentFunc;
+    internal static nint SelColorAttachments;
+    internal static nint SelObjAtIdx;
+    internal static nint SelSetPixelFormat;
+    internal static nint SelSetDepthPixelFormat;
+    internal static nint SelNewRenderPso;
+    internal static nint SelSetDepthCompare;
+    internal static nint SelSetDepthWrite;
+    internal static nint SelNewDepthStencil;
+    internal static nint SelRenderPassDesc;
+    internal static nint SelSetTex;
+    internal static nint SelSetLoadAction;
+    internal static nint SelSetStoreAction;
+    internal static nint SelSetClearColor;
+    internal static nint SelDepthAttachment;
+    internal static nint SelSetClearDepth;
+    internal static nint SelRenderEncoder;
+    internal static nint SelSetRenderPso;
+    internal static nint SelSetDepthStencil;
+    internal static nint SelSetCullMode;
+    internal static nint SelSetVertexBuffer;
+    internal static nint SelSetFragmentBuffer;
+    internal static nint SelSetFragmentTexture;
+    internal static nint SelDrawIndexed;
+    internal static nint SelDrawIndexedInstanced;
+    internal static nint SelDrawPrimitives;
+
+    internal static nint RegSel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.Invoke<nint>(FnSelReg, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    internal static nint GetCls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.Invoke<nint>(FnGetClass, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    internal static nint MakeNsString(string text) {
+        nint p = Marshal.StringToHGlobalUtf8(text);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.Invoke<nint>(FnSend, ClsNsString, SelStringUtf8, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    internal static bool Ensure() {
+        if (loaded) { return FnSend != (nint)0 && ClsTexDesc != (nint)0; }
+        loaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objc == (nint)0) { return false; }
+        FnSend = Interop.Symbol(objc, "objc_msgSend");
+        FnGetClass = Interop.Symbol(objc, "objc_getClass");
+        FnSelReg = Interop.Symbol(objc, "sel_registerName");
+        FnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        FnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (FnSend == (nint)0 || FnGetClass == (nint)0 || FnSelReg == (nint)0) { return false; }
+        ClsNsString = GetCls("NSString");
+        ClsTexDesc = GetCls("MTLTextureDescriptor");
+        ClsRenderPsoDesc = GetCls("MTLRenderPipelineDescriptor");
+        ClsDepthDesc = GetCls("MTLDepthStencilDescriptor");
+        ClsRenderPassDesc = GetCls("MTLRenderPassDescriptor");
+        if (ClsNsString == (nint)0 || ClsTexDesc == (nint)0) { return false; }
+
+        SelRelease = RegSel("release");
+        SelRetain = RegSel("retain");
+        SelAlloc = RegSel("alloc");
+        SelInit = RegSel("init");
+        SelStringUtf8 = RegSel("stringWithUTF8String:");
+        SelNewLibSrc = RegSel("newLibraryWithSource:options:error:");
+        SelNewFuncName = RegSel("newFunctionWithName:");
+        SelNewComputePso = RegSel("newComputePipelineStateWithFunction:error:");
+        SelTex2DDesc = RegSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
+        SelSetUsage = RegSel("setUsage:");
+        SelSetStorageMode = RegSel("setStorageMode:");
+        SelNewTex = RegSel("newTextureWithDescriptor:");
+        SelCmdBuffer = RegSel("commandBuffer");
+        SelComputeEncoder = RegSel("computeCommandEncoder");
+        SelBlitEncoder = RegSel("blitCommandEncoder");
+        SelSetComputePso = RegSel("setComputePipelineState:");
+        SelSetBuffer = RegSel("setBuffer:offset:atIndex:");
+        SelSetTexture = RegSel("setTexture:atIndex:");
+        SelDispatchThreadgroups = RegSel("dispatchThreadgroups:threadsPerThreadgroup:");
+        SelCopyTexToBuf = RegSel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:");
+        SelEndEncoding = RegSel("endEncoding");
+        SelCommit = RegSel("commit");
+        SelWaitCompleted = RegSel("waitUntilCompleted");
+        SelSetVertexFunc = RegSel("setVertexFunction:");
+        SelSetFragmentFunc = RegSel("setFragmentFunction:");
+        SelColorAttachments = RegSel("colorAttachments");
+        SelObjAtIdx = RegSel("objectAtIndexedSubscript:");
+        SelSetPixelFormat = RegSel("setPixelFormat:");
+        SelSetDepthPixelFormat = RegSel("setDepthAttachmentPixelFormat:");
+        SelNewRenderPso = RegSel("newRenderPipelineStateWithDescriptor:error:");
+        SelSetDepthCompare = RegSel("setDepthCompareFunction:");
+        SelSetDepthWrite = RegSel("setDepthWriteEnabled:");
+        SelNewDepthStencil = RegSel("newDepthStencilStateWithDescriptor:");
+        SelRenderPassDesc = RegSel("renderPassDescriptor");
+        SelSetTex = RegSel("setTexture:");
+        SelSetLoadAction = RegSel("setLoadAction:");
+        SelSetStoreAction = RegSel("setStoreAction:");
+        SelSetClearColor = RegSel("setClearColor:");
+        SelDepthAttachment = RegSel("depthAttachment");
+        SelSetClearDepth = RegSel("setClearDepth:");
+        SelRenderEncoder = RegSel("renderCommandEncoderWithDescriptor:");
+        SelSetRenderPso = RegSel("setRenderPipelineState:");
+        SelSetDepthStencil = RegSel("setDepthStencilState:");
+        SelSetCullMode = RegSel("setCullMode:");
+        SelSetVertexBuffer = RegSel("setVertexBuffer:offset:atIndex:");
+        SelSetFragmentBuffer = RegSel("setFragmentBuffer:offset:atIndex:");
+        SelSetFragmentTexture = RegSel("setFragmentTexture:atIndex:");
+        SelDrawIndexed = RegSel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:");
+        SelDrawIndexedInstanced = RegSel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:");
+        SelDrawPrimitives = RegSel("drawPrimitives:vertexStart:vertexCount:");
+        return true;
+    }
+
+    internal static nint PoolPush() {
+        return FnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(FnPoolPush) : (nint)0;
+    }
+
+    internal static void PoolPop(nint pool) {
+        if (pool != (nint)0 && FnPoolPop != (nint)0) { NativeMemory.InvokeVoid(FnPoolPop, pool); }
+    }
+
+    internal static void Release(nint obj) {
+        if (obj != (nint)0 && FnSend != (nint)0) { NativeMemory.InvokeVoid(FnSend, obj, SelRelease); }
+    }
+
+    internal static nint Retain(nint obj) {
+        return (obj != (nint)0 && FnSend != (nint)0) ? NativeMemory.Invoke<nint>(FnSend, obj, SelRetain) : (nint)0;
+    }
+
+    internal static nint CompileLibrary(nint dev, string msl) {
+        nint err = (nint)0;
+        return NativeMemory.Invoke<nint>(FnSend, dev, SelNewLibSrc, MakeNsString(msl), (nint)0, ref err);
+    }
+
+    internal static nint CreateComputePso(nint dev, nint lib, string fnName) {
+        nint fn = NativeMemory.Invoke<nint>(FnSend, lib, SelNewFuncName, MakeNsString(fnName));
+        if (fn == (nint)0) { return (nint)0; }
+        try {
+            nint err = (nint)0;
+            return NativeMemory.Invoke<nint>(FnSend, dev, SelNewComputePso, fn, ref err);
+        } finally {
+            NativeMemory.InvokeVoid(FnSend, fn, SelRelease);
+        }
+    }
+
+    internal static nint CreatePrivateTex2D(nint dev, int w, int h, ulong pixelFormat, ulong usage) {
+        nint td = NativeMemory.Invoke<nint>(FnSend, ClsTexDesc, SelTex2DDesc, pixelFormat, (ulong)w, (ulong)h, 0);
+        if (td == (nint)0) { return (nint)0; }
+        NativeMemory.InvokeVoid(FnSend, td, SelSetUsage, usage);
+        NativeMemory.InvokeVoid(FnSend, td, SelSetStorageMode, 2UL);
+        return NativeMemory.Invoke<nint>(FnSend, dev, SelNewTex, td);
+    }
+
+    internal static nint CreatePrivateRwTex(nint dev, int w, int h) {
+        return CreatePrivateTex2D(dev, w, h, 70UL, 3UL);
+    }
+
+    internal static void WaitFence(ref nint fence) {
+        nint f = fence;
+        if (f == (nint)0) { return; }
+        fence = (nint)0;
+        NativeMemory.InvokeVoid(FnSend, f, SelWaitCompleted);
+        NativeMemory.InvokeVoid(FnSend, f, SelRelease);
+    }
+
+    internal static void WaitFenceSlot(nint[] fences, int slot) {
+        if (fences == null || slot < 0 || slot >= fences.Length) { return; }
+        nint f = fences[slot];
+        if (f == (nint)0) { return; }
+        fences[slot] = (nint)0;
+        NativeMemory.InvokeVoid(FnSend, f, SelWaitCompleted);
+        NativeMemory.InvokeVoid(FnSend, f, SelRelease);
+    }
+
+    internal static void WaitAllFences(nint[] fences) {
+        if (fences == null) { return; }
+        for (int i = 0; i < fences.Length; i = i + 1) { WaitFenceSlot(fences, i); }
+    }
+
+    internal static bool ReadbackTex2DRgba8(MetalDevice3D mtl, nint texObj, int w, int h, ref long readbackBuf, nint dstRgbaPtr) {
+        if (mtl == null || !mtl.IsReady || texObj == (nint)0 || dstRgbaPtr == (nint)0 || w <= 0 || h <= 0) { return false; }
+        long rbBytes = (long)w * (long)h * 4L;
+        if (readbackBuf == 0L) {
+            readbackBuf = mtl.CreateBuffer(rbBytes, GpuBufferUsage3D.Readback);
+            if (readbackBuf == 0L) { return false; }
+        }
+        nint rbObj = mtl.GetBufferObj(readbackBuf);
+        if (rbObj == (nint)0) { return false; }
+
+        nint pool = PoolPush();
+        nint originSize = (nint)0;
+        bool copied = false;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(FnSend, mtl.RawCommandQueue, SelCmdBuffer);
+            if (cb != (nint)0) {
+                nint blit = NativeMemory.Invoke<nint>(FnSend, cb, SelBlitEncoder);
+                if (blit != (nint)0) {
+                    originSize = NativeMemory.Alloc(48);
+                    if (originSize == (nint)0) { return false; }
+                    NativeMemory.Write<ulong>(originSize + (nint)0,  0UL);
+                    NativeMemory.Write<ulong>(originSize + (nint)8,  0UL);
+                    NativeMemory.Write<ulong>(originSize + (nint)16, 0UL);
+                    NativeMemory.Write<ulong>(originSize + (nint)24, (ulong)w);
+                    NativeMemory.Write<ulong>(originSize + (nint)32, (ulong)h);
+                    NativeMemory.Write<ulong>(originSize + (nint)40, 1UL);
+                    NativeMemory.InvokeVoid(FnSend, blit, SelCopyTexToBuf,
+                        texObj, 0UL, 0UL, originSize, originSize + (nint)24,
+                        rbObj, 0UL, (ulong)(w * 4), (ulong)rbBytes);
+                    NativeMemory.InvokeVoid(FnSend, blit, SelEndEncoding);
+                    NativeMemory.InvokeVoid(FnSend, cb, SelCommit);
+                    NativeMemory.InvokeVoid(FnSend, cb, SelWaitCompleted);
+                    copied = true;
+                }
+            }
+        } finally {
+            if (originSize != (nint)0) { NativeMemory.Free(originSize); }
+            PoolPop(pool);
+        }
+        if (!copied) { return false; }
+        return mtl.ReadbackBuffer(readbackBuf, dstRgbaPtr, rbBytes, 0L);
+    }
+#endif
+}

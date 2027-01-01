@@ -5,8 +5,6 @@
 //   2. BuildCullHiZMdiSpirv (64×1×1): 6 平面视锥 + 距离 LOD + 8 角 AABB 投影 Hi-Z 遮挡测试 + 多桶原子紧凑重排；
 //   3. BuildCompactMdiSpirv (64×1×1): 跳过空桶，紧凑输出 20B VkDrawIndexedIndirectCommand 与 GPU 活跃绘制计数。
 
-using System;
-using Zan.Render3D.Rhi.Vulkan;
 
 namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 

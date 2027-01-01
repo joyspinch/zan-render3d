@@ -7,12 +7,6 @@
 //   - 内置纯 SPIR-V 1.0 Cook-Torrance GGX PBR + Cotangent TBN + ORM + 程序风化 + 半球 IBL + 曝光/ACES；
 //   - 100% 向下兼容旧版仅传 MvpColMajor 的 VulkanDrawItem3D 调用方。
 
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.Vulkan;
-using Zan.Render3D.Rhi.Vulkan.Shaders;
 
 namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
 

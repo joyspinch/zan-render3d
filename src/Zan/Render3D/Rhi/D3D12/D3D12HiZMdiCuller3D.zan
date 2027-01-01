@@ -11,9 +11,7 @@
 //      单次 ExecuteIndirect(cmdSig, maxBuckets, compactArgs, 0, activeCount, 0) 一次绘出全场景全部可见网格与 LOD。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.D3D12.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12;
 

@@ -5,8 +5,6 @@
 //   2. BuildAtrousWaveletSpirv: 5×5 B3-Spline À-Trous 方差引导保边小波滤波 + 精确 w^2 方差协同传播；
 //   3. BuildFinalizeSpirv: 输出干净 RGBA8_UNORM 图像。
 
-using System;
-using Zan.Render3D.Rhi.Vulkan;
 
 namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 

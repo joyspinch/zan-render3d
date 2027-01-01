@@ -6,8 +6,6 @@
 //   - Binding 2: StorageImage gOut (Rgba8, writeonly)
 //   - 单 Pass 8×8×1：主光线 Möller-Trumbore 求交 + 面光源多采样分层圆盘软阴影 + 1 次弹射镜面反射 + ACES Filmic + Gamma 2.2。
 
-using System;
-using Zan.Render3D.Rhi.Vulkan;
 
 namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 
@@ -296,6 +294,10 @@ public static class VulkanRayTracingShaders3D {
         uint lAbsY = Glsl1(b, tF32, extGlsl, 4u, b.Extract(tF32, lightDir, 1u));
         uint lUp = b.NewId(); b.Emit6(169, tV3, lUp, b.BinOp(184, tBool, lAbsY, cF099), cUpY, cUpX);
         uint lT = Glsl1(b, tV3, extGlsl, 69u, b.Ext2(tV3, extGlsl, 67u, lUp, lightDir));
+        return EmitRayTraceBody(b, extGlsl, tBool, tF32, tI32, tU32, tV3, tV4, tIV2, pUniV4, tStore8, vTris, vOut, cFalse, cTrue, cI0, cU0, cU1, cU2, cU3, cU4, cF0, cF0001, cF0002, cF0005, cF001, cF014, cF086, cF05, cF1, cFEps, cFBig, cFTau, cFH1, cFH2, cFH3, cFH4, cAcesA, cAcesB, cAcesC, cAcesD, cAcesE, cV3Zero, cV3One, cV3InvGam, cSkyLo, cSkyHi, lblShHdr, lblShBody, lblSaHdr, lblSaBody, lblSaHit, lblSaCont, lblSaEnd, lblShCont, lblShEnd, lblRefl, lblR1Hdr, lblR1Body, lblR1Upd, lblR1Cont, lblR1End, lblRHit, lblRsaHdr, lblRsaBody, lblRsaHit, lblRsaCont, lblRsaEnd, lblReflMerge, lblWrite, lblEnd, vCol, vRCol, vBestT, vBestIdx, vHit, vI, vS, vLit, vOcc, vJ, px, py, sCntU, triCntU, exposure, lightDir, lightAng, reflStr, fx, fy, dir, hRefl, hAlbedo, N, shOrig, lT);
+    }
+
+    private static uint[] EmitRayTraceBody(SpirvBuilder3D b, uint extGlsl, uint tBool, uint tF32, uint tI32, uint tU32, uint tV3, uint tV4, uint tIV2, uint pUniV4, uint tStore8, uint vTris, uint vOut, uint cFalse, uint cTrue, uint cI0, uint cU0, uint cU1, uint cU2, uint cU3, uint cU4, uint cF0, uint cF0001, uint cF0002, uint cF0005, uint cF001, uint cF014, uint cF086, uint cF05, uint cF1, uint cFEps, uint cFBig, uint cFTau, uint cFH1, uint cFH2, uint cFH3, uint cFH4, uint cAcesA, uint cAcesB, uint cAcesC, uint cAcesD, uint cAcesE, uint cV3Zero, uint cV3One, uint cV3InvGam, uint cSkyLo, uint cSkyHi, uint lblShHdr, uint lblShBody, uint lblSaHdr, uint lblSaBody, uint lblSaHit, uint lblSaCont, uint lblSaEnd, uint lblShCont, uint lblShEnd, uint lblRefl, uint lblR1Hdr, uint lblR1Body, uint lblR1Upd, uint lblR1Cont, uint lblR1End, uint lblRHit, uint lblRsaHdr, uint lblRsaBody, uint lblRsaHit, uint lblRsaCont, uint lblRsaEnd, uint lblReflMerge, uint lblWrite, uint lblEnd, uint vCol, uint vRCol, uint vBestT, uint vBestIdx, uint vHit, uint vI, uint vS, uint vLit, uint vOcc, uint vJ, uint px, uint py, uint sCntU, uint triCntU, uint exposure, uint lightDir, uint lightAng, uint reflStr, uint fx, uint fy, uint dir, uint hRefl, uint hAlbedo, uint N, uint shOrig, uint lT) {
         uint lB = b.Ext2(tV3, extGlsl, 67u, lightDir, lT);
         uint pxHashBase = b.BinOp(129, tF32, b.BinOp(133, tF32, fx, cFH1), b.BinOp(133, tF32, fy, cFH2));
         uint sCntF = b.NewId(); b.Emit4(112, tF32, sCntF, sCntU);

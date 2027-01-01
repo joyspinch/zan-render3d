@@ -6,8 +6,6 @@
 //     自动判定硬件档位并给出安全不崩溃的渲染预算（CSM 瓦片尺寸自动钳位 <= maxTex2D/3，
 //     移动端 TBDR 或不支持 RGBA16F MRT / 256 线程工作组的设备自动切换 ForwardCsm3Cascade）。
 
-using System;
-using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Rhi.Vulkan;
 

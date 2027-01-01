@@ -7,13 +7,7 @@
 //   - 双 2D 纹理通道（Albedo texture(0) + Tangent-Space NormalMap texture(1) + MSL constexpr linear sampler）；
 //   - Gram-Schmidt 正交化 TBN + Cook-Torrance GGX PBR + ACES Filmic，非 Apple 平台安全降级并开放 MSL 契约验证。
 
-using System;
-using System.Runtime.InteropServices;
-using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.D3D12.Pipelines;
-using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
-using Zan.Render3D.Rhi.Metal;
 
 namespace Zan.Render3D.Rhi.Metal.Pipelines;
 

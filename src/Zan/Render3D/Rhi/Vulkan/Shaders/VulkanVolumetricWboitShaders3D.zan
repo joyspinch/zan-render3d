@@ -6,8 +6,6 @@
 //   3. BuildWboitVertSpirv / BuildWboitFragSpirv (2-MRT Graphics): McGuire & Bavoil 加权混合顺序无关半透明（RT0 Accum, RT1 Revealage）；
 //   4. BuildCompositeSpirv (Compute 8×8×1): 背景 + Froxel 体积散射 + WBOIT 合成 + ACES Filmic + Gamma 2.2 输出。
 
-using System;
-using Zan.Render3D.Rhi.Vulkan;
 
 namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 

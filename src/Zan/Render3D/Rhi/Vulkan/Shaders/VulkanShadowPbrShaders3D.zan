@@ -9,8 +9,6 @@
 //   - binding 5: CombinedImageSampler (2D RGBA8 Normal)
 //   - binding 6: CombinedImageSampler (2D RGBA8 ORM: R=AO, G=Roughness, B=Metallic)
 
-using System;
-using Zan.Render3D.Rhi.Vulkan;
 
 namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 
@@ -569,6 +567,10 @@ public static class VulkanShadowPbrShaders3D {
                     b.BinOp(142, tV3, tVec, b.BinOp(133, tF32, invMax, tnx)),
                     b.BinOp(142, tV3, bVec, b.BinOp(133, tF32, invMax, tny))),
                 b.BinOp(142, tV3, nBase, tnz)));
+        return EmitShadowPbrFragBody(b, extGlsl, tBool, tF32, tI32, tV2, tV3, tV4, pUboV4, tSampImg, vInShad, vOutFrag, vShadowTex, vPtLights, vOrmTex, cI0, cI1, cI2, cZero, cNeg1, cTiny, cTiny4, cEps, c004, cInv9, c0125, c025, cHalf, c065, c070, cOne, c145, cFour, cPi, cV3Zero, cV3One, cV3004, cV3AcesA, cV3AcesB, cV3AcesC, cV3AcesD, cV3AcesE, locIdx, locHdr, locN, locAmb, u2, u3, u4, u5, u6, u7, u8, u9, inUv, baseRgb, finalA, wPos, lblAfterNrm, nPert);
+    }
+
+    private static uint[] EmitShadowPbrFragBody(SpirvBuilder3D b, uint extGlsl, uint tBool, uint tF32, uint tI32, uint tV2, uint tV3, uint tV4, uint pUboV4, uint tSampImg, uint vInShad, uint vOutFrag, uint vShadowTex, uint vPtLights, uint vOrmTex, uint cI0, uint cI1, uint cI2, uint cZero, uint cNeg1, uint cTiny, uint cTiny4, uint cEps, uint c004, uint cInv9, uint c0125, uint c025, uint cHalf, uint c065, uint c070, uint cOne, uint c145, uint cFour, uint cPi, uint cV3Zero, uint cV3One, uint cV3004, uint cV3AcesA, uint cV3AcesB, uint cV3AcesC, uint cV3AcesD, uint cV3AcesE, uint locIdx, uint locHdr, uint locN, uint locAmb, uint u2, uint u3, uint u4, uint u5, uint u6, uint u7, uint u8, uint u9, uint inUv, uint baseRgb, uint finalA, uint wPos, uint lblAfterNrm, uint nPert) {
         b.Emit3(62, locN, nPert);
         b.Emit2(249, lblAfterNrm);
         b.Emit2(248, lblAfterNrm);

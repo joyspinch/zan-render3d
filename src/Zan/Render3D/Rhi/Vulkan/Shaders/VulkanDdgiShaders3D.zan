@@ -14,7 +14,6 @@
 //   8: (countX, countY, countZ, raysPerProbe)
 //   9: (triCount, previewW, previewH, frameIdx)
 
-using System;
 
 namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 
@@ -325,6 +324,10 @@ public static class VulkanDdgiShaders3D {
         uint pv = Cross3(b, glsl, tV3, rayD, e2);
         uint det = Dot3(b, tF, e1, pv);
         uint okDet = b.NewId(); b.Emit5(182, tBool, okDet, Ext1(b, glsl, tF, 4u, det), cFEps);
+        return EmitTraceRaysBody(b, glsl, tBool, tF, tU, tI, tV3, tV4, tIV2, tPtrSsboV4, tImg, vTris, vHits, vIrrIn, cU0, cU1, cU2, cU4, cFalse, cTrue, cI4, cI8, cF0, cF1, cFEps, cFTMin, cFNeg02, cF065, cF001, cF25, cV3Zero, cV3One, vLoopI, vBestT, vBestN, vBestA, vHit, vBack, vShad, vOutR, vOutD, vOutNF, tid, u2, u3, u4, cxU, tcU, fIdx, lblRet, pxU, pzU, pyU, maxD, rayO, rayD, lblHdr, lblCont, lblEnd, curI, tv0, tAlb, e1, e2, pv, det, okDet);
+    }
+
+    private static uint[] EmitTraceRaysBody(SpirvBuilder3D b, uint glsl, uint tBool, uint tF, uint tU, uint tI, uint tV3, uint tV4, uint tIV2, uint tPtrSsboV4, uint tImg, uint vTris, uint vHits, uint vIrrIn, uint cU0, uint cU1, uint cU2, uint cU4, uint cFalse, uint cTrue, uint cI4, uint cI8, uint cF0, uint cF1, uint cFEps, uint cFTMin, uint cFNeg02, uint cF065, uint cF001, uint cF25, uint cV3Zero, uint cV3One, uint vLoopI, uint vBestT, uint vBestN, uint vBestA, uint vHit, uint vBack, uint vShad, uint vOutR, uint vOutD, uint vOutNF, uint tid, uint u2, uint u3, uint u4, uint cxU, uint tcU, uint fIdx, uint lblRet, uint pxU, uint pzU, uint pyU, uint maxD, uint rayO, uint rayD, uint lblHdr, uint lblCont, uint lblEnd, uint curI, uint tv0, uint tAlb, uint e1, uint e2, uint pv, uint det, uint okDet) {
         uint lblT1 = b.NewId(); uint lblTM = b.NewId();
         b.Emit3(247, lblTM, 0u);
         b.Emit4(250, okDet, lblT1, lblTM);

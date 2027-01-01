@@ -8,8 +8,6 @@
 
 using System;
 using System.Collections.Generic;
-using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.D3D12;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 

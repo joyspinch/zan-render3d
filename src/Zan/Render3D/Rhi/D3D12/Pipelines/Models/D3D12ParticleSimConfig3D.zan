@@ -5,10 +5,6 @@
 //   - 零描述符堆直连 Root CBV + Root UAV，全 GPU 执行重力、空气阻尼、旋涡湍流、地面弹性碰撞与寿命到期确定性重生；
 //   - 粒子缓冲可直接导出为硬件实例化粒子源，或按需回读前 N 颗状态做确定性验证。
 
-using System;
-using System.Runtime.InteropServices;
-using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.D3D12;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 

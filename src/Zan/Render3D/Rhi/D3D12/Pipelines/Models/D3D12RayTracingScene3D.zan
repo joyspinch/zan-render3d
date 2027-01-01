@@ -8,10 +8,6 @@
 //   - Intel UHD 核显 / Microsoft WARP / 非 DXR 硬件：
 //       * 无缝回落至等价 SM 5.0 Compute Möller-Trumbore 三角形光线追踪管线，保持完全一致的硬/软阴影与反射语义。
 
-using System;
-using System.Runtime.InteropServices;
-using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.D3D12;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 

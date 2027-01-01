@@ -7,10 +7,8 @@
 //   - 支持硬件 RGBA8 回读（ReadbackRgba8）及 D3D12Swapchain3D 零拷贝窗口直出（ColorResource）。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 using Zan.Render3D.Rhi.D3D12;
-using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 

@@ -6,9 +6,6 @@
 //   3. Pass 3 (CSDdgiBlendDistance): 16×16 八面体切比雪夫距离/二阶矩图集更新（14×14 有效区 + 1px 边框，防薄墙漏光）；
 //   4. Pass 4 (CSDdgiRenderPreview): 三线性 8 邻近探针 + 法线权重 + 切比雪夫可见性权重采样，输出带真实色溢（Color Bleeding）的实时 GI 画面。
 
-using System;
-using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.D3D12;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 

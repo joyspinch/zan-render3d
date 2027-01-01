@@ -11,11 +11,6 @@
 //     - 256 线程并行将全部 1,024 盏点光源与 Tile AABB 球-盒求交，仅将命中光源写入 groupshared 列表；
 //     - 每像素仅遍历本 Tile 可见点光源，叠加方向光 + 程序天空渐变与金属菲涅尔 IBL 反射 + Cook-Torrance GGX + ACES Filmic。
 
-using System;
-using System.Runtime.InteropServices;
-using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.D3D12;
-using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 

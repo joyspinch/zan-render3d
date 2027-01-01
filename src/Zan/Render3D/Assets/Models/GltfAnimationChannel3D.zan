@@ -10,11 +10,6 @@
 //       * 96B 骨骼蒙皮顶点缓冲 + 骨骼世界调色板（直通 UniversalSkinnedRenderer3D）；
 //       * 自动法线补全与 Gram-Schmidt 切线生成。
 
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Text;
 
 namespace Zan.Render3D.Assets;
 

@@ -6,7 +6,6 @@
 //   - 内置 3 切片常驻映射（HOST_VISIBLE + HOST_COHERENT）256B 对齐 Uniform 常量环，每帧零 vkMap/vkUnmap。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 
 namespace Zan.Render3D.Rhi.Vulkan;

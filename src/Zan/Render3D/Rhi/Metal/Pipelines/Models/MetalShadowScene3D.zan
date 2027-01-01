@@ -6,13 +6,7 @@
 //   - Pass 2：MTLStorageModePrivate AFBC 无损压缩目标 + depth2d<float> 硬件比较采样器 3×3 sample_compare 软阴影 + Cook-Torrance GGX PBR + ACES Filmic；
 //   - 在 Apple Silicon (macOS / iOS arm64) 全速原生运行，非 Apple 平台编译期安全降级并开放 MSL 源码契约检验。
 
-using System;
-using System.Runtime.InteropServices;
-using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.D3D12.Pipelines;
-using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
-using Zan.Render3D.Rhi.Metal;
 
 namespace Zan.Render3D.Rhi.Metal.Pipelines;
 

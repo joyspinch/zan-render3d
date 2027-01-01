@@ -7,7 +7,6 @@
 //   - Pass 2 (CSRasterizeVectorTiles): 16×16 线程组每瓦片执行 4×4 RGSS（16× 超采样）精确绕数求值与多层 Alpha 合成。
 
 using System;
-using System.Collections.Generic;
 using Zan.Render3D.Rhi;
 using Zan.Render3D.Rhi.D3D12;
 

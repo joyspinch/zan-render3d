@@ -16,8 +16,6 @@
 //   - binding 3: CombinedImageSampler (Tangent-Space NormalMap 2D 纹理)
 //   - binding 4: CombinedImageSampler (ORM 2D 纹理: R=AO, G=Roughness, B=Metallic)
 
-using System;
-using Zan.Render3D.Rhi.Vulkan;
 
 namespace Zan.Render3D.Rhi.Vulkan.Shaders;
 

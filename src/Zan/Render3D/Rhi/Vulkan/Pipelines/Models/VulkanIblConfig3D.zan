@@ -1,6 +1,5 @@
 // VulkanIblConfig3D.zan: 纯 Zan Vulkan GPU Compute IBL 实时烘焙配置参数。
 
-using System;
 
 namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
 

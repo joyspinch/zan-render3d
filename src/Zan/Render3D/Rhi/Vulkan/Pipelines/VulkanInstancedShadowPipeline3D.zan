@@ -1,7 +1,6 @@
 // VulkanInstancedShadowPipeline3D.zan: 纯 Zan 原生 Vulkan 1.4 硬件实例化 + 2048² D32 阴影通道 + 3x3 PCF 软阴影 PBR + 三帧并发环管线。
 
 using System;
-using System.Runtime.InteropServices;
 using Zan.Render3D.Rhi;
 using Zan.Render3D.Rhi.Vulkan;
 using Zan.Render3D.Rhi.Vulkan.Shaders;

@@ -1,6 +1,5 @@
 // MetalParticleSimConfig3D.zan: Apple Metal GPU Compute 粒子物理仿真参数配置。
 
-using System;
 
 namespace Zan.Render3D.Rhi.Metal.Pipelines;
 

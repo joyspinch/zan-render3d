@@ -7,11 +7,6 @@
 //   3. Pass 3 (CSApplySsao)：全分辨率双线性上采样 AO 并乘算合成至 outTex；
 //   4. 零拷贝衔接：可直连 D3D12CsmPipeline3D / D3D12InstancedShadowPipeline3D / D3D12DeferredPipeline3D，输出可直连 D3D12PostProcess3D。
 
-using System;
-using System.Runtime.InteropServices;
-using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.D3D12;
-using Zan.Render3D.Rhi.Vulkan.Pipelines;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 

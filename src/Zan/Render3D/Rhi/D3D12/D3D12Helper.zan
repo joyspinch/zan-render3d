@@ -2,7 +2,6 @@
 // 所有结构体尺寸与字段偏移均经 Windows SDK 10.0.26100.0 x64 clang 实测锁定。
 
 using System;
-using System.Runtime.InteropServices;
 
 namespace Zan.Render3D.Rhi.D3D12;
 

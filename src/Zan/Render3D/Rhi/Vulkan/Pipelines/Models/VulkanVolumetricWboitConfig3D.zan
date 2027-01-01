@@ -1,6 +1,5 @@
 // VulkanVolumetricWboitConfig3D.zan: Vulkan 64×36×32 Froxel 3D 体积光雾 + 2-MRT WBOIT 场景配置（与 D3D12/Metal 1:1 齐平）。
 
-using System;
 
 namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
 

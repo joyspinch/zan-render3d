@@ -5,11 +5,6 @@
 //   2. Pass 2 (AtrousWavelet × 3 遍, step = 1, 2, 4): 5×5 B3-Spline À-Trous 方差引导保边小波滤波 + 方差协同传播；
 //   3. Pass 3 (Finalize): 输出干净 RGBA8_UNORM 图像并翻转时间历史乒乓槽（批量图像屏障、零热路径堆分配）。
 
-using System;
-using System.Runtime.InteropServices;
-using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.Vulkan;
-using Zan.Render3D.Rhi.Vulkan.Shaders;
 
 namespace Zan.Render3D.Rhi.Vulkan.Pipelines;
 

@@ -5,10 +5,6 @@
 //   - Pass 2 (CSBakeEnvIrradiance)：半球余弦加权卷积烘焙程序/HDR 天空漫反射辐照度图与指定粗糙度 GGX 预滤波镜面反射环境图；
 //   - 烘焙结果可直接作为 SRV 供 D3D12DeferredPipeline3D / D3D12RasterPipeline3D 零拷贝采样，或读回给跨平台后端共享。
 
-using System;
-using System.Runtime.InteropServices;
-using Zan.Render3D.Rhi;
-using Zan.Render3D.Rhi.D3D12;
 
 namespace Zan.Render3D.Rhi.D3D12.Pipelines;
 

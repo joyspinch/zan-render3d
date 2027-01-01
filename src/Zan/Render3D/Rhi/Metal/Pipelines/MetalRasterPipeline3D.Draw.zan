@@ -1,0 +1,1596 @@
+using System;
+using System.Collections.Generic;
+using Zan.Render3D.Rhi;
+using Zan.Render3D.Rhi.Metal;
+namespace Zan.Render3D.Rhi.Metal.Pipelines;
+
+public sealed partial class MetalRasterPipeline3D : IDisposable {
+    public long CreateTextureRgba8(int texWidth, int texHeight, nint rgbaPtr) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || rgbaPtr == (nint)0 || texWidth <= 0 || texHeight <= 0) { return 0L; }
+        nint dev = this.mtl.RawDevice;
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint tex = (nint)0;
+        try {
+            int wantMip = (texWidth > 1 || texHeight > 1) ? 1 : 0;
+            nint td = NativeMemory.Invoke<nint>(fnSend, clsTexDesc, selTex2DDesc, 70UL, (ulong)texWidth, (ulong)texHeight, wantMip);
+            NativeMemory.InvokeVoid(fnSend, td, selSetUsage, 1UL);       // ShaderRead
+            NativeMemory.InvokeVoid(fnSend, td, selSetStorageMode, 0UL); // Shared
+            tex = NativeMemory.Invoke<nint>(fnSend, dev, selNewTex, td);
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        if (tex == (nint)0) { return 0L; }
+
+        bool adopted = false;
+        try {
+            nint region = this.regionScratch;
+            NativeMemory.Write<ulong>(region + (nint)0,  0UL);
+            NativeMemory.Write<ulong>(region + (nint)8,  0UL);
+            NativeMemory.Write<ulong>(region + (nint)16, 0UL);
+            NativeMemory.Write<ulong>(region + (nint)24, (ulong)texWidth);
+            NativeMemory.Write<ulong>(region + (nint)32, (ulong)texHeight);
+            NativeMemory.Write<ulong>(region + (nint)40, 1UL);
+            NativeMemory.InvokeVoid(fnSend, tex, selReplaceRegion, region, 0UL, rgbaPtr, (ulong)(texWidth * 4));
+            if (texWidth > 1 || texHeight > 1) {
+                nint mPool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+                try {
+                    nint mcb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+                    if (mcb != (nint)0) {
+                        nint benc = NativeMemory.Invoke<nint>(fnSend, mcb, selBlitEncoder);
+                        if (benc != (nint)0) {
+                            NativeMemory.InvokeVoid(fnSend, benc, selGenMipmaps, tex);
+                            NativeMemory.InvokeVoid(fnSend, benc, selEndEncoding);
+                            NativeMemory.InvokeVoid(fnSend, mcb, selCommit);
+                            this.mtl.NoteSubmitted(mcb);
+                        }
+                    }
+                } finally {
+                    if (mPool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, mPool); }
+                }
+            }
+
+            MetalTexEntry te = new MetalTexEntry();
+            te.Handle = this.nextTexHandle;
+            this.nextTexHandle = this.nextTexHandle + 1L;
+            te.TexObj = tex;
+            this.textures[te.Handle] = te;
+            adopted = true;
+            if (te.Handle < (long)FastTexCap) { this.fastTexObjs[(int)te.Handle] = tex; }
+            return te.Handle;
+        } finally {
+            if (!adopted && tex != (nint)0) {
+                NativeMemory.InvokeVoid(fnSend, tex, selRelease);
+            }
+        }
+#else
+        return 0L;
+#endif
+    }
+
+    public void DestroyTexture(long texHandle) {
+        if (texHandle == 0L || texHandle == this.whiteTexHandle || texHandle == this.flatNormalTexHandle || this.textures == null) { return; }
+        MetalTexEntry te;
+        if (!this.textures.TryGetValue(texHandle, out te) || te == null) { return; }
+        this.textures.Remove(texHandle);
+        if (texHandle > 0L && texHandle < (long)FastTexCap) { this.fastTexObjs[(int)texHandle] = (nint)0; }
+#if (MACOS || IOS) && ARM64
+        if (te.TexObj != (nint)0) { NativeMemory.InvokeVoid(fnSend, te.TexObj, selRelease); te.TexObj = (nint)0; }
+#endif
+    }
+
+    [AlwaysInline]
+    private nint ResolveTexObj(long texHandle) {
+        return this.ResolveTexObjWithFallback(texHandle, this.whiteTexHandle);
+    }
+
+    [AlwaysInline]
+    private nint ResolveNormalTexObj(long texHandle) {
+        return this.ResolveTexObjWithFallback(texHandle, this.flatNormalTexHandle);
+    }
+
+    [AlwaysInline]
+    private nint ResolveTexObjWithFallback(long texHandle, long fallbackHandle) {
+        long h = texHandle != 0L ? texHandle : fallbackHandle;
+        if (h > 0L && h < (long)FastTexCap) {
+            nint fast = this.fastTexObjs[(int)h];
+            if (fast != (nint)0) { return fast; }
+        }
+        MetalTexEntry te;
+        if (this.textures != null && this.textures.TryGetValue(h, out te) && te != null) { return te.TexObj; }
+        if (fallbackHandle > 0L && fallbackHandle < (long)FastTexCap) {
+            nint fastF = this.fastTexObjs[(int)fallbackHandle];
+            if (fastF != (nint)0) { return fastF; }
+        }
+        if (this.textures != null && this.textures.TryGetValue(fallbackHandle, out te) && te != null) { return te.TexObj; }
+        return (nint)0;
+    }
+
+    [AlwaysInline]
+    private static void WriteInstance(nint p, MetalRasterLighting3D? l) {
+        if (l!.ModelColMajor != null && l!.ModelColMajor.Length >= 16) {
+            NativeMemory.Copy(p, (nint)l!.ModelColMajor, 64);
+        } else {
+            NativeMemory.Fill(p, 0, 64);
+        }
+        NativeMemory.At<float>(p, 16L) = l!.AlbedoR;
+        NativeMemory.At<float>(p, 17L) = l!.AlbedoG;
+        NativeMemory.At<float>(p, 18L) = l!.AlbedoB;
+        NativeMemory.At<float>(p, 19L) = l!.Roughness;
+        NativeMemory.At<float>(p, 20L) = l!.Metallic;
+        NativeMemory.At<float>(p, 21L) = l!.Exposure;
+        NativeMemory.At<float>(p, 22L) = l!.NormalScale;
+        NativeMemory.At<float>(p, 23L) = l!.AoStrength;
+        NativeMemory.At<float>(p, 24L) = l!.AlphaCutoff;
+        NativeMemory.At<float>(p, 25L) = 0.0f;
+        NativeMemory.At<float>(p, 26L) = 0.0f;
+        NativeMemory.At<float>(p, 27L) = 0.0f;
+    }
+
+    // 构造带纹素对齐防抖的右手正交方向光视图投影矩阵（列主序，Metal [0,1] 深度）。
+    public static void BuildDirectionalShadowViewProjColMajor(MetalRasterLighting3D? l, float[] outMat16) {
+        if (outMat16 == null || outMat16.Length < 16) { return; }
+        float lx = l!.LightDirX; float ly = l!.LightDirY; float lz = l!.LightDirZ;
+        float ll = (float)Math.Sqrt((double)(lx * lx + ly * ly + lz * lz));
+        if (ll < 1e-5f) { lx = 0.35f; ly = 0.80f; lz = 0.48f; ll = (float)Math.Sqrt((double)(lx * lx + ly * ly + lz * lz)); }
+        lx = lx / ll; ly = ly / ll; lz = lz / ll;
+
+        float fx = -lx; float fy = -ly; float fz = -lz;
+        float upX = 0.0f; float upY = 1.0f; float upZ = 0.0f;
+        if (fy > 0.96f || fy < -0.96f) { upY = 0.0f; upZ = 1.0f; }
+        float rx = fy * upZ - fz * upY;
+        float ry = fz * upX - fx * upZ;
+        float rz = fx * upY - fy * upX;
+        float rl = (float)Math.Sqrt((double)(rx * rx + ry * ry + rz * rz));
+        if (rl < 1e-5f) { rx = 1.0f; ry = 0.0f; rz = 0.0f; rl = 1.0f; }
+        rx = rx / rl; ry = ry / rl; rz = rz / rl;
+        float ux = ry * fz - rz * fy;
+        float uy = rz * fx - rx * fz;
+        float uz = rx * fy - ry * fx;
+
+        float halfExt = l!.ShadowHalfExtent > 1.0f ? l!.ShadowHalfExtent : 28.0f;
+        float texelWorld = (halfExt * 2.0f) / (float)ShadowMapSize;
+        float cx = l!.ShadowCenterX; float cy = l!.ShadowCenterY; float cz = l!.ShadowCenterZ;
+        // 纹素网格对齐：消除相机移动时的阴影边缘闪烁。
+        float pr = rx * cx + ry * cy + rz * cz;
+        float pu = ux * cx + uy * cy + uz * cz;
+        float pf = fx * cx + fy * cy + fz * cz;
+        pr = (float)Math.Floor((double)(pr / texelWorld)) * texelWorld;
+        pu = (float)Math.Floor((double)(pu / texelWorld)) * texelWorld;
+        cx = rx * pr + ux * pu + fx * pf;
+        cy = ry * pr + uy * pu + fy * pf;
+        cz = rz * pr + uz * pu + fz * pf;
+
+        float dist = halfExt * 2.5f;
+        float ex = cx + lx * dist; float ey = cy + ly * dist; float ez = cz + lz * dist;
+        float zNear = 0.1f;
+        float zFar = halfExt * 5.2f;
+        float invExt = 1.0f / halfExt;
+        float invDepth = 1.0f / (zFar - zNear);
+
+        float tx = -(rx * ex + ry * ey + rz * ez);
+        float ty = -(ux * ex + uy * ey + uz * ez);
+        float tz = (fx * ex + fy * ey + fz * ez);
+
+        outMat16[0]  = rx * invExt;  outMat16[4]  = ry * invExt;  outMat16[8]  = rz * invExt;  outMat16[12] = tx * invExt;
+        outMat16[1]  = ux * invExt;  outMat16[5]  = uy * invExt;  outMat16[9]  = uz * invExt;  outMat16[13] = ty * invExt;
+        outMat16[2]  = fx * invDepth; outMat16[6] = fy * invDepth; outMat16[10] = fz * invDepth; outMat16[14] = (-tz - zNear) * invDepth;
+        outMat16[3]  = 0.0f;         outMat16[7]  = 0.0f;         outMat16[11] = 0.0f;         outMat16[15] = 1.0f;
+    }
+
+    private void WriteFrameUniforms(nint p, MetalRasterLighting3D? l) {
+        if (l!.ViewProjColMajor != null && l!.ViewProjColMajor!.Length >= 16) {
+            NativeMemory.Copy(p, (nint)l!.ViewProjColMajor, 64);
+        } else {
+            NativeMemory.Fill(p, 0, 64);
+        }
+        if (this.lightVpScratch == null) { this.lightVpScratch = new float[16]; }
+        if (l!.ShadowsEnabled) {
+            BuildDirectionalShadowViewProjColMajor(l, this.lightVpScratch);
+            NativeMemory.Copy(p + (nint)64, (nint)this.lightVpScratch, 64);
+        } else {
+            NativeMemory.Fill(p + (nint)64, 0, 64);
+        }
+        NativeMemory.At<float>(p, 32L) = l!.LightDirX;
+        NativeMemory.At<float>(p, 33L) = l!.LightDirY;
+        NativeMemory.At<float>(p, 34L) = l!.LightDirZ;
+        NativeMemory.At<float>(p, 35L) = l!.FlipYForVulkanViewProj ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 36L) = l!.CamPosX;
+        NativeMemory.At<float>(p, 37L) = l!.CamPosY;
+        NativeMemory.At<float>(p, 38L) = l!.CamPosZ;
+        NativeMemory.At<float>(p, 39L) = l!.WeatherStrength;
+        NativeMemory.At<float>(p, 40L) = l!.LightR;
+        NativeMemory.At<float>(p, 41L) = l!.LightG;
+        NativeMemory.At<float>(p, 42L) = l!.LightB;
+        NativeMemory.At<float>(p, 43L) = l!.Ambient;
+        NativeMemory.At<float>(p, 44L) = l!.HemiSkyR;
+        NativeMemory.At<float>(p, 45L) = l!.HemiSkyG;
+        NativeMemory.At<float>(p, 46L) = l!.HemiSkyB;
+        NativeMemory.At<float>(p, 47L) = l!.HemiEnabled ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 48L) = l!.HemiGroundR;
+        NativeMemory.At<float>(p, 49L) = l!.HemiGroundG;
+        NativeMemory.At<float>(p, 50L) = l!.HemiGroundB;
+        NativeMemory.At<float>(p, 51L) = 0.0f;
+        NativeMemory.At<float>(p, 52L) = l!.ShadowsEnabled ? 1.0f : 0.0f;
+        NativeMemory.At<float>(p, 53L) = l!.ShadowStrength;
+        NativeMemory.At<float>(p, 54L) = 1.0f / (float)ShadowMapSize;
+        NativeMemory.At<float>(p, 55L) = 0.0014f;
+    }
+
+    [AlwaysInline]
+    private static bool SameFrameUniforms(MetalRasterLighting3D? a, MetalRasterLighting3D? b) {
+        if ((object)a == (object)b) { return true; }
+        if (a == null || b == null) { return false; }
+        if (a.FlipYForVulkanViewProj != b.FlipYForVulkanViewProj ||
+            a.LightDirX != b.LightDirX || a.LightDirY != b.LightDirY || a.LightDirZ != b.LightDirZ ||
+            a.CamPosX != b.CamPosX || a.CamPosY != b.CamPosY || a.CamPosZ != b.CamPosZ ||
+            a.LightR != b.LightR || a.LightG != b.LightG || a.LightB != b.LightB || a.Ambient != b.Ambient ||
+            a.WeatherStrength != b.WeatherStrength || a.HemiEnabled != b.HemiEnabled ||
+            a.HemiSkyR != b.HemiSkyR || a.HemiSkyG != b.HemiSkyG || a.HemiSkyB != b.HemiSkyB ||
+            a.HemiGroundR != b.HemiGroundR || a.HemiGroundG != b.HemiGroundG || a.HemiGroundB != b.HemiGroundB ||
+            a.ShadowsEnabled != b.ShadowsEnabled || a.ShadowStrength != b.ShadowStrength ||
+            a.ShadowHalfExtent != b.ShadowHalfExtent || a.ShadowCenterX != b.ShadowCenterX ||
+            a.ShadowCenterY != b.ShadowCenterY || a.ShadowCenterZ != b.ShadowCenterZ) {
+            return false;
+        }
+        float[]? va = a.ViewProjColMajor;
+        float[]? vb = b.ViewProjColMajor;
+        if ((object)va == (object)vb) { return true; }
+        bool vaOk = va != null && va.Length >= 16;
+        bool vbOk = vb != null && vb.Length >= 16;
+        if (!vaOk && !vbOk) { return true; }
+        if (vaOk != vbOk) { return false; }
+        for (int k = 0; k < 16; k = k + 1) {
+            if (va[k] != vb[k]) { return false; }
+        }
+        return true;
+    }
+
+    public bool RenderMesh(long vertexBuf, int vertexCount, long indexBuf, int indexCount,
+                           MetalRasterLighting3D lighting, float clearR, float clearG, float clearB) {
+        MetalDrawItem3D item = new MetalDrawItem3D();
+        item.VertexBuffer = vertexBuf;
+        item.VertexCount = vertexCount;
+        item.IndexBuffer = indexBuf;
+        item.IndexCount = indexCount;
+        item.TextureHandle = 0L;
+        item.Lighting = lighting;
+        List<MetalDrawItem3D> list = new List<MetalDrawItem3D>();
+        list.Add(item);
+        return this.RenderFrame(list, clearR, clearG, clearB);
+    }
+
+    public bool RenderFrame(List<MetalDrawItem3D> items, float clearR, float clearG, float clearB, float clearA = 1.0f) {
+        return this.RenderFrame(items, null, clearR, clearG, clearB, clearA);
+    }
+
+    public bool RenderFrame(List<MetalDrawItem3D> items, MetalRasterLighting3D? sharedFrameLighting, float clearR, float clearG, float clearB, float clearA = 1.0f) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || items == null) { return false; }
+        int slot = this.cbIdx;
+        this.WaitSlot(slot);
+        int drawCount = items.Count;
+        if (!this.cbRing[slot].EnsureCapacity(this.mtl, drawCount, InstanceStrideBytes)) { return false; }
+        long cbHandle = this.cbRing[slot].Handle;
+        nint cbObj = this.mtl.GetBufferObj(cbHandle);
+        nint cbPtr = this.mtl.MappedPointerUnsynced(cbHandle);
+        if (cbObj == (nint)0 || cbPtr == (nint)0) { return false; }
+
+        MetalRasterLighting3D? shadowLit = (sharedFrameLighting != null && sharedFrameLighting.ShadowsEnabled) ? sharedFrameLighting : null;
+        if (sharedFrameLighting != null) {
+            for (int i = 0; i < drawCount; i = i + 1) {
+                MetalDrawItem3D it = items[i];
+                if (it != null && it.Lighting != null) {
+                    WriteInstance(cbPtr + (nint)((long)i * InstanceStrideBytes), it.Lighting);
+                }
+            }
+        } else {
+            for (int i = 0; i < drawCount; i = i + 1) {
+                MetalDrawItem3D it = items[i];
+                if (it != null && it.Lighting != null) {
+                    WriteInstance(cbPtr + (nint)((long)i * InstanceStrideBytes), it.Lighting!);
+                    if (shadowLit == null && it.Lighting!.ShadowsEnabled) { shadowLit = it.Lighting; }
+                }
+            }
+        }
+
+        NativeMemory.InvokeVoid(fnSend, this.passCa0, selSetClearColor, (double)clearR, (double)clearG, (double)clearB, (double)clearA);
+
+        nint frameScratch = this.regionScratch + (nint)48;
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        bool ok = false;
+        try {
+        nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+        if (cb != (nint)0) {
+            // Pass 1: 硬件深度方向阴影贴图（仅在开启阴影时执行，零额外开销）
+            if (shadowLit != null && this.shadowPso != (nint)0 && this.shadowPassDesc != (nint)0) {
+                nint senc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.shadowPassDesc);
+                if (senc != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, senc, selSetPso, this.shadowPso);
+                    NativeMemory.InvokeVoid(fnSend, senc, selSetDss, this.depthStencilState);
+                    NativeMemory.InvokeVoid(fnSend, senc, selSetCullMode, 0UL);
+                    this.WriteFrameUniforms(frameScratch, shadowLit);
+                    NativeMemory.InvokeVoid(fnSend, senc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                    nint sLastVb = (nint)0;
+                    bool sCbBound = false;
+                    for (int i = 0; i < drawCount; i = i + 1) {
+                        MetalDrawItem3D it = items[i];
+                        if (it == null || it.Lighting == null || it.Lighting!.AlphaCutoff > 0.001f || it.Lighting!.Roughness < -1.5f || it.VertexCount <= 0 || it.IndexCount <= 0) { continue; }
+                        nint vbObj = this.mtl.GetBufferObj(it.VertexBuffer);
+                        nint ibObj = this.mtl.GetBufferObj(it.IndexBuffer);
+                        if (vbObj == (nint)0 || ibObj == (nint)0) { continue; }
+                        ulong cbOff = (ulong)((long)i * InstanceStrideBytes);
+                        if (vbObj != sLastVb) {
+                            NativeMemory.InvokeVoid(fnSend, senc, selSetVb, vbObj, 0UL, 0UL);
+                            sLastVb = vbObj;
+                        }
+                        if (!sCbBound) {
+                            NativeMemory.InvokeVoid(fnSend, senc, selSetVb, cbObj, cbOff, 1UL);
+                            sCbBound = true;
+                        } else {
+                            NativeMemory.InvokeVoid(fnSend, senc, selSetVbOff, cbOff, 1UL);
+                        }
+                        int end = i + 1;
+                        while (end < drawCount) {
+                            MetalDrawItem3D next = items[end];
+                            if (next == null || next.Lighting == null || next.Lighting!.AlphaCutoff > 0.001f || next.Lighting!.Roughness < -1.5f ||
+                                next.VertexBuffer != it.VertexBuffer || next.VertexCount != it.VertexCount ||
+                                next.IndexBuffer != it.IndexBuffer || next.IndexCount != it.IndexCount) { break; }
+                            end++;
+                        }
+                        NativeMemory.InvokeVoid(fnSend, senc, selDrawIndexed, 3UL, (ulong)it.IndexCount, 1UL, ibObj, 0UL, (ulong)(end - i));
+                        i = end - 1;
+                    }
+                    NativeMemory.InvokeVoid(fnSend, senc, selEndEncoding);
+                }
+            }
+
+            // Pass 2: 主 PBR + 9-tap PCF 软阴影光栅化通道
+            nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.passDesc);
+            if (enc != (nint)0) {
+                bool forceBlend = (clearA < 0.999f) || this.alphaBlendingEnabled;
+                nint curPso = forceBlend ? this.pso : this.opaquePso;
+                NativeMemory.InvokeVoid(fnSend, enc, selSetPso, curPso);
+                NativeMemory.InvokeVoid(fnSend, enc, selSetDss, this.depthStencilState);
+                NativeMemory.InvokeVoid(fnSend, enc, selSetCullMode, 0UL);
+                if (this.shadowTex != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, this.shadowTex, 3UL);
+                }
+                nint lastTex = (nint)0;
+                nint lastNormTex = (nint)0;
+                nint lastOrmTex = (nint)0;
+                nint lastVb = (nint)0;
+                bool cbBound = false;
+                bool frameBound = false;
+                MetalRasterLighting3D? lastFrameLit = null;
+                if (sharedFrameLighting != null) {
+                    this.WriteFrameUniforms(frameScratch, sharedFrameLighting);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetFragmentBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                    lastFrameLit = sharedFrameLighting;
+                    frameBound = true;
+                }
+                for (int i = 0; i < drawCount; i = i + 1) {
+                    MetalDrawItem3D it = items[i];
+                    if (it == null || it.Lighting == null || it.VertexCount <= 0 || it.IndexCount <= 0) { continue; }
+                    nint vbObj = this.mtl.GetBufferObj(it.VertexBuffer);
+                    nint ibObj = this.mtl.GetBufferObj(it.IndexBuffer);
+                    if (vbObj == (nint)0 || ibObj == (nint)0) { continue; }
+                    nint wantPso = (forceBlend || it.Lighting!.AlphaCutoff > 0.001f) ? this.pso : this.opaquePso;
+                    if (wantPso != curPso) {
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetPso, wantPso);
+                        curPso = wantPso;
+                    }
+                    if (sharedFrameLighting == null && (!frameBound || !SameFrameUniforms(lastFrameLit, it.Lighting))) {
+                        this.WriteFrameUniforms(frameScratch, it.Lighting);
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetFragmentBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                        lastFrameLit = it.Lighting;
+                        frameBound = true;
+                    }
+                    ulong cbOff = (ulong)((long)i * InstanceStrideBytes);
+                    if (vbObj != lastVb) {
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetVb, vbObj, 0UL, 0UL);
+                        lastVb = vbObj;
+                    }
+                    if (!cbBound) {
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetVb, cbObj, cbOff, 1UL);
+                        cbBound = true;
+                    } else {
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetVbOff, cbOff, 1UL);
+                    }
+                    nint texObj = this.ResolveTexObj(it.TextureHandle);
+                    if (texObj != (nint)0 && texObj != lastTex) {
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, texObj, 0UL);
+                        lastTex = texObj;
+                    }
+                    nint normObj = this.ResolveNormalTexObj(it.NormalTextureHandle);
+                    if (normObj != (nint)0 && normObj != lastNormTex) {
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, normObj, 1UL);
+                        lastNormTex = normObj;
+                    }
+                    nint ormObj = this.ResolveTexObj(it.OrmTextureHandle);
+                    if (ormObj != (nint)0 && ormObj != lastOrmTex) {
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, ormObj, 2UL);
+                        lastOrmTex = ormObj;
+                    }
+                    // 仅合并相邻且绑定与帧常量完全一致的实例；共享帧级光照时跳过逐实例 24 字段比对。
+                    int end = i + 1;
+                    while (end < drawCount) {
+                        MetalDrawItem3D next = items[end];
+                        if (next == null || next.Lighting == null || next.TextureHandle != it.TextureHandle ||
+                            next.NormalTextureHandle != it.NormalTextureHandle || next.OrmTextureHandle != it.OrmTextureHandle ||
+                            next.VertexBuffer != it.VertexBuffer || next.VertexCount != it.VertexCount ||
+                            next.IndexBuffer != it.IndexBuffer || next.IndexCount != it.IndexCount ||
+                            (sharedFrameLighting == null && !SameFrameUniforms(it.Lighting, next.Lighting!))) { break; }
+                        end++;
+                    }
+                    NativeMemory.InvokeVoid(fnSend, enc, selDrawIndexed, 3UL, (ulong)it.IndexCount, 1UL, ibObj, 0UL, (ulong)(end - i));
+                    i = end - 1;
+                }
+                NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+                NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                // 不再逐帧等 GPU：记下本槽的围栏，下次轮到本槽或 CPU 读写显存时才等。
+                NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+                this.cbFence[slot] = cb;
+                this.mtl.NoteSubmitted(cb);
+                this.cbIdx = (slot + 1) % CbRing;
+                ok = true;
+            }
+        }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    // 直写模式第一步：锁定当前环槽并返回 GPU 映射实例缓冲指针（消除中间托管对象翻译层与 ARC 计数往返）。
+    internal nint BeginDirectInstanceWrite(int maxInstances, out int outSlot) {
+        outSlot = -1;
+#if (MACOS || IOS) && ARM64
+        if (!this.ready) { return (nint)0; }
+        int slot = this.cbIdx;
+        this.WaitSlot(slot);
+        int need = maxInstances > 0 ? maxInstances : 1;
+        if (!this.cbRing[slot].EnsureCapacity(this.mtl, need, InstanceStrideBytes)) { return (nint)0; }
+        long cbHandle = this.cbRing[slot].Handle;
+        nint cbPtr = this.mtl.MappedPointerUnsynced(cbHandle);
+        if (cbPtr == (nint)0) { return (nint)0; }
+        outSlot = slot;
+        return cbPtr;
+#else
+        return (nint)0;
+#endif
+    }
+
+    // 直写模式第二步：直接按预先合批好的扁平数组编码 Shadow Pass + 主 PBR Pass（零对象遍历）。
+    internal bool CommitDirectBatches(int slot, int batchCount, int[] starts, int[] counts,
+                                      long[] vbs, long[] ibs, int[] idxCounts,
+                                      long[] texs, long[] norms, long[] orms, bool[] shadowOk,
+                                      MetalRasterLighting3D frameLighting,
+                                      float clearR, float clearG, float clearB, float clearA = 1.0f) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || slot < 0 || slot >= CbRing || frameLighting == null) { return false; }
+        long cbHandle = this.cbRing[slot].Handle;
+        nint cbObj = this.mtl.GetBufferObj(cbHandle);
+        if (cbObj == (nint)0) { return false; }
+
+        NativeMemory.InvokeVoid(fnSend, this.passCa0, selSetClearColor, (double)clearR, (double)clearG, (double)clearB, (double)clearA);
+        nint frameScratch = this.regionScratch + (nint)48;
+        this.WriteFrameUniforms(frameScratch, frameLighting);
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        bool ok = false;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                if (frameLighting.ShadowsEnabled && this.shadowPso != (nint)0 && this.shadowPassDesc != (nint)0) {
+                    nint senc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.shadowPassDesc);
+                    if (senc != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetPso, this.shadowPso);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetDss, this.depthStencilState);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetCullMode, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                        nint sLastVb = (nint)0;
+                        bool sCbBound = false;
+                        for (int b = 0; b < batchCount; b = b + 1) {
+                            if (!shadowOk[b] || counts[b] <= 0 || idxCounts[b] <= 0) { continue; }
+                            nint vbObj = this.mtl.GetBufferObj(vbs[b]);
+                            nint ibObj = this.mtl.GetBufferObj(ibs[b]);
+                            if (vbObj == (nint)0 || ibObj == (nint)0) { continue; }
+                            ulong cbOff = (ulong)((long)starts[b] * InstanceStrideBytes);
+                            if (vbObj != sLastVb) {
+                                NativeMemory.InvokeVoid(fnSend, senc, selSetVb, vbObj, 0UL, 0UL);
+                                sLastVb = vbObj;
+                            }
+                            if (!sCbBound) {
+                                NativeMemory.InvokeVoid(fnSend, senc, selSetVb, cbObj, cbOff, 1UL);
+                                sCbBound = true;
+                            } else {
+                                NativeMemory.InvokeVoid(fnSend, senc, selSetVbOff, cbOff, 1UL);
+                            }
+                            NativeMemory.InvokeVoid(fnSend, senc, selDrawIndexed, 3UL, (ulong)idxCounts[b], 1UL, ibObj, 0UL, (ulong)counts[b]);
+                        }
+                        NativeMemory.InvokeVoid(fnSend, senc, selEndEncoding);
+                    }
+                }
+
+                nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.passDesc);
+                if (enc != (nint)0) {
+                    bool forceBlend = (clearA < 0.999f) || this.alphaBlendingEnabled;
+                    nint curPso = forceBlend ? this.pso : this.opaquePso;
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetPso, curPso);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetDss, this.depthStencilState);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetCullMode, 0UL);
+                    if (this.shadowTex != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, this.shadowTex, 3UL);
+                    }
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetFragmentBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                    nint lastTex = (nint)0;
+                    nint lastNormTex = (nint)0;
+                    nint lastOrmTex = (nint)0;
+                    nint lastVb = (nint)0;
+                    bool cbBound = false;
+                    for (int b = 0; b < batchCount; b = b + 1) {
+                        if (counts[b] <= 0 || idxCounts[b] <= 0) { continue; }
+                        nint vbObj = this.mtl.GetBufferObj(vbs[b]);
+                        nint ibObj = this.mtl.GetBufferObj(ibs[b]);
+                        if (vbObj == (nint)0 || ibObj == (nint)0) { continue; }
+                        nint wantPso = (forceBlend || !shadowOk[b]) ? this.pso : this.opaquePso;
+                        if (wantPso != curPso) {
+                            NativeMemory.InvokeVoid(fnSend, enc, selSetPso, wantPso);
+                            curPso = wantPso;
+                        }
+                        ulong cbOff = (ulong)((long)starts[b] * InstanceStrideBytes);
+                        if (vbObj != lastVb) {
+                            NativeMemory.InvokeVoid(fnSend, enc, selSetVb, vbObj, 0UL, 0UL);
+                            lastVb = vbObj;
+                        }
+                        if (!cbBound) {
+                            NativeMemory.InvokeVoid(fnSend, enc, selSetVb, cbObj, cbOff, 1UL);
+                            cbBound = true;
+                        } else {
+                            NativeMemory.InvokeVoid(fnSend, enc, selSetVbOff, cbOff, 1UL);
+                        }
+                        nint texObj = this.ResolveTexObj(texs[b]);
+                        if (texObj != (nint)0 && texObj != lastTex) {
+                            NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, texObj, 0UL);
+                            lastTex = texObj;
+                        }
+                        nint normObj = this.ResolveNormalTexObj(norms[b]);
+                        if (normObj != (nint)0 && normObj != lastNormTex) {
+                            NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, normObj, 1UL);
+                            lastNormTex = normObj;
+                        }
+                        nint ormObj = this.ResolveTexObj(orms[b]);
+                        if (ormObj != (nint)0 && ormObj != lastOrmTex) {
+                            NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, ormObj, 2UL);
+                            lastOrmTex = ormObj;
+                        }
+                        NativeMemory.InvokeVoid(fnSend, enc, selDrawIndexed, 3UL, (ulong)idxCounts[b], 1UL, ibObj, 0UL, (ulong)counts[b]);
+                    }
+                    NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+                    this.cbFence[slot] = cb;
+                    this.mtl.NoteSubmitted(cb);
+                    this.cbIdx = (slot + 1) % CbRing;
+                    ok = true;
+                }
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    // 持久化 GPU 实例批次直出：每批直接绑定常驻显存 MTLBuffer（支持空间网格裁剪后的 instOffsets 偏移段直出），
+    // 同缓冲连续段仅走 setVertexBufferOffset，每帧 0 逐物体循环、0 内存拷贝、0 ARC 计数。
+    internal bool RenderRetainedBatches(int batchCount, long[] instBufs, int[] instOffsets, int[] instCounts,
+                                        long[] vbs, long[] ibs, int[] idxCounts,
+                                        long[] texs, long[] norms, long[] orms, bool[] shadowOk,
+                                        MetalRasterLighting3D frameLighting,
+                                        float clearR, float clearG, float clearB, float clearA = 1.0f) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || frameLighting == null) { return false; }
+        int slot = this.cbIdx;
+        this.WaitSlot(slot);
+
+        NativeMemory.InvokeVoid(fnSend, this.passCa0, selSetClearColor, (double)clearR, (double)clearG, (double)clearB, (double)clearA);
+        nint frameScratch = this.regionScratch + (nint)48;
+        this.WriteFrameUniforms(frameScratch, frameLighting);
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        bool ok = false;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                if (frameLighting.ShadowsEnabled && this.shadowPso != (nint)0 && this.shadowPassDesc != (nint)0) {
+                    nint senc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.shadowPassDesc);
+                    if (senc != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetPso, this.shadowPso);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetDss, this.depthStencilState);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetCullMode, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                        nint sLastVb = (nint)0;
+                        nint sLastInst = (nint)0;
+                        for (int b = 0; b < batchCount; b = b + 1) {
+                            if (!shadowOk[b] || instCounts[b] <= 0 || idxCounts[b] <= 0) { continue; }
+                            nint vbObj = this.mtl.GetBufferObj(vbs[b]);
+                            nint ibObj = this.mtl.GetBufferObj(ibs[b]);
+                            nint instObj = this.mtl.GetBufferObj(instBufs[b]);
+                            if (vbObj == (nint)0 || ibObj == (nint)0 || instObj == (nint)0) { continue; }
+                            if (vbObj != sLastVb) {
+                                NativeMemory.InvokeVoid(fnSend, senc, selSetVb, vbObj, 0UL, 0UL);
+                                sLastVb = vbObj;
+                            }
+                            ulong instByteOff = instOffsets != null ? (ulong)((long)instOffsets[b] * InstanceStrideBytes) : 0UL;
+                            if (instObj != sLastInst) {
+                                NativeMemory.InvokeVoid(fnSend, senc, selSetVb, instObj, instByteOff, 1UL);
+                                sLastInst = instObj;
+                            } else {
+                                NativeMemory.InvokeVoid(fnSend, senc, selSetVbOff, instByteOff, 1UL);
+                            }
+                            NativeMemory.InvokeVoid(fnSend, senc, selDrawIndexed, 3UL, (ulong)idxCounts[b], 1UL, ibObj, 0UL, (ulong)instCounts[b]);
+                        }
+                        NativeMemory.InvokeVoid(fnSend, senc, selEndEncoding);
+                    }
+                }
+
+                nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.passDesc);
+                if (enc != (nint)0) {
+                    bool useBlend = (clearA < 0.999f) || this.alphaBlendingEnabled;
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetPso, useBlend ? this.pso : this.opaquePso);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetDss, this.depthStencilState);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetCullMode, 0UL);
+                    if (this.shadowTex != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, this.shadowTex, 3UL);
+                    }
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetFragmentBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                    nint lastTex = (nint)0;
+                    nint lastNormTex = (nint)0;
+                    nint lastOrmTex = (nint)0;
+                    nint lastVb = (nint)0;
+                    nint lastInst = (nint)0;
+                    for (int b = 0; b < batchCount; b = b + 1) {
+                        if (instCounts[b] <= 0 || idxCounts[b] <= 0) { continue; }
+                        nint vbObj = this.mtl.GetBufferObj(vbs[b]);
+                        nint ibObj = this.mtl.GetBufferObj(ibs[b]);
+                        nint instObj = this.mtl.GetBufferObj(instBufs[b]);
+                        if (vbObj == (nint)0 || ibObj == (nint)0 || instObj == (nint)0) { continue; }
+                        if (vbObj != lastVb) {
+                            NativeMemory.InvokeVoid(fnSend, enc, selSetVb, vbObj, 0UL, 0UL);
+                            lastVb = vbObj;
+                        }
+                        ulong instByteOff = instOffsets != null ? (ulong)((long)instOffsets[b] * InstanceStrideBytes) : 0UL;
+                        if (instObj != lastInst) {
+                            NativeMemory.InvokeVoid(fnSend, enc, selSetVb, instObj, instByteOff, 1UL);
+                            lastInst = instObj;
+                        } else {
+                            NativeMemory.InvokeVoid(fnSend, enc, selSetVbOff, instByteOff, 1UL);
+                        }
+                        nint texObj = this.ResolveTexObj(texs[b]);
+                        if (texObj != (nint)0 && texObj != lastTex) {
+                            NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, texObj, 0UL);
+                            lastTex = texObj;
+                        }
+                        nint normObj = this.ResolveNormalTexObj(norms[b]);
+                        if (normObj != (nint)0 && normObj != lastNormTex) {
+                            NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, normObj, 1UL);
+                            lastNormTex = normObj;
+                        }
+                        nint ormObj = this.ResolveTexObj(orms[b]);
+                        if (ormObj != (nint)0 && ormObj != lastOrmTex) {
+                            NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, ormObj, 2UL);
+                            lastOrmTex = ormObj;
+                        }
+                        NativeMemory.InvokeVoid(fnSend, enc, selDrawIndexed, 3UL, (ulong)idxCounts[b], 1UL, ibObj, 0UL, (ulong)instCounts[b]);
+                    }
+                    NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+                    this.cbFence[slot] = cb;
+                    this.mtl.NoteSubmitted(cb);
+                    this.cbIdx = (slot + 1) % CbRing;
+                    ok = true;
+                }
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    private bool EnsureGpuCullRing(int slot, int needBatches, int needInstances) {
+#if (MACOS || IOS) && ARM64
+        int bNeed = needBatches > 0 ? needBatches : 1;
+        if (this.cullArgsRing[slot] == 0L || this.cullArgsCap[slot] < bNeed) {
+            int newCap = bNeed < 16 ? 16 : bNeed;
+            long newBuf = this.mtl.CreateBuffer((long)newCap * IndirectArgsStrideBytes, GpuBufferUsage3D.Storage | GpuBufferUsage3D.Indirect | GpuBufferUsage3D.Upload);
+            if (newBuf == 0L) { return false; }
+            if (this.cullArgsRing[slot] != 0L) { this.mtl.DestroyBuffer(this.cullArgsRing[slot]); }
+            this.cullArgsRing[slot] = newBuf;
+            this.cullArgsCap[slot] = newCap;
+        }
+        int iNeed = needInstances > 0 ? needInstances : 1;
+        if (this.cullVisRing[slot] == 0L || this.cullVisCap[slot] < iNeed) {
+            int newCap = iNeed < 4096 ? 4096 : iNeed;
+            long newBuf = this.mtl.CreateBuffer((long)newCap * 4L, GpuBufferUsage3D.Storage);
+            if (newBuf == 0L) { return false; }
+            if (this.cullVisRing[slot] != 0L) { this.mtl.DestroyBuffer(this.cullVisRing[slot]); }
+            this.cullVisRing[slot] = newBuf;
+            this.cullVisCap[slot] = newCap;
+        }
+        if (this.cullResetMetaRing[slot] == 0L || this.cullResetMetaCap[slot] < bNeed) {
+            int newCap = bNeed < 32 ? 32 : bNeed;
+            long newBuf = this.mtl.CreateBuffer((long)newCap * 16L, GpuBufferUsage3D.Storage | GpuBufferUsage3D.Upload);
+            if (newBuf == 0L) { return false; }
+            if (this.cullResetMetaRing[slot] != 0L) { this.mtl.DestroyBuffer(this.cullResetMetaRing[slot]); }
+            this.cullResetMetaRing[slot] = newBuf;
+            this.cullResetMetaCap[slot] = newCap;
+        }
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    private bool EnsureWorldMeshDescRing(int slot, int meshCount) {
+#if (MACOS || IOS) && ARM64
+        int need = meshCount > 0 ? meshCount : 1;
+        if (this.worldMeshDescRing[slot] != 0L && this.worldMeshDescCap[slot] >= need) { return true; }
+        int newCap = need < 64 ? 64 : need;
+        long newBuf = this.mtl.CreateBuffer((long)newCap * 48L, GpuBufferUsage3D.Storage | GpuBufferUsage3D.Upload);
+        if (newBuf == 0L) { return false; }
+        if (this.worldMeshDescRing[slot] != 0L) { this.mtl.DestroyBuffer(this.worldMeshDescRing[slot]); }
+        this.worldMeshDescRing[slot] = newBuf;
+        this.worldMeshDescCap[slot] = newCap;
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    private bool EnsureWorldIcbRing(int slot, int totalCmdSlots) {
+#if (MACOS || IOS) && ARM64
+        if (this.worldIcbEncodePso == (nint)0 || this.worldIcbArgEncoder == (nint)0 || this.worldIcbArgEncodedLen == 0UL || clsIcbDesc == (nint)0) { return false; }
+        if (this.worldOpaqueIcbPso == (nint)0 || this.worldBlendIcbPso == (nint)0 || this.worldShadowIcbPso == (nint)0 || this.fragTexArgEncoder == (nint)0 || this.fragTexArgEncodedLen == 0UL) { return false; }
+        if (this.fragTexArgBufRing[slot] == 0L) {
+            long fBytes = (long)this.fragTexArgEncodedLen;
+            if (fBytes < 64L) { fBytes = 64L; }
+            long fBuf = this.mtl.CreateBuffer(fBytes, GpuBufferUsage3D.Storage | GpuBufferUsage3D.Upload);
+            if (fBuf == 0L) { return false; }
+            this.fragTexArgBufRing[slot] = fBuf;
+        }
+        int need = totalCmdSlots > 0 ? totalCmdSlots : 1;
+        if (this.worldIcbRing[slot] != (nint)0 && this.worldIcbArgBufRing[slot] != 0L && this.worldIcbCap[slot] >= need) { return true; }
+        int newCap = need < 64 ? 64 : need;
+        nint dev = this.mtl.RawDevice;
+        nint icbDesc = NativeMemory.Invoke<nint>(fnSend, NativeMemory.Invoke<nint>(fnSend, clsIcbDesc, selAlloc), selInit);
+        if (icbDesc == (nint)0) { return false; }
+        nint newIcb = (nint)0;
+        try {
+            NativeMemory.InvokeVoid(fnSend, icbDesc, selSetCmdTypes, 2UL); // MTLIndirectCommandTypeDrawIndexed
+            NativeMemory.InvokeVoid(fnSend, icbDesc, selSetInheritBuffers, 1);
+            NativeMemory.InvokeVoid(fnSend, icbDesc, selSetInheritPso, 1);
+            NativeMemory.InvokeVoid(fnSend, icbDesc, selSetMaxVbBindCnt, 0UL);
+            NativeMemory.InvokeVoid(fnSend, icbDesc, selSetMaxFbBindCnt, 0UL);
+            newIcb = NativeMemory.Invoke<nint>(fnSend, dev, selNewIcb, icbDesc, (ulong)newCap, 0UL);
+        } finally {
+            NativeMemory.InvokeVoid(fnSend, icbDesc, selRelease);
+        }
+        if (newIcb == (nint)0) { return false; }
+        long argBuf = this.worldIcbArgBufRing[slot];
+        if (argBuf == 0L) {
+            long bytes = (long)this.worldIcbArgEncodedLen;
+            if (bytes < 64L) { bytes = 64L; }
+            argBuf = this.mtl.CreateBuffer(bytes, GpuBufferUsage3D.Storage | GpuBufferUsage3D.Upload);
+            if (argBuf == 0L) {
+                NativeMemory.InvokeVoid(fnSend, newIcb, selRelease);
+                return false;
+            }
+            this.worldIcbArgBufRing[slot] = argBuf;
+        }
+        nint argBufObj = this.mtl.GetBufferObj(argBuf);
+        if (argBufObj == (nint)0) {
+            NativeMemory.InvokeVoid(fnSend, newIcb, selRelease);
+            return false;
+        }
+        NativeMemory.InvokeVoid(fnSend, this.worldIcbArgEncoder, selSetArgBuf, argBufObj, 0UL);
+        NativeMemory.InvokeVoid(fnSend, this.worldIcbArgEncoder, selSetIcbAtIdx, newIcb, 0UL);
+        if (this.worldIcbRing[slot] != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.worldIcbRing[slot], selRelease); }
+        this.worldIcbRing[slot] = newIcb;
+        this.worldIcbCap[slot] = newCap;
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    private static void WriteClipPlanes24FromColMajor(float[] vp16, nint dst24Floats) {
+        for (int col = 0; col < 4; col = col + 1) {
+            int i = col * 4;
+            float x = vp16[i]; float y = vp16[i + 1]; float z = vp16[i + 2]; float w = vp16[i + 3];
+            NativeMemory.At<float>(dst24Floats, (long)(0 + col))  = w + x;
+            NativeMemory.At<float>(dst24Floats, (long)(4 + col))  = w - x;
+            NativeMemory.At<float>(dst24Floats, (long)(8 + col))  = w + y;
+            NativeMemory.At<float>(dst24Floats, (long)(12 + col)) = w - y;
+            NativeMemory.At<float>(dst24Floats, (long)(16 + col)) = z;
+            NativeMemory.At<float>(dst24Floats, (long)(20 + col)) = w - z;
+        }
+    }
+
+    // GPU-Driven 双视锥（主相机 + 方向光正交阴影）Compute 视锥/Hi-Z 遮挡剔除 + Indirect Draw（每批 dc=1，静态与全动态均适用）。
+    internal bool RenderRetainedBatchesGpuCulled(int batchCount, long[] instBufs, int[] instCounts,
+                                                 long[] vbs, long[] ibs, int[] idxCounts,
+                                                 long[] texs, long[] norms, long[] orms, bool[] shadowOk,
+                                                 float[] boundsCx, float[] boundsCy, float[] boundsCz,
+                                                 float[] boundsEx, float[] boundsEy, float[] boundsEz,
+                                                 float[] minDistSq, float[] maxDistSq, int[] lodSpan,
+                                                 float[] frustumPlanes24,
+                                                 MetalRasterLighting3D frameLighting,
+                                                 float clearR, float clearG, float clearB, float clearA = 1.0f,
+                                                 bool useHiZ = false, bool buildHiZ = false, float[] prevVp16 = null,
+                                                 int[] firstIndices = null, int[] baseVertices = null) {
+#if (MACOS || IOS) && ARM64
+        if (!this.SupportsGpuCulling || frameLighting == null || frustumPlanes24 == null || frustumPlanes24.Length < 24) { return false; }
+        int slot = this.cbIdx;
+        this.WaitSlot(slot);
+
+        bool runShadow = frameLighting.ShadowsEnabled && this.shadowIndirectPso != (nint)0 && this.shadowPassDesc != (nint)0;
+        int totalInst = 0;
+        for (int b = 0; b < batchCount; b = b + 1) {
+            if (instCounts[b] > 0) { totalInst = totalInst + instCounts[b]; }
+        }
+        int totalArgsSlots = runShadow ? (batchCount * 2) : batchCount;
+        int totalVisSlots = runShadow ? (totalInst * 2) : totalInst;
+        if (!this.EnsureGpuCullRing(slot, totalArgsSlots, totalVisSlots)) { return false; }
+        nint argsObj = this.mtl.GetBufferObj(this.cullArgsRing[slot]);
+        nint visObj = this.mtl.GetBufferObj(this.cullVisRing[slot]);
+        if (argsObj == (nint)0 || visObj == (nint)0 || this.cullParamsScratch == (nint)0 || this.cullSizeScratch == (nint)0) { return false; }
+
+        nint hizObj = this.hizBuf != 0L ? this.mtl.GetBufferObj(this.hizBuf) : (nint)0;
+        bool canHiZ = this.sampleCount <= 1 && this.hizBuild0Pso != (nint)0 && this.hizReducePso != (nint)0 && hizObj != (nint)0 && this.depthTex != (nint)0;
+        bool activeHiZ = canHiZ && useHiZ && prevVp16 != null && prevVp16.Length >= 16;
+        bool runBuildHiZ = canHiZ && buildHiZ;
+        nint bindHizObj = hizObj != (nint)0 ? hizObj : visObj;
+
+        NativeMemory.InvokeVoid(fnSend, this.passCa0, selSetClearColor, (double)clearR, (double)clearG, (double)clearB, (double)clearA);
+        NativeMemory.InvokeVoid(fnSend, this.passDa, selSetStoreAction, runBuildHiZ ? 1UL : 0UL);
+        nint frameScratch = this.regionScratch + (nint)48;
+        this.WriteFrameUniforms(frameScratch, frameLighting);
+        for (int p = 0; p < 24; p = p + 1) {
+            NativeMemory.At<float>(this.cullParamsScratch, (long)p) = frustumPlanes24[p];
+        }
+        NativeMemory.At<float>(this.cullParamsScratch, 36L) = frameLighting.CamPosX;
+        NativeMemory.At<float>(this.cullParamsScratch, 37L) = frameLighting.CamPosY;
+        NativeMemory.At<float>(this.cullParamsScratch, 38L) = frameLighting.CamPosZ;
+        NativeMemory.At<float>(this.cullParamsScratch, 39L) = 1.0f;
+        if (activeHiZ) {
+            for (int m = 0; m < 16; m = m + 1) {
+                NativeMemory.At<float>(this.cullParamsScratch, (long)(40 + m)) = prevVp16[m];
+            }
+        } else {
+            for (int m = 0; m < 16; m = m + 1) {
+                NativeMemory.At<float>(this.cullParamsScratch, (long)(40 + m)) = 0.0f;
+            }
+        }
+        NativeMemory.At<float>(this.cullParamsScratch, 56L) = activeHiZ ? 1.0f : 0.0f;
+        NativeMemory.At<float>(this.cullParamsScratch, 57L) = -0.5f;
+        NativeMemory.At<float>(this.cullParamsScratch, 58L) = (float)HizWidth;
+        NativeMemory.At<float>(this.cullParamsScratch, 59L) = (float)HizHeight;
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        bool ok = false;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                // Pass 0: 单一 Compute Encoder 执行 O(1) 批量 Reset（主相机 + 阴影一次清零）+ 单 Pass Multi-LOD 归桶视锥/Hi-Z 剔除
+                nint resetMetaPtr = this.mtl.MappedPointerUnsynced(this.cullResetMetaRing[slot]);
+                nint resetMetaObj = this.mtl.GetBufferObj(this.cullResetMetaRing[slot]);
+                bool useBatchReset = this.resetBatchComputePso != (nint)0 && resetMetaPtr != (nint)0 && resetMetaObj != (nint)0;
+                if (useBatchReset) {
+                    int rVisOff = 0;
+                    int sVisOff = totalInst;
+                    for (int b = 0; b < batchCount; b = b + 1) {
+                        int cnt = instCounts[b];
+                        int ic = idxCounts[b] > 0 ? idxCounts[b] : 0;
+                        uint fi = (uint)(firstIndices != null ? firstIndices[b] : 0);
+                        uint bv = (uint)(baseVertices != null ? baseVertices[b] : 0);
+                        nint mp = resetMetaPtr + (nint)((long)b * 16L);
+                        NativeMemory.At<uint>(mp, 0L) = (uint)ic;
+                        NativeMemory.At<uint>(mp, 1L) = fi;
+                        NativeMemory.At<uint>(mp, 2L) = bv;
+                        NativeMemory.At<uint>(mp, 3L) = (uint)rVisOff;
+                        if (cnt > 0 && ic > 0) { rVisOff = rVisOff + cnt; }
+                        if (runShadow) {
+                            nint smp = resetMetaPtr + (nint)((long)(batchCount + b) * 16L);
+                            NativeMemory.At<uint>(smp, 0L) = (uint)ic;
+                            NativeMemory.At<uint>(smp, 1L) = fi;
+                            NativeMemory.At<uint>(smp, 2L) = bv;
+                            NativeMemory.At<uint>(smp, 3L) = (uint)sVisOff;
+                            if (cnt > 0 && ic > 0) { sVisOff = sVisOff + cnt; }
+                        }
+                    }
+                }
+                nint cenc = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
+                if (cenc != (nint)0) {
+                    if (useBatchReset) {
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.resetBatchComputePso);
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, 0UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, resetMetaObj, 0UL, 1UL);
+                        NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)totalArgsSlots;
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch + (nint)128, 4UL, 2UL);
+                        NativeMemory.Write<ulong>(this.cullSizeScratch + (nint)24, (ulong)((totalArgsSlots + 63) / 64));
+                        NativeMemory.InvokeVoid(fnSend, cenc, selDispatchThreadgroups, this.cullSizeScratch + (nint)24, this.cullSizeScratch + (nint)48);
+                    } else {
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.resetComputePso);
+                        int rVisOff = 0;
+                        for (int b = 0; b < batchCount; b = b + 1) {
+                            int cnt = instCounts[b];
+                            if (cnt <= 0 || idxCounts[b] <= 0) { continue; }
+                            ulong argsOff = (ulong)((long)b * IndirectArgsStrideBytes);
+                            NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)idxCounts[b];
+                            NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)(firstIndices != null ? firstIndices[b] : 0);
+                            NativeMemory.At<uint>(this.cullParamsScratch, 34L) = (uint)(baseVertices != null ? baseVertices[b] : 0);
+                            NativeMemory.At<uint>(this.cullParamsScratch, 35L) = (uint)rVisOff;
+                            rVisOff = rVisOff + cnt;
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, argsOff, 0UL);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch + (nint)128, 16UL, 1UL);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selDispatchThreadgroups, this.cullSizeScratch, this.cullSizeScratch);
+                        }
+                    }
+                    NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.cullComputePso);
+                    NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, bindHizObj, 0UL, 4UL);
+                    int visOff = 0;
+                    for (int b = 0; b < batchCount; b = b + 1) {
+                        int cnt = instCounts[b];
+                        if (cnt <= 0 || idxCounts[b] <= 0) { continue; }
+                        ulong visByteOff = (ulong)((long)visOff * 4L);
+                        visOff = visOff + cnt;
+                        int span = lodSpan != null ? lodSpan[b] : 1;
+                        if (span <= 0) { continue; }
+                        nint instObj = this.mtl.GetBufferObj(instBufs[b]);
+                        if (instObj == (nint)0) { continue; }
+                        ulong argsOff = (ulong)((long)b * IndirectArgsStrideBytes);
+                        NativeMemory.At<float>(this.cullParamsScratch, 24L) = boundsCx[b];
+                        NativeMemory.At<float>(this.cullParamsScratch, 25L) = boundsCy[b];
+                        NativeMemory.At<float>(this.cullParamsScratch, 26L) = boundsCz[b];
+                        NativeMemory.At<float>(this.cullParamsScratch, 27L) = minDistSq != null ? minDistSq[b] : 1e30f;
+                        NativeMemory.At<float>(this.cullParamsScratch, 28L) = boundsEx[b];
+                        NativeMemory.At<float>(this.cullParamsScratch, 29L) = boundsEy[b];
+                        NativeMemory.At<float>(this.cullParamsScratch, 30L) = boundsEz[b];
+                        NativeMemory.At<float>(this.cullParamsScratch, 31L) = maxDistSq != null ? maxDistSq[b] : 1e30f;
+                        NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)cnt;
+                        NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)idxCounts[b];
+                        NativeMemory.At<float>(this.cullParamsScratch, 39L) = (float)span;
+
+                        ulong groups = (ulong)((cnt + 63) / 64);
+                        NativeMemory.Write<ulong>(this.cullSizeScratch + (nint)24, groups);
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch, 240UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, instObj, 0UL, 1UL);
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, visObj, visByteOff, 2UL);
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, argsOff, 3UL);
+                        NativeMemory.InvokeVoid(fnSend, cenc, selDispatchThreadgroups, this.cullSizeScratch + (nint)24, this.cullSizeScratch + (nint)48);
+                    }
+                    if (runShadow && this.lightVpScratch != null) {
+                        WriteClipPlanes24FromColMajor(this.lightVpScratch, this.cullParamsScratch);
+                        NativeMemory.At<float>(this.cullParamsScratch, 39L) = 1.0f;
+                        NativeMemory.At<float>(this.cullParamsScratch, 56L) = 0.0f;
+                        int sVisOff = totalInst;
+                        for (int b = 0; b < batchCount; b = b + 1) {
+                            int cnt = instCounts[b];
+                            if (cnt <= 0 || idxCounts[b] <= 0) { continue; }
+                            int curSVis = sVisOff;
+                            ulong visByteOff = (ulong)((long)curSVis * 4L);
+                            sVisOff = sVisOff + cnt;
+                            ulong argsOff = (ulong)((long)(batchCount + b) * IndirectArgsStrideBytes);
+                            if (!useBatchReset) {
+                                NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)idxCounts[b];
+                                NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)(firstIndices != null ? firstIndices[b] : 0);
+                                NativeMemory.At<uint>(this.cullParamsScratch, 34L) = (uint)(baseVertices != null ? baseVertices[b] : 0);
+                                NativeMemory.At<uint>(this.cullParamsScratch, 35L) = (uint)curSVis;
+                                NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.resetComputePso);
+                                NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, argsOff, 0UL);
+                                NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch + (nint)128, 16UL, 1UL);
+                                NativeMemory.InvokeVoid(fnSend, cenc, selDispatchThreadgroups, this.cullSizeScratch, this.cullSizeScratch);
+                                NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.cullComputePso);
+                            }
+                            if (!shadowOk[b]) { continue; }
+                            nint instObj = this.mtl.GetBufferObj(instBufs[b]);
+                            if (instObj == (nint)0) { continue; }
+                            NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)cnt;
+                            NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)idxCounts[b];
+                            NativeMemory.At<uint>(this.cullParamsScratch, 34L) = 0u;
+                            NativeMemory.At<uint>(this.cullParamsScratch, 35L) = 0u;
+                            NativeMemory.At<float>(this.cullParamsScratch, 24L) = boundsCx[b];
+                            NativeMemory.At<float>(this.cullParamsScratch, 25L) = boundsCy[b];
+                            NativeMemory.At<float>(this.cullParamsScratch, 26L) = boundsCz[b];
+                            NativeMemory.At<float>(this.cullParamsScratch, 27L) = 1e30f;
+                            NativeMemory.At<float>(this.cullParamsScratch, 28L) = boundsEx[b];
+                            NativeMemory.At<float>(this.cullParamsScratch, 29L) = boundsEy[b];
+                            NativeMemory.At<float>(this.cullParamsScratch, 30L) = boundsEz[b];
+                            NativeMemory.At<float>(this.cullParamsScratch, 31L) = 1e30f;
+                            ulong groups = (ulong)((cnt + 63) / 64);
+                            NativeMemory.Write<ulong>(this.cullSizeScratch + (nint)24, groups);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.cullComputePso);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch, 240UL, 0UL);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, instObj, 0UL, 1UL);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, visObj, visByteOff, 2UL);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, argsOff, 3UL);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, bindHizObj, 0UL, 4UL);
+                            NativeMemory.InvokeVoid(fnSend, cenc, selDispatchThreadgroups, this.cullSizeScratch + (nint)24, this.cullSizeScratch + (nint)48);
+                        }
+                    }
+                    NativeMemory.InvokeVoid(fnSend, cenc, selEndEncoding);
+                }
+
+                // Pass 1: 硬件阴影通道（使用独立方向光视锥剔除后的 Indirect Args + VisibleIndices）
+                if (runShadow) {
+                    nint senc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.shadowPassDesc);
+                    if (senc != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetPso, this.shadowIndirectPso);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetDss, this.depthStencilState);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetCullMode, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                        nint sLastVb = (nint)0;
+                        nint sLastInst = (nint)0;
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetVb, visObj, 0UL, 3UL);
+                        for (int b = 0; b < batchCount; b = b + 1) {
+                            int cnt = instCounts[b];
+                            if (cnt <= 0 || idxCounts[b] <= 0 || !shadowOk[b]) { continue; }
+                            nint vbObj = this.mtl.GetBufferObj(vbs[b]);
+                            nint ibObj = this.mtl.GetBufferObj(ibs[b]);
+                            nint instObj = this.mtl.GetBufferObj(instBufs[b]);
+                            if (vbObj == (nint)0 || ibObj == (nint)0 || instObj == (nint)0) { continue; }
+                            if (vbObj != sLastVb) { NativeMemory.InvokeVoid(fnSend, senc, selSetVb, vbObj, 0UL, 0UL); sLastVb = vbObj; }
+                            if (instObj != sLastInst) { NativeMemory.InvokeVoid(fnSend, senc, selSetVb, instObj, 0UL, 1UL); sLastInst = instObj; }
+                            ulong argsOff = (ulong)((long)(batchCount + b) * IndirectArgsStrideBytes);
+                            NativeMemory.InvokeVoid(fnSend, senc, selDrawIndexedIndirect, 3UL, 1UL, ibObj, 0UL, argsObj, argsOff);
+                        }
+                        NativeMemory.InvokeVoid(fnSend, senc, selEndEncoding);
+                    }
+                }
+
+                // Pass 2: 主 PBR 通道（使用主相机视锥/Hi-Z 剔除后的 Indirect Args + VisibleIndices）
+                nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.passDesc);
+                if (enc != (nint)0) {
+                    bool useBlend = (clearA < 0.999f) || this.alphaBlendingEnabled;
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetPso, useBlend ? this.blendIndirectPso : this.opaqueIndirectPso);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetDss, this.depthStencilState);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetCullMode, 0UL);
+                    if (this.shadowTex != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, this.shadowTex, 3UL);
+                    }
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetFragmentBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                    nint lastTex = (nint)0;
+                    nint lastNormTex = (nint)0;
+                    nint lastOrmTex = (nint)0;
+                    nint lastVb = (nint)0;
+                    nint lastInst = (nint)0;
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetVb, visObj, 0UL, 3UL);
+                    for (int b = 0; b < batchCount; b = b + 1) {
+                        int cnt = instCounts[b];
+                        if (cnt <= 0 || idxCounts[b] <= 0) { continue; }
+                        nint vbObj = this.mtl.GetBufferObj(vbs[b]);
+                        nint ibObj = this.mtl.GetBufferObj(ibs[b]);
+                        nint instObj = this.mtl.GetBufferObj(instBufs[b]);
+                        if (vbObj == (nint)0 || ibObj == (nint)0 || instObj == (nint)0) { continue; }
+                        if (vbObj != lastVb) { NativeMemory.InvokeVoid(fnSend, enc, selSetVb, vbObj, 0UL, 0UL); lastVb = vbObj; }
+                        if (instObj != lastInst) { NativeMemory.InvokeVoid(fnSend, enc, selSetVb, instObj, 0UL, 1UL); lastInst = instObj; }
+                        nint texObj = this.ResolveTexObj(texs[b]);
+                        if (texObj != (nint)0 && texObj != lastTex) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, texObj, 0UL); lastTex = texObj; }
+                        nint normObj = this.ResolveNormalTexObj(norms[b]);
+                        if (normObj != (nint)0 && normObj != lastNormTex) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, normObj, 1UL); lastNormTex = normObj; }
+                        nint ormObj = this.ResolveTexObj(orms[b]);
+                        if (ormObj != (nint)0 && ormObj != lastOrmTex) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, ormObj, 2UL); lastOrmTex = ormObj; }
+                        ulong argsOff = (ulong)((long)b * IndirectArgsStrideBytes);
+                        NativeMemory.InvokeVoid(fnSend, enc, selDrawIndexedIndirect, 3UL, 1UL, ibObj, 0UL, argsObj, argsOff);
+                    }
+                    NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+
+                    // Pass 3: Temporal Hi-Z 深度金字塔 2-Pass 共享内存构建（Pass A: Mip 0..4, Pass B: Mip 4..8）
+                    if (runBuildHiZ) {
+                        NativeMemory.InvokeVoid(fnSend, this.passDa, selSetStoreAction, 0UL);
+                        nint henc = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
+                        if (henc != (nint)0) {
+                            NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)this.width;
+                            NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)this.height;
+                            NativeMemory.At<uint>(this.cullParamsScratch, 34L) = (uint)HizWidth;
+                            NativeMemory.At<uint>(this.cullParamsScratch, 35L) = (uint)HizHeight;
+                            NativeMemory.InvokeVoid(fnSend, henc, selSetComputePso, this.hizBuild0Pso);
+                            NativeMemory.InvokeVoid(fnSend, henc, selSetComputeTex, this.depthTex, 0UL);
+                            NativeMemory.InvokeVoid(fnSend, henc, selSetComputeBuf, hizObj, 0UL, 0UL);
+                            NativeMemory.InvokeVoid(fnSend, henc, selSetComputeBytes, this.cullParamsScratch + (nint)128, 16UL, 1UL);
+                            NativeMemory.InvokeVoid(fnSend, henc, selDispatchThreadgroups, this.cullSizeScratch + (nint)72, this.cullSizeScratch + (nint)96);
+
+                            NativeMemory.InvokeVoid(fnSend, henc, selSetComputePso, this.hizReducePso);
+                            NativeMemory.InvokeVoid(fnSend, henc, selSetComputeBuf, hizObj, 0UL, 0UL);
+                            NativeMemory.InvokeVoid(fnSend, henc, selDispatchThreadgroups, this.cullSizeScratch, this.cullSizeScratch + (nint)72);
+                            NativeMemory.InvokeVoid(fnSend, henc, selEndEncoding);
+                        }
+                    }
+
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+                    this.cbFence[slot] = cb;
+                    this.mtl.NoteSubmitted(cb);
+                    this.lastGpuCullSlot = slot;
+                    this.lastGpuCullBatches = batchCount;
+                    this.lastGpuCullHadShadow = runShadow;
+                    this.cbIdx = (slot + 1) % CbRing;
+                    ok = true;
+                }
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    // Phase 9：统一多 Mesh 单次 Compute Dispatch GPU 剔除 + 零重绑间接绘制（1:1 对齐 D3D12 / Vulkan）
+    public bool RenderRetainedMegaWorldGpuCulled(long worldInstBuf, int instCount,
+                                                 long megaVb, long megaIb,
+                                                 int[] meshIdxCounts, int[] meshFirstIndices, int[] meshBaseVertices,
+                                                 int[] meshVisBases,
+                                                 float[] boundsCx, float[] boundsCy, float[] boundsCz,
+                                                 float[] boundsEx, float[] boundsEy, float[] boundsEz,
+                                                 int meshCount, int totalVisCapacity,
+                                                 long texHandle, long normTexHandle, long ormTexHandle, bool shadowCaster,
+                                                 float[] frustumPlanes24, MetalRasterLighting3D frameLighting,
+                                                 float clearR, float clearG, float clearB, float clearA = 1.0f,
+                                                 bool useHiZ = false, bool buildHiZ = false, float[] prevVp16 = null,
+                                                 int lodCount = 1, float lod1DistSq = 0.0f, float lod2DistSq = 0.0f) {
+#if (MACOS || IOS) && ARM64
+        int effLod = lodCount >= 3 ? 3 : (lodCount == 2 ? 2 : 1);
+        int logicalMeshCount = meshCount / effLod;
+        if (logicalMeshCount <= 0 || !this.SupportsGpuCulling || this.worldCullComputePso == (nint)0 || this.resetBatchComputePso == (nint)0 ||
+            worldInstBuf == 0L || megaVb == 0L || megaIb == 0L || meshCount <= 0 || instCount <= 0 ||
+            frustumPlanes24 == null || frustumPlanes24.Length < 24 || frameLighting == null) { return false; }
+
+        int slot = this.cbIdx;
+        this.WaitSlot(slot);
+
+        bool runShadow = shadowCaster && frameLighting.ShadowsEnabled && this.shadowIndirectPso != (nint)0 && this.shadowPassDesc != (nint)0 && this.shadowTex != (nint)0;
+        int totalArgsSlots = runShadow ? (meshCount * 2) : meshCount;
+        int visCap = totalVisCapacity >= instCount ? totalVisCapacity : instCount;
+        int totalVisSlots = runShadow ? (visCap * 2) : visCap;
+        if (!this.EnsureGpuCullRing(slot, totalArgsSlots, totalVisSlots)) { return false; }
+        if (!this.EnsureWorldMeshDescRing(slot, meshCount)) { return false; }
+
+        nint argsObj = this.mtl.GetBufferObj(this.cullArgsRing[slot]);
+        nint visObj = this.mtl.GetBufferObj(this.cullVisRing[slot]);
+        nint resetMetaPtr = this.mtl.MappedPointerUnsynced(this.cullResetMetaRing[slot]);
+        nint resetMetaObj = this.mtl.GetBufferObj(this.cullResetMetaRing[slot]);
+        nint descPtr = this.mtl.MappedPointerUnsynced(this.worldMeshDescRing[slot]);
+        nint descObj = this.mtl.GetBufferObj(this.worldMeshDescRing[slot]);
+        nint instObj = this.mtl.GetBufferObj(worldInstBuf);
+        nint megaVbObj = this.mtl.GetBufferObj(megaVb);
+        nint megaIbObj = this.mtl.GetBufferObj(megaIb);
+        if (argsObj == (nint)0 || visObj == (nint)0 || resetMetaPtr == (nint)0 || resetMetaObj == (nint)0 ||
+            descPtr == (nint)0 || descObj == (nint)0 || instObj == (nint)0 || megaVbObj == (nint)0 || megaIbObj == (nint)0 ||
+            this.cullParamsScratch == (nint)0 || this.cullSizeScratch == (nint)0) { return false; }
+
+        nint hizObj = this.hizBuf != 0L ? this.mtl.GetBufferObj(this.hizBuf) : (nint)0;
+        bool canHiZ = this.sampleCount <= 1 && this.hizBuild0Pso != (nint)0 && this.hizReducePso != (nint)0 && hizObj != (nint)0 && this.depthTex != (nint)0;
+        bool activeHiZ = canHiZ && useHiZ && prevVp16 != null && prevVp16.Length >= 16;
+        bool runBuildHiZ = canHiZ && buildHiZ;
+        nint bindHizObj = hizObj != (nint)0 ? hizObj : visObj;
+
+        NativeMemory.InvokeVoid(fnSend, this.passCa0, selSetClearColor, (double)clearR, (double)clearG, (double)clearB, (double)clearA);
+        NativeMemory.InvokeVoid(fnSend, this.passDa, selSetStoreAction, runBuildHiZ ? 1UL : 0UL);
+        nint frameScratch = this.regionScratch + (nint)48;
+        this.WriteFrameUniforms(frameScratch, frameLighting);
+
+        for (int m = 0; m < meshCount; m = m + 1) {
+            nint dp = descPtr + (nint)((long)m * 48L);
+            NativeMemory.At<float>(dp, 0L) = boundsCx[m];
+            NativeMemory.At<float>(dp, 1L) = boundsCy[m];
+            NativeMemory.At<float>(dp, 2L) = boundsCz[m];
+            NativeMemory.At<float>(dp, 3L) = 0.0f;
+            NativeMemory.At<float>(dp, 4L) = boundsEx[m];
+            NativeMemory.At<float>(dp, 5L) = boundsEy[m];
+            NativeMemory.At<float>(dp, 6L) = boundsEz[m];
+            NativeMemory.At<float>(dp, 7L) = 0.0f;
+            NativeMemory.At<uint>(dp, 8L) = (uint)meshVisBases[m];
+            NativeMemory.At<uint>(dp, 9L) = (uint)meshIdxCounts[m];
+            NativeMemory.At<uint>(dp, 10L) = (uint)meshFirstIndices[m];
+            NativeMemory.At<int>(dp, 11L) = meshBaseVertices[m];
+
+            nint mp = resetMetaPtr + (nint)((long)m * 16L);
+            NativeMemory.At<uint>(mp, 0L) = (uint)meshIdxCounts[m];
+            NativeMemory.At<uint>(mp, 1L) = (uint)meshFirstIndices[m];
+            NativeMemory.At<int>(mp, 2L) = meshBaseVertices[m];
+            NativeMemory.At<uint>(mp, 3L) = (uint)meshVisBases[m];
+
+            if (runShadow) {
+                nint smp = resetMetaPtr + (nint)((long)(meshCount + m) * 16L);
+                NativeMemory.At<uint>(smp, 0L) = (uint)meshIdxCounts[m];
+                NativeMemory.At<uint>(smp, 1L) = (uint)meshFirstIndices[m];
+                NativeMemory.At<int>(smp, 2L) = meshBaseVertices[m];
+                NativeMemory.At<uint>(smp, 3L) = (uint)(visCap + meshVisBases[m]);
+            }
+        }
+
+        for (int p = 0; p < 24; p = p + 1) {
+            NativeMemory.At<float>(this.cullParamsScratch, (long)p) = frustumPlanes24[p];
+        }
+        NativeMemory.At<float>(this.cullParamsScratch, 27L) = lod1DistSq;
+        NativeMemory.At<float>(this.cullParamsScratch, 31L) = lod2DistSq;
+        NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)instCount;
+        NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)logicalMeshCount;
+        NativeMemory.At<uint>(this.cullParamsScratch, 34L) = 0u;
+        NativeMemory.At<uint>(this.cullParamsScratch, 35L) = 0u;
+        NativeMemory.At<float>(this.cullParamsScratch, 36L) = frameLighting.CamPosX;
+        NativeMemory.At<float>(this.cullParamsScratch, 37L) = frameLighting.CamPosY;
+        NativeMemory.At<float>(this.cullParamsScratch, 38L) = frameLighting.CamPosZ;
+        NativeMemory.At<float>(this.cullParamsScratch, 39L) = (float)effLod;
+        if (activeHiZ) {
+            for (int m = 0; m < 16; m = m + 1) { NativeMemory.At<float>(this.cullParamsScratch, (long)(40 + m)) = prevVp16[m]; }
+        } else {
+            for (int m = 0; m < 16; m = m + 1) { NativeMemory.At<float>(this.cullParamsScratch, (long)(40 + m)) = 0.0f; }
+        }
+        NativeMemory.At<float>(this.cullParamsScratch, 56L) = activeHiZ ? 1.0f : 0.0f;
+        NativeMemory.At<float>(this.cullParamsScratch, 57L) = -0.5f;
+        NativeMemory.At<float>(this.cullParamsScratch, 58L) = (float)HizWidth;
+        NativeMemory.At<float>(this.cullParamsScratch, 59L) = (float)HizHeight;
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        bool ok = false;
+        try {
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (cb != (nint)0) {
+                // Pass 0: 1 次批量 Reset + 1 次主相机统一多 Mesh 剔除 + 1 次阴影统一多 Mesh 剔除
+                nint cenc = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
+                if (cenc != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.resetBatchComputePso);
+                    NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, 0UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, resetMetaObj, 0UL, 1UL);
+                    NativeMemory.At<uint>(this.cullParamsScratch, 60L) = (uint)totalArgsSlots;
+                    NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch + (nint)240, 4UL, 2UL);
+                    NativeMemory.Write<ulong>(this.cullSizeScratch + (nint)24, (ulong)((totalArgsSlots + 63) / 64));
+                    NativeMemory.InvokeVoid(fnSend, cenc, selDispatchThreadgroups, this.cullSizeScratch + (nint)24, this.cullSizeScratch + (nint)48);
+
+                    ulong groups = (ulong)((instCount + 63) / 64);
+                    NativeMemory.Write<ulong>(this.cullSizeScratch + (nint)24, groups);
+                    NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.worldCullComputePso);
+                    NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch, 240UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, instObj, 0UL, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, visObj, 0UL, 2UL);
+                    NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, 0UL, 3UL);
+                    NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, bindHizObj, 0UL, 4UL);
+                    NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, descObj, 0UL, 5UL);
+                    NativeMemory.InvokeVoid(fnSend, cenc, selDispatchThreadgroups, this.cullSizeScratch + (nint)24, this.cullSizeScratch + (nint)48);
+
+                    if (runShadow && this.lightVpScratch != null) {
+                        WriteClipPlanes24FromColMajor(this.lightVpScratch, this.cullParamsScratch);
+                        NativeMemory.At<float>(this.cullParamsScratch, 56L) = 0.0f;
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch, 240UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, visObj, (ulong)((long)visCap * 4L), 2UL);
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, (ulong)((long)meshCount * IndirectArgsStrideBytes), 3UL);
+                        NativeMemory.InvokeVoid(fnSend, cenc, selDispatchThreadgroups, this.cullSizeScratch + (nint)24, this.cullSizeScratch + (nint)48);
+                    }
+                    // Apple Silicon 实测：ICB 有 ~0.12ms/Pass 固定命令处理器开销，直接 drawIndexedIndirect 每条仅 ~0.2us；
+                    // 网格种类 >= 512 时切 ICB 保持 O(1) 平坦扩展，< 512 走直接间接绘制获得最高帧率。
+                    bool useIcb = (meshCount >= 512) && this.EnsureWorldIcbRing(slot, totalArgsSlots);
+                    nint icbObj = useIcb ? this.worldIcbRing[slot] : (nint)0;
+                    nint icbArgObj = useIcb ? this.mtl.GetBufferObj(this.worldIcbArgBufRing[slot]) : (nint)0;
+                    if (icbObj == (nint)0 || icbArgObj == (nint)0) { useIcb = false; }
+                    this.lastWorldUsedIcb = useIcb;
+                    if (useIcb) {
+                        NativeMemory.InvokeVoid(fnSend, cenc, selUseResourceUsage, icbObj, 3UL); // MTLResourceUsageRead | Write
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputePso, this.worldIcbEncodePso);
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, icbArgObj, 0UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, argsObj, 0UL, 1UL);
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBuf, megaIbObj, 0UL, 2UL);
+                        NativeMemory.At<uint>(this.cullParamsScratch, 0L) = 0u;
+                        NativeMemory.At<uint>(this.cullParamsScratch, 1L) = (uint)totalArgsSlots;
+                        NativeMemory.At<uint>(this.cullParamsScratch, 2L) = 0u;
+                        NativeMemory.At<uint>(this.cullParamsScratch, 3L) = 0u;
+                        NativeMemory.InvokeVoid(fnSend, cenc, selSetComputeBytes, this.cullParamsScratch, 16UL, 3UL);
+                        NativeMemory.Write<ulong>(this.cullSizeScratch + (nint)24, (ulong)((totalArgsSlots + 63) / 64));
+                        NativeMemory.InvokeVoid(fnSend, cenc, selDispatchThreadgroups, this.cullSizeScratch + (nint)24, this.cullSizeScratch + (nint)48);
+                    }
+                    NativeMemory.InvokeVoid(fnSend, cenc, selEndEncoding);
+                }
+
+                bool execIcb = this.lastWorldUsedIcb && this.worldIcbRing[slot] != (nint)0;
+                nint execIcbObj = execIcb ? this.worldIcbRing[slot] : (nint)0;
+
+                // Pass 1: 阴影通道（Mega VB/IB + 单 World InstBuf + 单 VisBuf 一次绑定，单次 ICB executeCommandsInBuffer）
+                if (runShadow) {
+                    nint senc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.shadowPassDesc);
+                    if (senc != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetPso, execIcb ? this.worldShadowIcbPso : this.shadowIndirectPso);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetDss, this.depthStencilState);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetCullMode, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetVb, megaVbObj, 0UL, 0UL);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetVb, instObj, 0UL, 1UL);
+                        NativeMemory.InvokeVoid(fnSend, senc, selSetVb, visObj, 0UL, 3UL);
+                        if (execIcb) {
+                            NativeMemory.InvokeVoid(fnSend, senc, selUseResourceUsage, megaIbObj, 1UL);
+                            NativeMemory.InvokeVoid(fnSend, senc, selExecCmdsInBuf, execIcbObj, (ulong)meshCount, (ulong)meshCount);
+                        } else {
+                            for (int m = 0; m < meshCount; m = m + 1) {
+                                ulong argsOff = (ulong)((long)(meshCount + m) * IndirectArgsStrideBytes);
+                                NativeMemory.InvokeVoid(fnSend, senc, selDrawIndexedIndirect, 3UL, 1UL, megaIbObj, 0UL, argsObj, argsOff);
+                            }
+                        }
+                        NativeMemory.InvokeVoid(fnSend, senc, selEndEncoding);
+                    }
+                }
+
+                // Pass 2: 主 PBR 通道（Mega VB/IB + 单 World InstBuf + 单 VisBuf + ArgumentBuffer 纹理一次绑定，单次 ICB executeCommandsInBuffer）
+                nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selRenderEncoder, this.passDesc);
+                if (enc != (nint)0) {
+                    bool useBlend = (clearA < 0.999f) || this.alphaBlendingEnabled;
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetDss, this.depthStencilState);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetCullMode, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetVertexBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetFragmentBytes, frameScratch, (ulong)FrameUniformBytes, 2UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetVb, megaVbObj, 0UL, 0UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetVb, instObj, 0UL, 1UL);
+                    NativeMemory.InvokeVoid(fnSend, enc, selSetVb, visObj, 0UL, 3UL);
+                    nint texObj = this.ResolveTexObj(texHandle);
+                    nint normObj = this.ResolveNormalTexObj(normTexHandle);
+                    nint ormObj = this.ResolveTexObj(ormTexHandle);
+                    nint fragArgObj = execIcb && this.fragTexArgBufRing[slot] != 0L ? this.mtl.GetBufferObj(this.fragTexArgBufRing[slot]) : (nint)0;
+                    if (execIcb && fragArgObj != (nint)0) {
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetPso, useBlend ? this.worldBlendIcbPso : this.worldOpaqueIcbPso);
+                        NativeMemory.InvokeVoid(fnSend, this.fragTexArgEncoder, selSetArgBuf, fragArgObj, 0UL);
+                        if (texObj != (nint)0) {
+                            NativeMemory.InvokeVoid(fnSend, this.fragTexArgEncoder, selSetTexAtIdx, texObj, 0UL);
+                            NativeMemory.InvokeVoid(fnSend, enc, selUseResourceUsage, texObj, 1UL);
+                        }
+                        if (normObj != (nint)0) {
+                            NativeMemory.InvokeVoid(fnSend, this.fragTexArgEncoder, selSetTexAtIdx, normObj, 1UL);
+                            NativeMemory.InvokeVoid(fnSend, enc, selUseResourceUsage, normObj, 1UL);
+                        }
+                        if (ormObj != (nint)0) {
+                            NativeMemory.InvokeVoid(fnSend, this.fragTexArgEncoder, selSetTexAtIdx, ormObj, 2UL);
+                            NativeMemory.InvokeVoid(fnSend, enc, selUseResourceUsage, ormObj, 1UL);
+                        }
+                        if (this.shadowTex != (nint)0) {
+                            NativeMemory.InvokeVoid(fnSend, this.fragTexArgEncoder, selSetTexAtIdx, this.shadowTex, 3UL);
+                            NativeMemory.InvokeVoid(fnSend, enc, selUseResourceUsage, this.shadowTex, 1UL);
+                        }
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetFragBuf, fragArgObj, 0UL, 4UL);
+                        NativeMemory.InvokeVoid(fnSend, enc, selUseResourceUsage, megaIbObj, 1UL);
+                        NativeMemory.InvokeVoid(fnSend, enc, selExecCmdsInBuf, execIcbObj, 0UL, (ulong)meshCount);
+                    } else {
+                        this.lastWorldUsedIcb = false;
+                        NativeMemory.InvokeVoid(fnSend, enc, selSetPso, useBlend ? this.blendIndirectPso : this.opaqueIndirectPso);
+                        if (this.shadowTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, this.shadowTex, 3UL); }
+                        if (texObj != (nint)0) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, texObj, 0UL); }
+                        if (normObj != (nint)0) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, normObj, 1UL); }
+                        if (ormObj != (nint)0) { NativeMemory.InvokeVoid(fnSend, enc, selSetFragTex, ormObj, 2UL); }
+                        for (int m = 0; m < meshCount; m = m + 1) {
+                            ulong argsOff = (ulong)((long)m * IndirectArgsStrideBytes);
+                            NativeMemory.InvokeVoid(fnSend, enc, selDrawIndexedIndirect, 3UL, 1UL, megaIbObj, 0UL, argsObj, argsOff);
+                        }
+                    }
+                    NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+
+                    // Pass 3: Temporal Hi-Z 深度金字塔 2-Pass 共享内存构建
+                    if (runBuildHiZ) {
+                        NativeMemory.InvokeVoid(fnSend, this.passDa, selSetStoreAction, 0UL);
+                        nint henc = NativeMemory.Invoke<nint>(fnSend, cb, selComputeEncoder);
+                        if (henc != (nint)0) {
+                            NativeMemory.At<uint>(this.cullParamsScratch, 32L) = (uint)this.width;
+                            NativeMemory.At<uint>(this.cullParamsScratch, 33L) = (uint)this.height;
+                            NativeMemory.At<uint>(this.cullParamsScratch, 34L) = (uint)HizWidth;
+                            NativeMemory.At<uint>(this.cullParamsScratch, 35L) = (uint)HizHeight;
+                            NativeMemory.InvokeVoid(fnSend, henc, selSetComputePso, this.hizBuild0Pso);
+                            NativeMemory.InvokeVoid(fnSend, henc, selSetComputeTex, this.depthTex, 0UL);
+                            NativeMemory.InvokeVoid(fnSend, henc, selSetComputeBuf, hizObj, 0UL, 0UL);
+                            NativeMemory.InvokeVoid(fnSend, henc, selSetComputeBytes, this.cullParamsScratch + (nint)128, 16UL, 1UL);
+                            NativeMemory.InvokeVoid(fnSend, henc, selDispatchThreadgroups, this.cullSizeScratch + (nint)72, this.cullSizeScratch + (nint)96);
+
+                            NativeMemory.InvokeVoid(fnSend, henc, selSetComputePso, this.hizReducePso);
+                            NativeMemory.InvokeVoid(fnSend, henc, selSetComputeBuf, hizObj, 0UL, 0UL);
+                            NativeMemory.InvokeVoid(fnSend, henc, selDispatchThreadgroups, this.cullSizeScratch, this.cullSizeScratch + (nint)72);
+                            NativeMemory.InvokeVoid(fnSend, henc, selEndEncoding);
+                        }
+                    }
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+                    this.cbFence[slot] = cb;
+                    this.mtl.NoteSubmitted(cb);
+                    this.lastGpuCullSlot = slot;
+                    this.lastGpuCullBatches = meshCount;
+                    this.lastGpuCullHadShadow = runShadow;
+                    this.cbIdx = (slot + 1) % CbRing;
+                    ok = true;
+                }
+            }
+        } finally {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    // 读取最近一次已完成的 GPU 剔除可见实例总数（仅在同步等待后调用，不触发额外 GPU 停顿）。
+    internal int ReadLastGpuCulledVisibleTotal() {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.lastGpuCullSlot < 0 || this.lastGpuCullSlot >= CbRing || this.lastGpuCullBatches <= 0) { return -1; }
+        long h = this.cullArgsRing[this.lastGpuCullSlot];
+        if (h == 0L) { return -1; }
+        nint p = this.mtl.MappedPointerUnsynced(h);
+        if (p == (nint)0) { return -1; }
+        int sum = 0;
+        for (int b = 0; b < this.lastGpuCullBatches; b = b + 1) {
+            sum = sum + (int)NativeMemory.Read<uint>(p + (nint)((long)b * IndirectArgsStrideBytes + 4L));
+        }
+        return sum;
+#else
+        return -1;
+#endif
+    }
+
+    internal int ReadLastGpuCulledShadowVisibleTotal() {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || !this.lastGpuCullHadShadow || this.lastGpuCullSlot < 0 || this.lastGpuCullSlot >= CbRing || this.lastGpuCullBatches <= 0) { return 0; }
+        long h = this.cullArgsRing[this.lastGpuCullSlot];
+        if (h == 0L) { return 0; }
+        nint p = this.mtl.MappedPointerUnsynced(h);
+        if (p == (nint)0) { return 0; }
+        int sum = 0;
+        for (int b = 0; b < this.lastGpuCullBatches; b = b + 1) {
+            sum = sum + (int)NativeMemory.Read<uint>(p + (nint)((long)(this.lastGpuCullBatches + b) * IndirectArgsStrideBytes + 4L));
+        }
+        return sum;
+#else
+        return 0;
+#endif
+    }
+
+    private void WaitSlot(int slot) {
+#if (MACOS || IOS) && ARM64
+        nint f = this.cbFence != null ? this.cbFence[slot] : (nint)0;
+        if (f == (nint)0) { return; }
+        this.cbFence[slot] = (nint)0;
+        NativeMemory.InvokeVoid(fnSend, f, selWaitCompleted);
+        NativeMemory.InvokeVoid(fnSend, f, selRelease);
+#endif
+    }
+
+    private void WaitAllSlots() {
+        if (this.cbFence == null) { return; }
+        for (int r = 0; r < CbRing; r = r + 1) { this.WaitSlot(r); }
+    }
+
+    public bool ReadbackRgba8(nint dstRgbaPtr) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || dstRgbaPtr == (nint)0 || this.colorTex == (nint)0) { return false; }
+        this.WaitAllSlots();
+        if (!MetalObjcRuntime3D.Ensure()) { return false; }
+        return MetalObjcRuntime3D.ReadbackTex2DRgba8(this.mtl, this.colorTex, this.width, this.height, ref this.readbackBuf, dstRgbaPtr);
+#else
+        return false;
+#endif
+    }
+
+    public void Dispose() {
+        this.WaitAllSlots();
+        if (this.mtl != null && this.mtl.IsReady) {
+            if (this.readbackBuf != 0L) { this.mtl.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
+            if (this.hizBuf != 0L) { this.mtl.DestroyBuffer(this.hizBuf); this.hizBuf = 0L; }
+            if (this.cbRing != null) {
+                for (int r = 0; r < CbRing; r = r + 1) {
+                    this.cbRing[r].Release(this.mtl);
+                }
+            }
+            if (this.cullArgsRing != null) {
+                for (int r = 0; r < CbRing; r = r + 1) {
+                    if (this.cullArgsRing[r] != 0L) { this.mtl.DestroyBuffer(this.cullArgsRing[r]); this.cullArgsRing[r] = 0L; }
+                    this.cullArgsCap[r] = 0;
+                }
+            }
+            if (this.cullVisRing != null) {
+                for (int r = 0; r < CbRing; r = r + 1) {
+                    if (this.cullVisRing[r] != 0L) { this.mtl.DestroyBuffer(this.cullVisRing[r]); this.cullVisRing[r] = 0L; }
+                    this.cullVisCap[r] = 0;
+                }
+            }
+            if (this.cullResetMetaRing != null) {
+                for (int r = 0; r < CbRing; r = r + 1) {
+                    if (this.cullResetMetaRing[r] != 0L) { this.mtl.DestroyBuffer(this.cullResetMetaRing[r]); this.cullResetMetaRing[r] = 0L; }
+                    this.cullResetMetaCap[r] = 0;
+                }
+            }
+            if (this.worldMeshDescRing != null) {
+                for (int r = 0; r < CbRing; r = r + 1) {
+                    if (this.worldMeshDescRing[r] != 0L) { this.mtl.DestroyBuffer(this.worldMeshDescRing[r]); this.worldMeshDescRing[r] = 0L; }
+                    this.worldMeshDescCap[r] = 0;
+                }
+            }
+            if (this.worldIcbArgBufRing != null) {
+                for (int r = 0; r < CbRing; r = r + 1) {
+                    if (this.worldIcbArgBufRing[r] != 0L) { this.mtl.DestroyBuffer(this.worldIcbArgBufRing[r]); this.worldIcbArgBufRing[r] = 0L; }
+                    this.worldIcbCap[r] = 0;
+                }
+            }
+            if (this.fragTexArgBufRing != null) {
+                for (int r = 0; r < CbRing; r = r + 1) {
+                    if (this.fragTexArgBufRing[r] != 0L) { this.mtl.DestroyBuffer(this.fragTexArgBufRing[r]); this.fragTexArgBufRing[r] = 0L; }
+                }
+            }
+        }
+#if (MACOS || IOS) && ARM64
+        if (this.worldIcbRing != null) {
+            for (int r = 0; r < CbRing; r = r + 1) {
+                if (this.worldIcbRing[r] != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.worldIcbRing[r], selRelease); this.worldIcbRing[r] = (nint)0; }
+            }
+        }
+        if (this.worldIcbArgEncoder != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.worldIcbArgEncoder, selRelease); this.worldIcbArgEncoder = (nint)0; }
+        this.worldIcbArgEncodedLen = 0UL;
+        if (this.worldIcbEncodePso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.worldIcbEncodePso, selRelease); this.worldIcbEncodePso = (nint)0; }
+        if (this.fragTexArgEncoder != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.fragTexArgEncoder, selRelease); this.fragTexArgEncoder = (nint)0; }
+        this.fragTexArgEncodedLen = 0UL;
+        if (this.worldShadowIcbPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.worldShadowIcbPso, selRelease); this.worldShadowIcbPso = (nint)0; }
+        if (this.worldBlendIcbPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.worldBlendIcbPso, selRelease); this.worldBlendIcbPso = (nint)0; }
+        if (this.worldOpaqueIcbPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.worldOpaqueIcbPso, selRelease); this.worldOpaqueIcbPso = (nint)0; }
+        this.lastWorldUsedIcb = false;
+        if (this.textures != null) {
+            foreach (long k in this.textures) {
+                MetalTexEntry te;
+                if (this.textures.TryGetValue(k, out te) && te != null && te.TexObj != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, te.TexObj, selRelease);
+                }
+            }
+            this.textures.Clear();
+        }
+        if (this.fastTexObjs != null) {
+            for (int i = 0; i < FastTexCap; i = i + 1) { this.fastTexObjs[i] = (nint)0; }
+        }
+        if (this.shadowPassDesc != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.shadowPassDesc, selRelease); this.shadowPassDesc = (nint)0; }
+        this.shadowPassDa = (nint)0;
+        if (this.shadowTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.shadowTex, selRelease); this.shadowTex = (nint)0; }
+        if (this.hizReducePso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.hizReducePso, selRelease); this.hizReducePso = (nint)0; }
+        if (this.hizBuild0Pso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.hizBuild0Pso, selRelease); this.hizBuild0Pso = (nint)0; }
+        if (this.worldCullComputePso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.worldCullComputePso, selRelease); this.worldCullComputePso = (nint)0; }
+        if (this.cullComputePso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.cullComputePso, selRelease); this.cullComputePso = (nint)0; }
+        if (this.resetBatchComputePso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.resetBatchComputePso, selRelease); this.resetBatchComputePso = (nint)0; }
+        if (this.resetComputePso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.resetComputePso, selRelease); this.resetComputePso = (nint)0; }
+        if (this.shadowIndirectPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.shadowIndirectPso, selRelease); this.shadowIndirectPso = (nint)0; }
+        if (this.opaqueIndirectPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.opaqueIndirectPso, selRelease); this.opaqueIndirectPso = (nint)0; }
+        if (this.blendIndirectPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.blendIndirectPso, selRelease); this.blendIndirectPso = (nint)0; }
+        if (this.shadowPso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.shadowPso, selRelease); this.shadowPso = (nint)0; }
+        if (this.passDesc != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.passDesc, selRelease); this.passDesc = (nint)0; }
+        this.passCa0 = (nint)0;
+        this.passDa = (nint)0;
+        if (this.depthTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.depthTex, selRelease); this.depthTex = (nint)0; }
+        if (this.msaaColorTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.msaaColorTex, selRelease); this.msaaColorTex = (nint)0; }
+        if (this.colorTex != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.colorTex, selRelease); this.colorTex = (nint)0; }
+        if (this.depthStencilState != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.depthStencilState, selRelease); this.depthStencilState = (nint)0; }
+        if (this.opaquePso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.opaquePso, selRelease); this.opaquePso = (nint)0; }
+        if (this.pso != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.pso, selRelease); this.pso = (nint)0; }
+        if (this.library != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.library, selRelease); this.library = (nint)0; }
+#endif
+        if (this.cullParamsScratch != (nint)0) { NativeMemory.Free(this.cullParamsScratch); this.cullParamsScratch = (nint)0; }
+        if (this.cullSizeScratch != (nint)0) { NativeMemory.Free(this.cullSizeScratch); this.cullSizeScratch = (nint)0; }
+        if (this.regionScratch != (nint)0) { NativeMemory.Free(this.regionScratch); this.regionScratch = (nint)0; }
+        this.whiteTexHandle = 0L;
+        this.flatNormalTexHandle = 0L;
+        this.ready = false;
+    }
+}

@@ -7,7 +7,6 @@
 //   - 支持动态 Resize(w, h) 更新 drawableSize，在非 Apple 平台编译期安全降级返回 false。
 
 using System;
-using System.Runtime.InteropServices;
 
 using Zan.Render3D.Rhi.Metal.Pipelines;
 
